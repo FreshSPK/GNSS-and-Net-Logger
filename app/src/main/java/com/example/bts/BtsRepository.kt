@@ -31,6 +31,7 @@ data class BatchGeocodeSummary(
     val resolved: Int = 0,
     val propagatedCount: Int = 0,
     val ruianCount: Int = 0,
+    val osmMastCount: Int = 0,
     val beaconDbCount: Int = 0,
     val fallbackCount: Int = 0
 )
@@ -371,7 +372,8 @@ class BtsRepository(
         enodebId: Long,
         locationName: String,
         tac: Int = 0,
-        band: String = ""
+        band: String = "",
+        searchCenterHint: Pair<Double, Double>? = null
     ): BtsGeocodeResult? = withContext(Dispatchers.IO) {
         if (locationName.isBlank() && cellId <= 0L) return@withContext null
         val res = BtsGeocoder.resolveTowerCoordinates(
@@ -380,7 +382,8 @@ class BtsRepository(
             cellId = cellId,
             tac = tac,
             band = band,
-            rawUmisteni = locationName
+            rawUmisteni = locationName,
+            searchCenterHint = searchCenterHint
         ) ?: return@withContext null
 
         saveSiteCoordinates(
@@ -395,6 +398,11 @@ class BtsRepository(
         res
     }
 
+    suspend fun inferNearestDistrict(lat: Double, lon: Double): String? = withContext(Dispatchers.IO) {
+        if (!BtsGeoUtils.isValidCzechCoord(lat, lon)) return@withContext null
+        btsDao.findNearestDistrict(lat, lon)
+    }
+
     suspend fun batchGeocodeDistrict(
         districtCode: String,
         plmnFilter: String? = null,
@@ -404,24 +412,44 @@ class BtsRepository(
     suspend fun batchGeocodeSites(
         districtCode: String?,
         plmnFilter: String? = null,
-        limit: Int = 50
+        limit: Int = 120,
+        includeCoarseUpgrade: Boolean = false,
+        searchCenterHint: Pair<Double, Double>? = null
     ): BatchGeocodeSummary = withContext(Dispatchers.IO) {
         if (_isGeocoding.value) return@withContext BatchGeocodeSummary()
         _isGeocoding.value = true
         var resolved = 0
         var propagatedCount = 0
         var ruianCount = 0
+        var osmMastCount = 0
         var beaconDbCount = 0
         var fallbackCount = 0
         var attempted = 0
         val resolvedAddressCache = HashMap<String, BtsGeocodeResult>()
         try {
             propagatedCount = btsDao.propagateKnownSiteCoordinates()
-            val pending = if (districtCode.isNullOrBlank()) {
+            val rawPending = if (includeCoarseUpgrade) {
+                btsDao.getCoarseOrUnlocatedSites(districtCode, plmnFilter, limit)
+            } else if (districtCode.isNullOrBlank()) {
                 btsDao.getUnlocatedSitesAll(plmnFilter, limit)
             } else {
                 btsDao.getUnlocatedSitesInDistrict(districtCode, plmnFilter, limit)
             }
+            val pending = if (includeCoarseUpgrade) {
+                rawPending.filter { tower ->
+                    // Keep valid street-level RUIAN sites (~2-10m) untouched; re-check everything coarse or unlocated
+                    !(tower.coordSource.equals("RUIAN", ignoreCase = true) && BtsGeoUtils.hasStreetOrNumberHint(tower.locationName))
+                }
+            } else rawPending
+
+            val effectiveAnchor: Pair<Double, Double>? = searchCenterHint ?: districtCode?.let { code ->
+                btsDao.findDistrictAnchor(code)?.let { anchor ->
+                    if (BtsGeoUtils.isValidCzechCoord(anchor.latitude, anchor.longitude)) {
+                        anchor.latitude!! to anchor.longitude!!
+                    } else null
+                }
+            }
+
             attempted = pending.size
             _geocodeProgress.value = 0 to pending.size
             pending.forEachIndexed { idx, tower ->
@@ -452,27 +480,43 @@ class BtsRepository(
                         cellId = tower.cellId,
                         tac = tower.tac,
                         band = tower.band,
-                        rawUmisteni = tower.locationName
+                        rawUmisteni = tower.locationName,
+                        searchCenterHint = effectiveAnchor
                     )
                     if (res != null && cleanAddrKey != null && BtsGeoUtils.hasStreetOrNumberHint(tower.locationName)) {
                         resolvedAddressCache[cleanAddrKey] = res
                     }
                 }
                 if (res != null) {
-                    saveSiteCoordinates(
-                        plmn = tower.operatorPlmn,
-                        cellId = tower.cellId,
-                        enodebId = tower.enodebId,
-                        locationName = tower.locationName,
-                        lat = res.latitude,
-                        lon = res.longitude,
-                        source = res.source
-                    )
-                    resolved++
-                    when (res.source) {
-                        "RUIAN" -> ruianCount++
-                        "BEACONDB" -> beaconDbCount++
-                        else -> fallbackCount++
+                    val prevHas = BtsGeoUtils.isValidCzechCoord(tower.latitude, tower.longitude)
+                    val isLegacyUnstreetedRuian = tower.coordSource.equals("RUIAN", ignoreCase = true) &&
+                        !BtsGeoUtils.hasStreetOrNumberHint(tower.locationName)
+                    val oldPrio = BtsGeoUtils.coordSourcePriority(tower.coordSource)
+                    val newPrio = BtsGeoUtils.coordSourcePriority(res.source)
+                    val shouldWrite = !prevHas ||
+                        newPrio > oldPrio ||
+                        (includeCoarseUpgrade && newPrio >= oldPrio) ||
+                        (isLegacyUnstreetedRuian && res.source in setOf("OSM_MAST", "BEACONDB"))
+
+                    if (shouldWrite) {
+                        saveSiteCoordinates(
+                            plmn = tower.operatorPlmn,
+                            cellId = tower.cellId,
+                            enodebId = tower.enodebId,
+                            locationName = tower.locationName,
+                            lat = res.latitude,
+                            lon = res.longitude,
+                            source = res.source,
+                            applyToEntireSite = true,
+                            shareWithMocnPartner = false
+                        )
+                        resolved++
+                        when (res.source) {
+                            "RUIAN" -> ruianCount++
+                            "OSM_MAST" -> osmMastCount++
+                            "BEACONDB" -> beaconDbCount++
+                            else -> fallbackCount++
+                        }
                     }
                 }
                 _geocodeProgress.value = (idx + 1) to pending.size
@@ -483,6 +527,7 @@ class BtsRepository(
                 resolved = resolved,
                 propagatedCount = propagatedCount,
                 ruianCount = ruianCount,
+                osmMastCount = osmMastCount,
                 beaconDbCount = beaconDbCount,
                 fallbackCount = fallbackCount
             )
@@ -500,11 +545,28 @@ class BtsRepository(
         lat: Double,
         lon: Double,
         source: String = "MANUAL",
-        applyToEntireSite: Boolean = true
+        applyToEntireSite: Boolean = true,
+        shareWithMocnPartner: Boolean = false
     ) = withContext(Dispatchers.IO) {
-        btsDao.updateTowerCoordinates(plmn, cellId, lat, lon, source)
+        val incomingPrio = BtsGeoUtils.coordSourcePriority(source)
+        val isManual = source.equals("MANUAL", ignoreCase = true)
+
+        fun shouldUpgradeRow(row: BtsTowerEntity): Boolean {
+            if (isManual) return true
+            if (!BtsGeoUtils.isValidCzechCoord(row.latitude, row.longitude)) return true
+            val isLegacyUnstreetedRuian = row.coordSource.equals("RUIAN", ignoreCase = true) &&
+                !BtsGeoUtils.hasStreetOrNumberHint(row.locationName)
+            if (isLegacyUnstreetedRuian && source in setOf("OSM_MAST", "BEACONDB")) return true
+            return incomingPrio >= BtsGeoUtils.coordSourcePriority(row.coordSource)
+        }
+
+        val currentTower = btsDao.findByPlmnAndCellId(plmn, cellId)
+        if (currentTower == null || shouldUpgradeRow(currentTower)) {
+            btsDao.updateTowerCoordinates(plmn, cellId, lat, lon, source)
+        }
+
         if (applyToEntireSite) {
-            if (source == "MANUAL") {
+            if (isManual) {
                 if (enodebId > 0L) {
                     btsDao.updateSiteCoordinatesByEnodeb(plmn, enodebId, lat, lon, source)
                 }
@@ -513,10 +575,32 @@ class BtsRepository(
                 }
             } else {
                 if (enodebId > 0L) {
-                    btsDao.updateMissingSiteCoordinatesByEnodeb(plmn, enodebId, lat, lon, source)
+                    val siblings = btsDao.findCoLocatedByEnodeb(plmn, enodebId)
+                    for (sib in siblings) {
+                        if (shouldUpgradeRow(sib)) {
+                            btsDao.updateTowerCoordinates(plmn, sib.cellId, lat, lon, source)
+                        }
+                    }
                 }
                 if (locationName.isNotBlank()) {
-                    btsDao.updateMissingSiteCoordinatesByLocation(plmn, locationName, lat, lon, source)
+                    val sameLoc = btsDao.findCoLocatedByLocation(plmn, locationName)
+                    for (sib in sameLoc) {
+                        if (shouldUpgradeRow(sib)) {
+                            btsDao.updateTowerCoordinates(plmn, sib.cellId, lat, lon, source)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (shareWithMocnPartner) {
+            val partner = BtsGeoUtils.mocnPartnerPlmn(plmn)
+            if (partner != null) {
+                if (enodebId > 0L) {
+                    btsDao.updateSiteCoordinatesByEnodeb(partner, enodebId, lat, lon, source)
+                }
+                if (locationName.isNotBlank()) {
+                    btsDao.updateSiteCoordinatesByLocation(partner, locationName, lat, lon, source)
                 }
             }
         }

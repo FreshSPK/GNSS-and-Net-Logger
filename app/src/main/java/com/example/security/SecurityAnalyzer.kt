@@ -843,8 +843,11 @@ object SecurityAnalyzer {
 
         val taDist = sim.estimatedDistanceM
         val btsDist = sim.btsMatch?.distanceMeters
+        val coordSource = sim.btsMatch?.coordSource.orEmpty()
+        val isExactBtsPin = coordSource.isNotBlank() && com.example.bts.BtsGeoUtils.isExactMastCoordSource(coordSource)
         val taVsBtsDelta = if (taDist != null && btsDist != null) taDist - btsDist else null
-        val taAnomaly = taVsBtsDelta != null && btsDist != null && btsDist < 30_000.0 && abs(taVsBtsDelta) > 1500.0
+        val taWarnThreshold = if (isExactBtsPin) 1500.0 else 4500.0
+        val taAnomaly = taVsBtsDelta != null && btsDist != null && btsDist < 30_000.0 && abs(taVsBtsDelta) > taWarnThreshold
 
         val freqMhz = sim.dlFreqMhz ?: sim.btsMatch?.let { com.example.bts.BtsGeoUtils.bandToApproxFreqMhz(it.dbBand) }
         val expectedRsrp = taDist?.let { estimateExpectedRsrpFromTa(it, freqMhz) }
@@ -871,10 +874,12 @@ object SecurityAnalyzer {
         // Check A: TA vs BTS Distance (ΔTA)
         if (sim.timingAdvance != null || btsDist != null) {
             val taSeverity = when {
-                taVsBtsDelta != null && abs(taVsBtsDelta) > 3500.0 && (btsDist ?: 0.0) < 30_000.0 -> ThreatSeverity.CRITICAL
+                isExactBtsPin && taVsBtsDelta != null && abs(taVsBtsDelta) > 3500.0 && (btsDist ?: 0.0) < 30_000.0 -> ThreatSeverity.CRITICAL
                 taAnomaly -> ThreatSeverity.WARNING
                 else -> ThreatSeverity.OK
             }
+            val srcNoteCs = if (isExactBtsPin) "přesný stožár ($coordSource)" else "hrubý centroid (${coordSource.ifBlank { "DB" }})"
+            val srcNoteEn = if (isExactBtsPin) "exact mast ($coordSource)" else "coarse centroid (${coordSource.ifBlank { "DB" }})"
             outChecks.add(
                 SecurityCheckResult(
                     id = "${simTag}_ta_vs_bts",
@@ -883,24 +888,40 @@ object SecurityAnalyzer {
                     titleCs = "$simTitlePrefix: Timing Advance vs. poloha BTS",
                     titleEn = "$simTitlePrefix: Timing Advance vs. BTS Location",
                     summaryCs = when (taSeverity) {
-                        ThreatSeverity.CRITICAL, ThreatSeverity.WARNING ->
-                            "Rozdíl mezi odhadem vzdálenosti z TA (${taDist?.toInt()} m) a skutečnou polohou vysílače (${btsDist?.toInt()} m) činí ${taVsBtsDelta?.toInt()} m! Podezření na podvrženou BTS blíže k uživateli nebo chybu GNSS."
+                        ThreatSeverity.CRITICAL ->
+                            "Rozdíl mezi TA (${taDist?.toInt()} m) a přesnou polohou vysílače (${btsDist?.toInt()} m, $coordSource) činí ${taVsBtsDelta?.toInt()} m! Podezření na podvrženou BTS nebo posun GNSS."
+                        ThreatSeverity.WARNING ->
+                            if (isExactBtsPin) {
+                                "Rozdíl mezi odhadem z TA (${taDist?.toInt()} m) a polohou vysílače (${btsDist?.toInt()} m) činí ${taVsBtsDelta?.toInt()} m! Podezření na opakovač, podvrženou BTS nebo nepřesné GPS v DB."
+                            } else {
+                                "Velký rozdíl TA (${taDist?.toInt()} m) vs. poloha BTS (${btsDist?.toInt()} m, Δ ${taVsBtsDelta?.toInt()} m) i přes rezervu pro $srcNoteCs. Zpřesněte souřadnice stožáru v DB BTS."
+                            }
                         else -> if (taDist != null && btsDist != null) {
-                            "Časové předstižení TA souhlasí se skutečnou vzdáleností ke známé BTS."
+                            if (isExactBtsPin) {
+                                "Časové předstižení TA souhlasí se vzdáleností k přesnému stožáru ($coordSource)."
+                            } else {
+                                "TA je v toleranci pro $srcNoteCs (přesnější ověření vyžaduje RÚIAN / OSM / ruční GPS stožáru)."
+                            }
                         } else {
                             "Pro plné srovnání TA vs. BTS je nutné znát jak TA modemu, tak GPS polohu BTS."
                         }
                     },
                     summaryEn = when (taSeverity) {
-                        ThreatSeverity.CRITICAL, ThreatSeverity.WARNING ->
-                            "TA range (${taDist?.toInt()} m) differs from known BTS distance (${btsDist?.toInt()} m) by ${taVsBtsDelta?.toInt()} m! Possible nearby fake BTS or GNSS offset."
-                        else -> "Timing Advance distance aligns with known serving BTS location."
+                        ThreatSeverity.CRITICAL ->
+                            "TA range (${taDist?.toInt()} m) differs from exact BTS distance (${btsDist?.toInt()} m, $coordSource) by ${taVsBtsDelta?.toInt()} m! Possible rogue BTS or GNSS offset."
+                        ThreatSeverity.WARNING ->
+                            "TA range (${taDist?.toInt()} m) differs from BTS (${btsDist?.toInt()} m, $srcNoteEn) by ${taVsBtsDelta?.toInt()} m. Verify BTS coordinates in DB."
+                        else -> if (taDist != null && btsDist != null) {
+                            "Timing Advance distance aligns with $srcNoteEn."
+                        } else {
+                            "Both modem TA and BTS GPS coordinates are required for full TA vs. BTS verification."
+                        }
                     },
-                    measuredValue = "TA: ${taDist?.let { "${it.toInt()} m" } ?: "—"} • BTS: ${btsDist?.let { "${it.toInt()} m" } ?: "—"}",
-                    expectedRange = "|ΔTA| ≤ 1500 m",
+                    measuredValue = "TA: ${taDist?.let { "${it.toInt()} m" } ?: "—"} • BTS: ${btsDist?.let { "${it.toInt()} m" } ?: "—"} (${coordSource.ifBlank { "—" }})",
+                    expectedRange = if (isExactBtsPin) "|ΔTA| ≤ 1500 m ($coordSource)" else "|ΔTA| ≤ 4500 m (centroid)",
                     scoreImpact = when (taSeverity) {
                         ThreatSeverity.CRITICAL -> 65
-                        ThreatSeverity.WARNING -> 35
+                        ThreatSeverity.WARNING -> if (isExactBtsPin) 35 else 25
                         else -> 0
                     }
                 )

@@ -984,4 +984,119 @@ class ComprehensiveAppTest {
         assertTrue(movingDecision.shouldLog)
         assertFalse(movingDecision.isStationaryHold)
     }
+
+    @Test
+    fun testTaVsBtsPrecisionAwareToleranceForCoarseVsExactSources() {
+        val baseTime = TimeSyncDiagnostics(
+            ntpTimeMs = 1700000000000L,
+            ntpServer = "pool.ntp.org",
+            ntpRttMs = 15L,
+            ntpStratum = 2,
+            systemTimeMs = 1700000000010L,
+            gnssFixTimeMs = 1700000000000L,
+            gnssHardwareUtcMs = 1700000000000L
+        )
+
+        // Case 1: Coarse centroid (BEACONDB) with 2400m delta -> stays OK (expected RF centroid offset)
+        val coarseOkSim = cleanSim1().copy(
+            estimatedDistanceM = 200.0,
+            btsMatch = cleanSim1().btsMatch!!.copy(
+                coordSource = "BEACONDB",
+                distanceMeters = 2600.0
+            )
+        )
+        val coarseOkRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = CellularState(sim1 = coarseOkSim),
+            timeDiagInput = baseTime,
+            ctx = SecurityContextSnapshot()
+        )
+        assertEquals(ThreatSeverity.OK, coarseOkRes.checks.first { it.id == "sim1_ta_vs_bts" }.severity)
+
+        // Case 2: Coarse centroid (OPENCELLID) with 5100m delta (> 4500m) -> WARNING, never false CRITICAL
+        val coarseWarnSim = cleanSim1().copy(
+            estimatedDistanceM = 200.0,
+            btsMatch = cleanSim1().btsMatch!!.copy(
+                coordSource = "OPENCELLID",
+                distanceMeters = 5300.0
+            )
+        )
+        val coarseWarnRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = CellularState(sim1 = coarseWarnSim),
+            timeDiagInput = baseTime,
+            ctx = SecurityContextSnapshot()
+        )
+        assertEquals(ThreatSeverity.WARNING, coarseWarnRes.checks.first { it.id == "sim1_ta_vs_bts" }.severity)
+
+        // Case 3: Exact physical mast (OSM_MAST) with 2500m delta (> 1500m) -> WARNING, and 4200m (> 3500m) -> CRITICAL
+        val exactWarnSim = cleanSim1().copy(
+            estimatedDistanceM = 200.0,
+            btsMatch = cleanSim1().btsMatch!!.copy(
+                coordSource = "OSM_MAST",
+                distanceMeters = 2700.0
+            )
+        )
+        val exactWarnRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = CellularState(sim1 = exactWarnSim),
+            timeDiagInput = baseTime,
+            ctx = SecurityContextSnapshot()
+        )
+        assertEquals(ThreatSeverity.WARNING, exactWarnRes.checks.first { it.id == "sim1_ta_vs_bts" }.severity)
+
+        val exactCritSim = cleanSim1().copy(
+            estimatedDistanceM = 200.0,
+            btsMatch = cleanSim1().btsMatch!!.copy(
+                coordSource = "RUIAN",
+                distanceMeters = 4400.0
+            )
+        )
+        val exactCritRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = CellularState(sim1 = exactCritSim),
+            timeDiagInput = baseTime,
+            ctx = SecurityContextSnapshot()
+        )
+        assertEquals(ThreatSeverity.CRITICAL, exactCritRes.checks.first { it.id == "sim1_ta_vs_bts" }.severity)
+    }
+
+    @Test
+    fun testMapTabAccuracyModeToggleDisplaysL1L5Legend() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        org.osmdroid.config.Configuration.getInstance().userAgentValue = context.packageName
+
+        composeTestRule.setContent {
+            SignalLoggerTheme {
+                MapTab(
+                    gnss = cleanGnss().copy(horizontalAccuracyM = 1.6f),
+                    cellular = CellularState(sim1 = cleanSim1()),
+                    liveTrail = listOf(
+                        MapTrailPoint(
+                            latitude = 49.2268,
+                            longitude = 16.5754,
+                            sim1Rsrp = -80,
+                            sim2Rsrp = null,
+                            speedKmh = 4f,
+                            satellitesUsed = 12,
+                            pdop = 0.8f,
+                            timestampMs = 1700000000000L,
+                            horizontalAccuracyM = 1.6f
+                        )
+                    ),
+                    replayRecords = null,
+                    lang = "CS",
+                    onClearReplay = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("map_mode_accuracy_button").performScrollTo()
+        composeTestRule.onNodeWithTag("map_mode_accuracy_button").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithText("PŘESNOST GNSS (L1+L5)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("≤ 2,0 m (L1+L5 Výborná)").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Aktuálně: ±1.6 m (CEP68)").assertIsDisplayed()
+    }
 }

@@ -18,7 +18,7 @@ import kotlin.coroutines.resume
 data class BtsGeocodeResult(
     val latitude: Double,
     val longitude: Double,
-    val source: String, // "RUIAN", "BEACONDB", "GEOCODER", "NOMINATIM"
+    val source: String, // "RUIAN", "OSM_MAST", "BEACONDB", "GEOCODER", "NOMINATIM"
     val detail: String = ""
 )
 
@@ -27,9 +27,10 @@ object BtsGeocoder {
     /**
      * Multi-tier Czech BTS location resolver:
      * 1. Official Czech CUZK RUIAN GeocodeSOE (~2-10m address precision when street/number exists)
-     * 2. BeaconDB Wireless Geolocate API (crowdsourced RF cell lookup without API key; preferred first for forest/no-street masts)
-     * 3. Android platform Geocoder (cs-CZ)
-     * 4. OpenStreetMap Nominatim (CZ fallback)
+     * 2. OpenStreetMap Overpass API physical mast / tower / water tower / chimney lookup (OSM_MAST)
+     * 3. BeaconDB Wireless Geolocate API (crowdsourced RF cell centroid, never overwrites exact masts)
+     * 4. Android platform Geocoder (strictly when street/address exists)
+     * 5. OpenStreetMap Nominatim (CZ address lookup, rejecting municipal administrative centroids)
      */
     suspend fun resolveTowerCoordinates(
         context: Context,
@@ -37,31 +38,30 @@ object BtsGeocoder {
         cellId: Long,
         tac: Int,
         band: String,
-        rawUmisteni: String
+        rawUmisteni: String,
+        searchCenterHint: Pair<Double, Double>? = null
     ): BtsGeocodeResult? {
         val hasAddressDetail = rawUmisteni.isNotBlank() && BtsGeoUtils.hasStreetOrNumberHint(rawUmisteni)
 
         if (hasAddressDetail) {
             tryCuZkRuianGeocoder(rawUmisteni)?.let { return it }
-        } else if (cellId > 0L) {
-            tryBeaconDbGeolocate(plmn, cellId, tac, band)?.let { return it }
-        }
-
-        if (rawUmisteni.isNotBlank()) {
             val cleaned = BtsGeoUtils.cleanLocationForGeocoding(rawUmisteni)
-            if (!hasAddressDetail) {
-                // Rural / town-only RUIAN still beats generic centroid if specific candidate scores well
-                tryCuZkRuianGeocoder(rawUmisteni, minScore = 80.0)?.let { return it }
-            }
             tryPlatformGeocoder(context, cleaned)?.let { (lat, lon) ->
                 return BtsGeocodeResult(lat, lon, "GEOCODER")
             }
             tryNominatimGeocoder(context.packageName, cleaned)?.let { (lat, lon) ->
                 return BtsGeocodeResult(lat, lon, "NOMINATIM")
             }
+        } else if (rawUmisteni.isNotBlank()) {
+            // Rural / hill / non-street site (e.g. "Tišnov, TV převaděč"):
+            // Use municipality ONLY as spatial center for Overpass physical mast lookup — NEVER save town center!
+            val anchor = searchCenterHint ?: fetchMunicipalityCenterForSearch(rawUmisteni)
+            if (anchor != null) {
+                tryOverpassMastLookup(rawUmisteni, anchor.first, anchor.second)?.let { return it }
+            }
         }
 
-        if (hasAddressDetail && cellId > 0L) {
+        if (cellId > 0L) {
             tryBeaconDbGeolocate(plmn, cellId, tac, band)?.let { return it }
         }
 
@@ -73,10 +73,20 @@ object BtsGeocoder {
      */
     suspend fun geocodeCzechLocation(context: Context, rawUmisteni: String): Pair<Double, Double>? {
         if (rawUmisteni.isBlank()) return null
-        tryCuZkRuianGeocoder(rawUmisteni)?.let { return it.latitude to it.longitude }
-        val query = BtsGeoUtils.cleanLocationForGeocoding(rawUmisteni)
-        tryPlatformGeocoder(context, query)?.let { return it }
-        return tryNominatimGeocoder(context.packageName, query)
+        if (BtsGeoUtils.hasStreetOrNumberHint(rawUmisteni)) {
+            tryCuZkRuianGeocoder(rawUmisteni)?.let { return it.latitude to it.longitude }
+            val query = BtsGeoUtils.cleanLocationForGeocoding(rawUmisteni)
+            tryPlatformGeocoder(context, query)?.let { return it }
+            tryNominatimGeocoder(context.packageName, query)?.let { return it }
+        } else {
+            val anchor = fetchMunicipalityCenterForSearch(rawUmisteni)
+            if (anchor != null) {
+                tryOverpassMastLookup(rawUmisteni, anchor.first, anchor.second)?.let {
+                    return it.latitude to it.longitude
+                }
+            }
+        }
+        return null
     }
 
     internal suspend fun tryCuZkRuianGeocoder(
@@ -100,7 +110,7 @@ object BtsGeocoder {
                 }
                 if (conn.responseCode == 200) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val parsed = parseCuZkRuianResponse(body, minScore)
+                    val parsed = parseCuZkRuianResponse(body, minScore, rejectMunicipalityOnly = true)
                     if (parsed != null) return@withContext parsed
                 }
             } catch (_: Exception) {
@@ -112,7 +122,42 @@ object BtsGeocoder {
         null
     }
 
-    internal fun parseCuZkRuianResponse(jsonBody: String, minScore: Double = 68.0): BtsGeocodeResult? {
+    /**
+     * Resolves a municipality name to its center strictly for bounding an Overpass physical mast query.
+     * Never persisted as a BTS tower coordinate.
+     */
+    internal suspend fun fetchMunicipalityCenterForSearch(rawUmisteni: String): Pair<Double, Double>? = withContext(Dispatchers.IO) {
+        val city = BtsGeoUtils.extractMunicipalityQuery(rawUmisteni) ?: return@withContext null
+        var conn: HttpURLConnection? = null
+        try {
+            val encoded = URLEncoder.encode(city, "UTF-8")
+            val url = URL(
+                "https://ags.cuzk.gov.cz/arcgis/rest/services/RUIAN/MapServer/exts/GeocodeSOE/findAddressCandidates" +
+                    "?SingleLine=$encoded&outSR=4326&maxLocations=1&f=json"
+            )
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 4500
+                readTimeout = 4500
+                setRequestProperty("User-Agent", "GNSSNetLogger/1.8 (VUT-FEKT)")
+            }
+            if (conn.responseCode == 200) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val res = parseCuZkRuianResponse(body, minScore = 60.0, rejectMunicipalityOnly = false)
+                if (res != null) return@withContext res.latitude to res.longitude
+            }
+        } catch (_: Exception) {
+        } finally {
+            conn?.disconnect()
+        }
+        null
+    }
+
+    internal fun parseCuZkRuianResponse(
+        jsonBody: String,
+        minScore: Double = 68.0,
+        rejectMunicipalityOnly: Boolean = true
+    ): BtsGeocodeResult? {
         return try {
             val root = JSONObject(jsonBody)
             val candidates = root.optJSONArray("candidates") ?: return null
@@ -126,7 +171,12 @@ object BtsGeocoder {
                 val lon = loc.optDouble("x", Double.NaN)
                 val lat = loc.optDouble("y", Double.NaN)
                 if (!BtsGeoUtils.isValidCzechCoord(lat, lon)) continue
-                val matchedAddr = cand.optString("address", "")
+                val matchedAddr = cand.optString("address", "").trim()
+                if (rejectMunicipalityOnly) {
+                    val hasComma = matchedAddr.contains(',')
+                    val hasDigit = matchedAddr.any { it.isDigit() }
+                    if (!hasComma && !hasDigit) continue
+                }
                 bestScore = score
                 best = BtsGeocodeResult(
                     latitude = lat,
@@ -136,6 +186,149 @@ object BtsGeocoder {
                 )
             }
             best
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Queries OpenStreetMap Overpass API within 6 km of [centerLat]/[centerLon] for physical telecom masts,
+     * TV repeaters, water towers, chimneys, or churches matching the GSMweb description.
+     */
+    internal suspend fun tryOverpassMastLookup(
+        rawUmisteni: String,
+        centerLat: Double,
+        centerLon: Double
+    ): BtsGeocodeResult? = withContext(Dispatchers.IO) {
+        if (!BtsGeoUtils.isValidCzechCoord(centerLat, centerLon)) return@withContext null
+        var conn: HttpURLConnection? = null
+        try {
+            val latS = String.format(Locale.US, "%.5f", centerLat)
+            val lonS = String.format(Locale.US, "%.5f", centerLon)
+            val query = "[out:json][timeout:8];(" +
+                "nwr(around:6000,$latS,$lonS)[\"man_made\"~\"mast|tower|communications_tower|water_tower|chimney|silo\"];" +
+                "nwr(around:6000,$latS,$lonS)[\"telecom\"~\"mast|antenna|tower\"];" +
+                ");out center tags 60;"
+            val postBody = "data=" + URLEncoder.encode(query, "UTF-8")
+
+            val url = URL("https://overpass-api.de/api/interpreter")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                setRequestProperty("User-Agent", "GNSSNetLogger/1.8 (VUT-FEKT)")
+            }
+            conn.outputStream.use { os -> os.write(postBody.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode == 200) {
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                return@withContext parseOverpassMastResponse(body, rawUmisteni, centerLat, centerLon)
+            }
+            null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    internal fun parseOverpassMastResponse(
+        jsonBody: String,
+        rawUmisteni: String,
+        centerLat: Double,
+        centerLon: Double
+    ): BtsGeocodeResult? {
+        return try {
+            val root = JSONObject(jsonBody)
+            val elements = root.optJSONArray("elements") ?: return null
+            if (elements.length() == 0) return null
+
+            val descLow = rawUmisteni.lowercase(Locale.ROOT)
+            val wantsRepeater = descLow.contains("převaděč") || descLow.contains("prevadec") || descLow.contains("tv") || descLow.contains("vysílač") || descLow.contains("vysilac")
+            val wantsWater = descLow.contains("vodojem") || descLow.contains("vodárn") || descLow.contains("vodarn")
+            val wantsChimney = descLow.contains("komín") || descLow.contains("komin") || descLow.contains("teplárn") || descLow.contains("cukrovar")
+            val wantsSilo = descLow.contains("silo")
+            val wantsLookout = descLow.contains("rozhledn") || descLow.contains("vyhlíd")
+            val wantsChurch = descLow.contains("kostel")
+
+            val placeTokens = rawUmisteni.split(',', ' ', '-', '/')
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter {
+                    it.length >= 4 &&
+                        it !in setOf("stožár", "stozar", "příhradový", "betonový", "kotvený", "vysílač", "převaděč", "vodojem", "vodárna")
+                }
+                .distinct()
+
+            data class ScoredMast(val lat: Double, val lon: Double, val score: Int, val label: String)
+            val candidates = mutableListOf<ScoredMast>()
+
+            for (i in 0 until elements.length()) {
+                val el = elements.optJSONObject(i) ?: continue
+                val center = el.optJSONObject("center")
+                val lat = el.optDouble("lat", center?.optDouble("lat", Double.NaN) ?: Double.NaN)
+                val lon = el.optDouble("lon", center?.optDouble("lon", Double.NaN) ?: Double.NaN)
+                if (!BtsGeoUtils.isValidCzechCoord(lat, lon)) continue
+
+                val tags = el.optJSONObject("tags") ?: continue
+                val manMade = tags.optString("man_made", "").lowercase(Locale.ROOT)
+                val towerType = tags.optString("tower:type", "").lowercase(Locale.ROOT)
+                val telecom = tags.optString("telecom", "").lowercase(Locale.ROOT)
+                val name = tags.optString("name", "").trim()
+                val description = tags.optString("description", "").trim()
+                val combined = "$name $description ${tags.optString("operator", "")} $manMade $towerType $telecom".lowercase(Locale.ROOT)
+
+                var score = 0
+                val isCommTower = towerType.contains("communication") || towerType.contains("television") ||
+                    towerType.contains("radio") || manMade == "communications_tower" || telecom.isNotEmpty()
+                if (isCommTower) score += 4
+
+                if (wantsRepeater && (towerType.contains("television") || towerType.contains("radio") ||
+                        combined.contains("převaděč") || combined.contains("prevadec") || combined.contains("vysílač") || isCommTower)
+                ) {
+                    score += 8
+                }
+                if (wantsWater && manMade == "water_tower") score += 10
+                if (wantsChimney && manMade == "chimney") score += 10
+                if (wantsSilo && manMade == "silo") score += 10
+                if (wantsLookout && (towerType.contains("observation") || combined.contains("rozhled"))) score += 10
+                if (wantsChurch && (combined.contains("kostel") || combined.contains("church"))) score += 8
+
+                var tokenMatches = 0
+                for (tok in placeTokens) {
+                    if (combined.contains(tok)) tokenMatches++
+                }
+                score += tokenMatches * 5
+
+                // Slight proximity tie-breaker within the 6 km radius
+                val distM = BtsGeoUtils.haversineDistanceMeters(centerLat, centerLon, lat, lon)
+                if (distM <= 3500.0) score += 1
+
+                if (score >= 5) {
+                    candidates.add(
+                        ScoredMast(
+                            lat = lat,
+                            lon = lon,
+                            score = score,
+                            label = name.ifBlank { "$manMade ${towerType}".trim() }
+                        )
+                    )
+                }
+            }
+
+            if (candidates.isEmpty()) return null
+            candidates.sortByDescending { it.score }
+            val top = candidates.first()
+            // Require clear distinction or matching landmark tags (don't pick blindly among tied ambiguous chimneys)
+            val tiedTopCount = candidates.count { it.score == top.score }
+            if (tiedTopCount > 1 && top.score < 10) return null
+
+            BtsGeocodeResult(
+                latitude = top.lat,
+                longitude = top.lon,
+                source = "OSM_MAST",
+                detail = top.label.ifBlank { "OSM telecom mast" }
+            )
         } catch (_: Exception) {
             null
         }
@@ -244,7 +437,8 @@ object BtsGeocoder {
                             object : Geocoder.GeocodeListener {
                                 override fun onGeocode(addresses: MutableList<Address>) {
                                     val valid = addresses.firstOrNull {
-                                        BtsGeoUtils.isValidCzechCoord(it.latitude, it.longitude)
+                                        BtsGeoUtils.isValidCzechCoord(it.latitude, it.longitude) &&
+                                            (!it.thoroughfare.isNullOrBlank() || !it.featureName.isNullOrBlank())
                                     }
                                     cont.resume(valid?.let { it.latitude to it.longitude })
                                 }
@@ -261,7 +455,10 @@ object BtsGeocoder {
             } else {
                 withContext(Dispatchers.IO) {
                     val list = geocoder.getFromLocationName(query, 3, 48.4, 12.0, 51.1, 18.95)
-                    val valid = list?.firstOrNull { BtsGeoUtils.isValidCzechCoord(it.latitude, it.longitude) }
+                    val valid = list?.firstOrNull {
+                        BtsGeoUtils.isValidCzechCoord(it.latitude, it.longitude) &&
+                            (!it.thoroughfare.isNullOrBlank() || !it.featureName.isNullOrBlank())
+                    }
                     valid?.let { it.latitude to it.longitude }
                 }
             }
@@ -275,7 +472,7 @@ object BtsGeocoder {
             var conn: HttpURLConnection? = null
             try {
                 val encoded = URLEncoder.encode(query, "UTF-8")
-                val url = URL("https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=cz&q=$encoded")
+                val url = URL("https://nominatim.openstreetmap.org/search?format=json&limit=3&countrycodes=cz&addressdetails=1&q=$encoded")
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 5000
@@ -285,8 +482,16 @@ object BtsGeocoder {
                 if (conn.responseCode == 200) {
                     val body = conn.inputStream.bufferedReader().use { it.readText() }
                     val arr = JSONArray(body)
-                    if (arr.length() > 0) {
-                        val obj = arr.getJSONObject(0)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.getJSONObject(i)
+                        val osmClass = obj.optString("class", "").lowercase(Locale.ROOT)
+                        val osmType = obj.optString("type", "").lowercase(Locale.ROOT)
+                        // Reject municipal/administrative center centroids
+                        if (osmClass in setOf("boundary", "place") ||
+                            osmType in setOf("administrative", "city", "town", "village", "municipality", "county")
+                        ) {
+                            continue
+                        }
                         val lat = obj.optString("lat").toDoubleOrNull()
                         val lon = obj.optString("lon").toDoubleOrNull()
                         if (BtsGeoUtils.isValidCzechCoord(lat, lon)) {

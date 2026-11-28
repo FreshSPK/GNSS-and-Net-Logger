@@ -114,14 +114,25 @@ object BtsGeoUtils {
      */
     fun coordSourcePriority(source: String): Int = when (source.uppercase(Locale.ROOT)) {
         "MANUAL" -> 100
-        "CLF", "NTM", "KML", "IMPORT", "DEMO_FEKT" -> 85
+        "CLF", "NTM", "KML", "GPX", "GEOJSON", "IMPORT", "DEMO_FEKT" -> 85
         "RUIAN" -> 80
+        "OSM_MAST" -> 75
         "CELLMAPPER" -> 70
         "GEOCODER", "NOMINATIM" -> 55
         "BEACONDB" -> 45
         "OPENCELLID" -> 40
         "CELLMAPPER_LOG" -> 25
         else -> 0
+    }
+
+    /**
+     * Returns true if [source] represents a physical mast / cadastre coordinate (~2–30 m),
+     * false if it is a coarse RF coverage centroid (~500–3500 m).
+     */
+    fun isExactMastCoordSource(source: String): Boolean = when (source.uppercase(Locale.ROOT)) {
+        "MANUAL", "CLF", "NTM", "KML", "GPX", "GEOJSON", "IMPORT", "DEMO_FEKT",
+        "RUIAN", "OSM_MAST", "CELLMAPPER" -> true
+        else -> false
     }
 
     private val MAST_JARGON_KEYWORDS = listOf(
@@ -131,7 +142,13 @@ object BtsGeoUtils {
         "věž", "vez", "kostel", "střecha", "strecha", "hala", "haly", "areál",
         "areal", "oc ", "lzs", "tunel", "budova", "hotel", "nemocnice",
         "datacentrum", "škola", "skola", "úřad", "urad", "kancelář", "rozhledna",
-        "k.ú.", "k. u.", "p.č.", "parc.", "parcela", "č.p.", "č.ev.", "u nádraží"
+        "k.ú.", "k. u.", "p.č.", "parc.", "parcela", "č.p.", "č.ev.", "u nádraží",
+        "převaděč", "prevadec", "tv přev", "vysílač", "vysilac", "kopec", "vrch",
+        "kóta", "kota", "výšina", "vysina", "rozhledn", "silnice", "dálnice",
+        "dalnice", "kolej", "nádraží", "nadrazi", "gymnázium", "gymnazium",
+        "stadion", "hřiště", "hriste", "rozvodna", "teplárna", "teplarna",
+        "cukrovar", "továrna", "tovarna", "statek", "samota", "v lese", "hájenka",
+        "hajenka", "sjezdovka", "rozcestí", "rozcesti", "vodní nádrž"
     )
 
     private fun stripNotesAndPrefixes(part: String): String {
@@ -156,9 +173,21 @@ object BtsGeoUtils {
     }
 
     /**
+     * Extracts just the municipality name (e.g., "Tišnov" from "Tišnov, TV převaděč")
+     * for bounding spatial mast searches (NEVER saved directly as a tower pin).
+     */
+    fun extractMunicipalityQuery(rawUmisteni: String): String? {
+        val firstPart = rawUmisteni.split(",")
+            .map { stripNotesAndPrefixes(it) }
+            .firstOrNull { it.isNotBlank() } ?: return null
+        val base = firstPart.substringBefore(" - ").trim()
+        return base.takeIf { it.length >= 2 }
+    }
+
+    /**
      * Generates ranked Czech address queries for CUZK RUIAN GeocodeSOE (without ", Czechia").
-     * Example: "Brno - Královo Pole, Technická 3082/12, indoor FEKT" ->
-     *   ["Brno - Královo Pole, Technická 3082/12", "Technická 3082/12, Brno", "Brno - Královo Pole"]
+     * Strictly requires at least a street/locality segment after the municipality so town-center
+     * centroids are NEVER stored as exact RUIAN tower pins.
      */
     fun buildRuianAddressQueries(rawUmisteni: String): List<String> {
         val rawParts = rawUmisteni.split(",").map { it.trim() }.filter { it.isNotBlank() }
@@ -178,26 +207,19 @@ object BtsGeoUtils {
             if (kept.size >= 3) break
         }
 
-        if (kept.isEmpty()) return emptyList()
+        if (kept.size < 2) return emptyList()
         val results = linkedSetOf<String>()
         val cityFull = kept[0]
         val baseCity = cityFull.substringBefore(" - ").trim()
+        val streetPart = kept[1]
 
-        if (kept.size >= 2) {
-            val streetPart = kept[1]
-            // Full form: "Technická 3082/12, Brno" works especially well in RUIAN GeocodeSOE
-            results.add("$streetPart, $baseCity")
-            results.add("$cityFull, $streetPart")
-            // Also try without orientation number if slash notation (e.g., 3082/12 -> 3082)
-            val slashMatch = Regex("^(.+?\\s+\\d+)/\\d+$").find(streetPart)
-            if (slashMatch != null) {
-                results.add("${slashMatch.groupValues[1]}, $baseCity")
-            }
-        }
-        // Only add bare municipality when there is no mast-only hint ambiguity or as last candidate
-        if (kept.size == 1) {
-            results.add(baseCity)
-            if (cityFull != baseCity) results.add(cityFull)
+        // Full form: "Technická 3082/12, Brno" works especially well in RUIAN GeocodeSOE
+        results.add("$streetPart, $baseCity")
+        results.add("$cityFull, $streetPart")
+        // Also try without orientation number if slash notation (e.g., 3082/12 -> 3082)
+        val slashMatch = Regex("^(.+?\\s+\\d+)/\\d+$").find(streetPart)
+        if (slashMatch != null) {
+            results.add("${slashMatch.groupValues[1]}, $baseCity")
         }
         return results.filter { it.length >= 2 }.toList()
     }
@@ -228,6 +250,79 @@ object BtsGeoUtils {
 
         val joined = kept.take(2).joinToString(", ")
         return "$joined, Czechia"
+    }
+
+    /**
+     * Parses Czech coordinates from decimal ("49.34338, 16.40965") or GSMweb DMS
+     * ("Loc: 49°20'36.18\"N 16°24'34.73\"E") or DM ("49°20.603'N 16°24.579'E") strings.
+     */
+    fun parseFlexibleCzechCoords(raw: String): Pair<Double, Double>? {
+        val normalized = raw
+            .replace("Loc:", "", ignoreCase = true)
+            .replace('′', '\'')
+            .replace('’', '\'')
+            .replace('‘', '\'')
+            .replace('″', '"')
+            .replace('”', '"')
+            .replace('“', '"')
+            .trim()
+        if (normalized.isBlank()) return null
+
+        // 1. DMS: 49°20'36.18"N 16°24'34.73"E (also allows N/E before or after, decimal comma or dot)
+        val dmsRegex = Regex(
+            """([NS])?\s*(\d{1,2})\s*[°]\s*(\d{1,2})\s*[']\s*(\d{1,2}(?:[.,]\d+)?)\s*["]?\s*([NS])?""" +
+                """[\s,;/]+""" +
+                """([EW])?\s*(\d{1,2})\s*[°]\s*(\d{1,2})\s*[']\s*(\d{1,2}(?:[.,]\d+)?)\s*["]?\s*([EW])?""",
+            RegexOption.IGNORE_CASE
+        )
+        dmsRegex.find(normalized)?.let { m ->
+            val nsHem = (m.groupValues[1].ifBlank { m.groupValues[5] }).uppercase(Locale.ROOT)
+            val ewHem = (m.groupValues[6].ifBlank { m.groupValues[10] }).uppercase(Locale.ROOT)
+            val latDeg = m.groupValues[2].toDoubleOrNull() ?: return null
+            val latMin = m.groupValues[3].toDoubleOrNull() ?: return null
+            val latSec = m.groupValues[4].replace(',', '.').toDoubleOrNull() ?: return null
+            val lonDeg = m.groupValues[7].toDoubleOrNull() ?: return null
+            val lonMin = m.groupValues[8].toDoubleOrNull() ?: return null
+            val lonSec = m.groupValues[9].replace(',', '.').toDoubleOrNull() ?: return null
+            if (latMin >= 60.0 || latSec >= 60.0 || lonMin >= 60.0 || lonSec >= 60.0) return null
+            var lat = latDeg + latMin / 60.0 + latSec / 3600.0
+            var lon = lonDeg + lonMin / 60.0 + lonSec / 3600.0
+            if (nsHem == "S") lat = -lat
+            if (ewHem == "W") lon = -lon
+            if (isValidCzechCoord(lat, lon)) return lat to lon
+        }
+
+        // 2. DM: 49°20.603'N 16°24.579'E
+        val dmRegex = Regex(
+            """([NS])?\s*(\d{1,2})\s*[°]\s*(\d{1,2}(?:[.,]\d+)?)\s*[']?\s*([NS])?""" +
+                """[\s,;/]+""" +
+                """([EW])?\s*(\d{1,2})\s*[°]\s*(\d{1,2}(?:[.,]\d+)?)\s*[']?\s*([EW])?""",
+            RegexOption.IGNORE_CASE
+        )
+        dmRegex.find(normalized)?.let { m ->
+            val nsHem = (m.groupValues[1].ifBlank { m.groupValues[4] }).uppercase(Locale.ROOT)
+            val ewHem = (m.groupValues[5].ifBlank { m.groupValues[8] }).uppercase(Locale.ROOT)
+            val latDeg = m.groupValues[2].toDoubleOrNull() ?: return null
+            val latMin = m.groupValues[3].replace(',', '.').toDoubleOrNull() ?: return null
+            val lonDeg = m.groupValues[6].toDoubleOrNull() ?: return null
+            val lonMin = m.groupValues[7].replace(',', '.').toDoubleOrNull() ?: return null
+            if (latMin >= 60.0 || lonMin >= 60.0) return null
+            var lat = latDeg + latMin / 60.0
+            var lon = lonDeg + lonMin / 60.0
+            if (nsHem == "S") lat = -lat
+            if (ewHem == "W") lon = -lon
+            if (isValidCzechCoord(lat, lon)) return lat to lon
+        }
+
+        // 3. Decimal: "49.34338, 16.40965" or "49.34338N 16.40965E"
+        val decRegex = Regex("""(\d{2}[.,]\d{3,8})\s*[°]?\s*[NS]?[\s,;/]+(\d{2}[.,]\d{3,8})\s*[°]?\s*[EW]?""", RegexOption.IGNORE_CASE)
+        decRegex.find(normalized)?.let { m ->
+            val lat = m.groupValues[1].replace(',', '.').toDoubleOrNull()
+            val lon = m.groupValues[2].replace(',', '.').toDoubleOrNull()
+            if (isValidCzechCoord(lat, lon)) return lat!! to lon!!
+        }
+
+        return null
     }
 
     fun bandToApproxFreqMhz(bandRaw: String): Double? {

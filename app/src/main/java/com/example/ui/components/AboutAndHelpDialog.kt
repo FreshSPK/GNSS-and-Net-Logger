@@ -372,14 +372,14 @@ fun AboutAndHelpDialog(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isCs) {
-                                "• Přesná česká lokalizace BTS (ČÚZK RÚIAN + BeaconDB): adresy z GSMwebu (tlte/o2lte/vlte CSV) nyní překládá oficiální registr ČÚZK RÚIAN s přesností na budovu (~2–10 m); lesní a mimoměstské stožáry bez ulice či neznámé buňky automaticky dohledá BeaconDB (bez API klíče)\n" +
-                                "• Univerzální import BTS (.ntm / .clf / .kml / .zip / CellMapper): nově podporuje exporty NetMonster (.ntm, nm2300x), věžové i logovací CSV z CellMapperu (včetně párování přes eNodeB/gNodeB pro všechny sektory stožáru), soubory KML i vícenásobné .zip archivy\n" +
-                                "• Ochrana přesnosti souřadnic: hierarchie priorit (Ruční > CLF/NTM/KML > RÚIAN > CellMapper eNB > BeaconDB > OpenCelliD) zaručuje, že hrubší odhady nikdy nepřepíší přesné zaměření stožáru\n" +
-                                "• Základ z v1.7 & v1.6: komplexní štít Podvody (fúze gyro/mag/krokoměru, ΔNMEA, ADR, 3× čas UTC, FSPL strop, Dual-SIM, Simulator útoků) a vektorový PDF manuál"
+                                "• Přesná lokalizace BTS (ČÚZK RÚIAN + OSM Overpass + BeaconDB): adresy s ulicí překládá ČÚZK RÚIAN (~2–10 m); mimoměstské stožáry (TV převaděč, rozhledna, vodojem) nově hledá fyzicky přes OSM Overpass (OSM_MAST) bez falešného ukládání středu obce. Hrubé centroidy (OpenCelliD/BeaconDB) automaticky rozšiřují toleranci TA na ±4 500 m.\n" +
+                                "• Rozšířený import & nástroje BTS: podpora .ntm (vč. čárkových NetMonster exportů), .clf, .kml, .gpx, .geojson, CellMapper a .zip, rychlé vkládání DMS souřadnic z GSMweb Mapy (Loc: ...) a sdílení polohy s MOCN partnerem (TM ↔ O2).\n" +
+                                "• Nová mapová vrstva „Přesnost“ (L1+L5): vykresluje horizontální přesnost GNSS (≤ 2 m zeleně až > 25 m červeně) včetně živé kružnice nejistoty CEP68 a opticky rozprostře překryté MOCN stožáry.\n" +
+                                "• Základ z v1.7 & v1.6: komplexní štít Podvody (fúze gyro/mag/krokoměru, ΔNMEA, ADR, 3× čas UTC, FSPL strop, Dual-SIM, Simulátor útoků) a vektorový PDF manuál"
                             } else {
-                                "• Precision BTS Geolocation (CUZK RUIAN + BeaconDB): resolves Czech GSMweb street addresses via the official CUZK RUIAN registry to ~2–10 m building accuracy, and resolves rural/streetless masts or unknown cells via BeaconDB without any API key\n" +
-                                "• Universal Multi-Format BTS Import (.ntm / .clf / .kml / .zip / CellMapper): adds NetMonster .ntm / nm2300x, CellMapper eNodeB tower CSVs & signal logs (with co-located eNB sibling sector matching), KML placemarks, and multi-file .zip archives\n" +
-                                "• Coordinate Precision Hierarchy: Manual > CLF/NTM/KML > RUIAN > CellMapper eNB > BeaconDB > OpenCelliD ensures coarse crowdsourced centroids never overwrite exact mast coordinates\n" +
+                                "• Precision BTS Geolocation (CUZK RUIAN + OSM Overpass + BeaconDB): resolves Czech street addresses via CUZK RUIAN (~2–10 m) and rural masts physically via OSM Overpass (OSM_MAST) without storing misleading town-center pins. Coarse centroids widen TA tolerance to ±4,500 m to prevent false alarms.\n" +
+                                "• Expanded BTS Importer & Editor: supports NetMonster .ntm (including comma exports), .clf, .kml, .gpx, .geojson, CellMapper & .zip, smart DMS coordinate pasting (Loc: ...), GSMweb Map shortcut, and MOCN partner sharing (TM ↔ O2).\n" +
+                                "• New Map 'Accuracy' Layer (L1+L5): visualizes GNSS horizontal accuracy (≤ 2 m green to > 25 m red) with live CEP68 circle and fans overlapping MOCN pins.\n" +
                                 "• Full v1.7 / v1.6 Foundation: Spoofing & Jamming Shield (Gyro/Mag/Step sensor fusion, ΔNMEA, ADR phase, 3-clock UTC audit, FSPL ceiling, Dual-SIM check) and vector PDF manual"
                             },
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
@@ -427,11 +427,11 @@ fun AboutAndHelpDialog(
                 )
 
                 HelpSection(
-                    title = if (isCs) "4. Mapa (OpenStreetMap, Vrstva BTS & Živá trasa)" else "4. Map (OpenStreetMap, BTS Layer & Live Track)",
+                    title = if (isCs) "4. Mapa (OpenStreetMap, Vrstva BTS & Přesnost L1+L5)" else "4. Map (OpenStreetMap, BTS Layer & L1+L5 Accuracy)",
                     body = if (isCs) {
-                        "OpenStreetMap s tmavým/světlým režimem, vrstvou známých BTS vysílačů (T-Mobile, O2, Vodafone) a přímou RF spojnicí k obslužným BTS. Barevně vykresluje trasu podle RSRP (S1/S2), rychlosti, satelitů (< 5 až > 50) i PDOP (< 0,7 až > 3,5)."
+                        "OpenStreetMap s tmavým/světlým režimem, vrstvou známých BTS vysílačů (T-Mobile, O2, Vodafone) a přímou RF spojnicí k obslužným BTS. Barevně vykresluje trasu podle RSRP (S1/S2), rychlosti, satelitů (< 5 až > 50), PDOP (< 0,7 až > 3,5) i horizontální přesnosti GNSS (≤ 2 m až > 25 m s živou kružnicí CEP68)."
                     } else {
-                        "OpenStreetMap view with dark night-mode filter, known Czech BTS tower markers (T-Mobile, O2, Vodafone), and serving RF link lines. Renders color-coded tracks by RSRP (S1/S2), Speed, Satellites (< 5 to > 50), or PDOP (< 0.7 to > 3.5) both live and in replay."
+                        "OpenStreetMap view with dark night-mode filter, known Czech BTS tower markers (T-Mobile, O2, Vodafone), and serving RF link lines. Renders color-coded tracks by RSRP (S1/S2), Speed, Satellites (< 5 to > 50), PDOP (< 0.7 to > 3.5), or GNSS Accuracy (≤ 2 m to > 25 m with live CEP68 circle) both live and in replay."
                     }
                 )
 

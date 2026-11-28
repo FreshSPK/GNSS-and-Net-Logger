@@ -584,7 +584,8 @@ class TelemetryLoggingService : Service() {
                     satellitesUsed = gnss.satellitesUsedInFix,
                     satellitesInView = gnss.satellitesInView,
                     pdop = gnss.pdop,
-                    timestampMs = now
+                    timestampMs = now,
+                    horizontalAccuracyM = gnss.horizontalAccuracyM
                 )
             )
         }

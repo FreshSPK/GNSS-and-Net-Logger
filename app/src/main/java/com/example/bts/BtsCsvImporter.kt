@@ -16,6 +16,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
+import org.json.JSONObject
 
 data class BtsImportResult(
     val totalLines: Int,
@@ -124,7 +125,8 @@ object BtsCsvImporter {
                 val name = entry.name
                 val low = name.lowercase(Locale.ROOT)
                 val isSupported = low.endsWith(".csv") || low.endsWith(".clf") ||
-                    low.endsWith(".ntm") || low.endsWith(".txt") || low.endsWith(".kml")
+                    low.endsWith(".ntm") || low.endsWith(".txt") || low.endsWith(".kml") ||
+                    low.endsWith(".gpx") || low.endsWith(".geojson") || low.endsWith(".json")
                 if (!isSupported && !low.contains(".")) continue
 
                 val entryBuffered = BufferedInputStream(NonClosingInputStream(zis), 64 * 1024)
@@ -187,6 +189,36 @@ object BtsCsvImporter {
             (probeHead.startsWith("<?xml", ignoreCase = true) && probeHead.contains("<kml", ignoreCase = true))
         ) {
             return importKmlStream(
+                buffered = buffered,
+                charset = charset,
+                btsDao = btsDao,
+                hintedPlmn = hintedPlmn,
+                replaceOperator = replaceOperator,
+                clearedOperators = clearedOperators,
+                startMs = startMs,
+                onProgress = onProgress
+            )
+        }
+
+        if (lowerHint.endsWith(".gpx") || probeHead.startsWith("<gpx", ignoreCase = true) ||
+            (probeHead.startsWith("<?xml", ignoreCase = true) && probeHead.contains("<gpx", ignoreCase = true))
+        ) {
+            return importGpxStream(
+                buffered = buffered,
+                charset = charset,
+                btsDao = btsDao,
+                hintedPlmn = hintedPlmn,
+                replaceOperator = replaceOperator,
+                clearedOperators = clearedOperators,
+                startMs = startMs,
+                onProgress = onProgress
+            )
+        }
+
+        if (lowerHint.endsWith(".geojson") || lowerHint.endsWith(".json") ||
+            (probeHead.startsWith("{") && probeHead.contains("\"FeatureCollection\"", ignoreCase = true))
+        ) {
+            return importGeoJsonStream(
                 buffered = buffered,
                 charset = charset,
                 btsDao = btsDao,
@@ -512,6 +544,279 @@ object BtsCsvImporter {
         )
     }
 
+    private suspend fun importGpxStream(
+        buffered: BufferedInputStream,
+        charset: Charset,
+        btsDao: BtsDao,
+        hintedPlmn: String?,
+        replaceOperator: Boolean,
+        clearedOperators: MutableSet<String>,
+        startMs: Long,
+        onProgress: (processedLines: Int, importedCount: Int) -> Unit
+    ): BtsImportResult {
+        var totalWaypoints = 0
+        var importedCount = 0
+        var withCoordsCount = 0
+        var skippedCount = 0
+        val operatorsFound = mutableSetOf<String>()
+        val batchesByPlmn = mutableMapOf<String, MutableList<BtsTowerEntity>>()
+        val enodebAnchorsByPlmn = mutableMapOf<String, MutableList<BtsTowerEntity>>()
+
+        val latAttrRegex = Regex("""\blat\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val lonAttrRegex = Regex("""\blon\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val nameRegex = Regex("<name[^>]*>(.*?)</name>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val descRegex = Regex("<(?:desc|cmt)[^>]*>(.*?)</(?:desc|cmt)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val ciRegex = Regex("(?:cellid|cid|eci|ci)\\s*[:=]?\\s*(\\d{4,11})", RegexOption.IGNORE_CASE)
+        val enbRegex = Regex("(?:enodeb|gnodeb|enb|gnb)\\s*[:=]?\\s*(\\d{3,8})", RegexOption.IGNORE_CASE)
+        val tacRegex = Regex("(?:tac|lac)\\s*[:=]?\\s*(\\d{2,7})", RegexOption.IGNORE_CASE)
+        val pciRegex = Regex("(?:pci|psc)\\s*[:=]?\\s*(\\d{1,4})", RegexOption.IGNORE_CASE)
+        val plmnRegex = Regex("\\b(2300[123])\\b")
+
+        suspend fun flushAll() {
+            for ((plmn, list) in batchesByPlmn) {
+                if (list.isNotEmpty()) {
+                    if (replaceOperator && clearedOperators.add(plmn)) btsDao.deleteByOperator(plmn)
+                    btsDao.upsertPreservingCoords(plmn, list)
+                    list.clear()
+                }
+            }
+            for ((plmn, list) in enodebAnchorsByPlmn) {
+                if (list.isNotEmpty()) {
+                    if (replaceOperator && clearedOperators.add(plmn)) btsDao.deleteByOperator(plmn)
+                    btsDao.applyEnodebTowersPreservingPriority(plmn, list)
+                    list.clear()
+                }
+            }
+        }
+
+        fun stripXml(raw: String): String = raw
+            .replace("<![CDATA[", "")
+            .replace("]]>", "")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+        BufferedReader(InputStreamReader(buffered, charset), 64 * 1024).use { reader ->
+            val sb = StringBuilder()
+            var insideWpt = false
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (!insideWpt) {
+                    val startIdx = line.indexOf("<wpt", ignoreCase = true)
+                    if (startIdx >= 0) {
+                        insideWpt = true
+                        sb.setLength(0)
+                        sb.append(line.substring(startIdx)).append('\n')
+                    } else {
+                        continue
+                    }
+                } else {
+                    sb.append(line).append('\n')
+                }
+
+                if (insideWpt && (sb.contains("</wpt>", ignoreCase = true) || sb.contains("/>"))) {
+                    val textNow = sb.toString()
+                    if (!textNow.contains("</wpt>", ignoreCase = true) && textNow.indexOf("/>") < textNow.indexOf('>')) {
+                        // Continue reading until closing </wpt> if tag didn't self-close on <wpt .../>
+                    }
+                    if (!textNow.contains("</wpt>", ignoreCase = true) && !Regex("""<wpt[^>]*/>""", RegexOption.IGNORE_CASE).containsMatchIn(textNow)) {
+                        continue
+                    }
+                    insideWpt = false
+                    totalWaypoints++
+                    sb.setLength(0)
+
+                    val lat = latAttrRegex.find(textNow)?.groupValues?.get(1)?.replace(',', '.')?.toDoubleOrNull()
+                    val lon = lonAttrRegex.find(textNow)?.groupValues?.get(1)?.replace(',', '.')?.toDoubleOrNull()
+                    if (!BtsGeoUtils.isValidCzechCoord(lat, lon)) {
+                        skippedCount++
+                        continue
+                    }
+
+                    val name = nameRegex.find(textNow)?.groupValues?.get(1)?.let(::stripXml).orEmpty()
+                    val desc = descRegex.find(textNow)?.groupValues?.get(1)?.let(::stripXml).orEmpty()
+                    val combinedText = "$name $desc"
+                    val plmn = plmnRegex.find(combinedText)?.groupValues?.get(1)
+                        ?: BtsGeoUtils.normalizeCzechOperatorPlmn(combinedText)
+                        ?: hintedPlmn
+                        ?: "23001"
+
+                    val ci = ciRegex.find(combinedText)?.groupValues?.get(1)?.toLongOrNull()
+                    val enb = enbRegex.find(combinedText)?.groupValues?.get(1)?.toLongOrNull()
+                    val tac = tacRegex.find(combinedText)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    val pci = pciRegex.find(combinedText)?.groupValues?.get(1)?.toIntOrNull() ?: -1
+
+                    if (ci == null && enb == null) {
+                        skippedCount++
+                        continue
+                    }
+
+                    val resolvedEnb = enb ?: if (ci!! > 256L) ci ushr 8 else 0L
+                    val resolvedCi = ci ?: (resolvedEnb shl 8)
+                    val sector = if (ci != null) (ci and 0xFF).toInt() else 0
+
+                    val entity = BtsTowerEntity(
+                        operatorPlmn = plmn,
+                        cellId = resolvedCi,
+                        enodebId = resolvedEnb,
+                        sectorId = sector,
+                        pci = pci,
+                        tac = tac,
+                        locationName = name.ifBlank { desc },
+                        latitude = lat,
+                        longitude = lon,
+                        coordSource = "GPX"
+                    )
+                    operatorsFound.add(plmn)
+                    importedCount++
+                    withCoordsCount++
+
+                    if (ci != null) {
+                        batchesByPlmn.getOrPut(plmn) { ArrayList(BATCH_SIZE) }.add(entity)
+                    } else {
+                        enodebAnchorsByPlmn.getOrPut(plmn) { ArrayList(BATCH_SIZE) }.add(entity)
+                    }
+                    if (importedCount % BATCH_SIZE == 0) {
+                        flushAll()
+                        onProgress(totalWaypoints, importedCount)
+                    }
+                }
+            }
+            flushAll()
+            onProgress(totalWaypoints, importedCount)
+        }
+
+        return BtsImportResult(
+            totalLines = totalWaypoints,
+            importedCount = importedCount,
+            withCoordsCount = withCoordsCount,
+            skippedCount = skippedCount,
+            detectedFormat = "GPX Waypoints",
+            operatorsFound = operatorsFound,
+            durationMs = System.currentTimeMillis() - startMs
+        )
+    }
+
+    private suspend fun importGeoJsonStream(
+        buffered: BufferedInputStream,
+        charset: Charset,
+        btsDao: BtsDao,
+        hintedPlmn: String?,
+        replaceOperator: Boolean,
+        clearedOperators: MutableSet<String>,
+        startMs: Long,
+        onProgress: (processedLines: Int, importedCount: Int) -> Unit
+    ): BtsImportResult {
+        val text = BufferedReader(InputStreamReader(buffered, charset), 64 * 1024).use { it.readText() }
+        val root = JSONObject(text)
+        val features = root.optJSONArray("features")
+            ?: return BtsImportResult(0, 0, 0, 0, "Empty GeoJSON", emptySet(), System.currentTimeMillis() - startMs)
+
+        var importedCount = 0
+        var withCoordsCount = 0
+        var skippedCount = 0
+        val operatorsFound = mutableSetOf<String>()
+        val batchesByPlmn = mutableMapOf<String, MutableList<BtsTowerEntity>>()
+        val enodebAnchorsByPlmn = mutableMapOf<String, MutableList<BtsTowerEntity>>()
+
+        for (i in 0 until features.length()) {
+            val feat = features.optJSONObject(i) ?: continue
+            val geom = feat.optJSONObject("geometry") ?: run { skippedCount++; continue }
+            if (!geom.optString("type").equals("Point", ignoreCase = true)) {
+                skippedCount++
+                continue
+            }
+            val coords = geom.optJSONArray("coordinates") ?: run { skippedCount++; continue }
+            val lon = coords.optDouble(0, Double.NaN)
+            val lat = coords.optDouble(1, Double.NaN)
+            if (!BtsGeoUtils.isValidCzechCoord(lat, lon)) {
+                skippedCount++
+                continue
+            }
+
+            val props = feat.optJSONObject("properties") ?: JSONObject()
+            val opRaw = props.optString("operatorPlmn", "")
+                .ifBlank { props.optString("plmn", "") }
+                .ifBlank { props.optString("operator", "") }
+            val mcc = props.optString("mcc", "")
+            val mnc = props.optString("mnc", "")
+            val plmn = BtsGeoUtils.normalizeCzechOperatorPlmn(opRaw)
+                ?: (if (mcc == "230" && mnc.isNotBlank()) BtsGeoUtils.normalizeCzechOperatorPlmn("230${mnc.padStart(2, '0')}") else null)
+                ?: hintedPlmn
+                ?: "23001"
+
+            val ci = props.optString("cellId", "")
+                .ifBlank { props.optString("ci", "") }
+                .ifBlank { props.optString("eci", "") }
+                .toLongOrNull()
+            val enb = props.optString("enodebId", "")
+                .ifBlank { props.optString("enb", "") }
+                .ifBlank { props.optString("enodeb", "") }
+                .toLongOrNull()
+            if (ci == null && enb == null) {
+                skippedCount++
+                continue
+            }
+
+            val resolvedEnb = enb ?: if (ci!! > 256L) ci ushr 8 else 0L
+            val resolvedCi = ci ?: (resolvedEnb shl 8)
+            val sector = if (ci != null) (ci and 0xFF).toInt() else 0
+            val tac = props.optInt("tac", props.optInt("lac", 0))
+            val pci = props.optInt("pci", -1)
+            val band = props.optString("band", "")
+            val location = props.optString("locationName", "")
+                .ifBlank { props.optString("umisteni", "") }
+                .ifBlank { props.optString("name", "") }
+                .ifBlank { props.optString("title", "") }
+
+            val entity = BtsTowerEntity(
+                operatorPlmn = plmn,
+                cellId = resolvedCi,
+                enodebId = resolvedEnb,
+                sectorId = sector,
+                pci = pci,
+                tac = tac,
+                band = band,
+                locationName = location,
+                latitude = lat,
+                longitude = lon,
+                coordSource = "GEOJSON"
+            )
+            operatorsFound.add(plmn)
+            importedCount++
+            withCoordsCount++
+            if (ci != null) {
+                batchesByPlmn.getOrPut(plmn) { ArrayList(BATCH_SIZE) }.add(entity)
+            } else {
+                enodebAnchorsByPlmn.getOrPut(plmn) { ArrayList(BATCH_SIZE) }.add(entity)
+            }
+        }
+
+        for ((plmn, list) in batchesByPlmn) {
+            if (list.isNotEmpty()) {
+                if (replaceOperator && clearedOperators.add(plmn)) btsDao.deleteByOperator(plmn)
+                btsDao.upsertPreservingCoords(plmn, list)
+            }
+        }
+        for ((plmn, list) in enodebAnchorsByPlmn) {
+            if (list.isNotEmpty()) {
+                if (replaceOperator && clearedOperators.add(plmn)) btsDao.deleteByOperator(plmn)
+                btsDao.applyEnodebTowersPreservingPriority(plmn, list)
+            }
+        }
+        onProgress(features.length(), importedCount)
+
+        return BtsImportResult(
+            totalLines = features.length(),
+            importedCount = importedCount,
+            withCoordsCount = withCoordsCount,
+            skippedCount = skippedCount,
+            detectedFormat = "GeoJSON Towers",
+            operatorsFound = operatorsFound,
+            durationMs = System.currentTimeMillis() - startMs
+        )
+    }
+
     private fun isCommentLine(line: String): Boolean {
         return line.startsWith("#") || line.startsWith("//")
     }
@@ -616,8 +921,26 @@ object BtsCsvImporter {
             return Format.CLF
         }
 
-        // 3. Standard OpenCelliD CSV (headerless): radio,mcc,net,area,cell,unit,lon,lat,range,samples,...
-        // Note: OpenCelliD also starts with "LTE,230,1,...", so check comma delimiter, 11+ cols, or (lon@6, lat@7).
+        // 3. NetMonster .ntm / nm2300x.csv (supports ';', '\t', or ','): 4G,230,01,CID,TAC,[eNB,]PCI,Lat,Lon,Name
+        // Must run BEFORE OpenCelliD comma check because NetMonster places Lat before Lon (cols 6/7 or 7/8)
+        // whereas OpenCelliD places Lon at col 6 and Lat at col 7.
+        if (firstCols.size >= 8 &&
+            col0Up in setOf("2G", "3G", "4G", "5G", "GSM", "UMTS", "WCDMA", "LTE", "NR", "FDD", "TDD") &&
+            col1 == "230"
+        ) {
+            val c6 = parseDoubleCoord(firstCols.getOrNull(6))
+            val c7 = parseDoubleCoord(firstCols.getOrNull(7))
+            val c8 = parseDoubleCoord(firstCols.getOrNull(8))
+            val isOpenCellLonLatOrder = BtsGeoUtils.isValidCzechCoord(c7, c6)
+            val isNtmLatLonOrder = BtsGeoUtils.isValidCzechCoord(c6, c7) || BtsGeoUtils.isValidCzechCoord(c7, c8)
+            if (lowerHint.endsWith(".ntm") || firstDelim == ';' || firstDelim == '\t' ||
+                col0Up in setOf("2G", "3G", "4G", "5G") || (isNtmLatLonOrder && !isOpenCellLonLatOrder)
+            ) {
+                return Format.NETMONSTER_NTM
+            }
+        }
+
+        // 4. Standard OpenCelliD CSV (headerless): radio,mcc,net,area,cell,unit,lon,lat,range,samples,...
         if (firstDelim == ',' && firstCols.size >= 8) {
             val col6 = parseDoubleCoord(firstCols.getOrNull(6))
             val col7 = parseDoubleCoord(firstCols.getOrNull(7))
@@ -628,14 +951,6 @@ object BtsCsvImporter {
             ) {
                 return Format.OPENCELLID_CSV
             }
-        }
-
-        // 4. NetMonster .ntm / nm2300x.csv: 4G;230;01;CID;TAC;[eNB;]PCI;Lat;Lon;Name
-        if (firstCols.size >= 8 &&
-            col0Up in setOf("2G", "3G", "4G", "5G", "GSM", "UMTS", "WCDMA", "LTE", "NR", "FDD", "TDD") &&
-            col1 == "230"
-        ) {
-            return Format.NETMONSTER_NTM
         }
 
         // Fallback OpenCelliD check

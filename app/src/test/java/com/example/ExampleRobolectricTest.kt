@@ -1209,4 +1209,195 @@ class ExampleRobolectricTest {
             db.close()
         }
     }
+
+    @Test
+    fun testFlexibleDmsCoordsAndStreetlessRuianGuardAndOsmMastParsing() {
+        // 1. Exact GSMweb "Loc: 49°20'36.18"N 16°24'34.73"E" DMS coordinate parsing
+        val dms = BtsGeoUtils.parseFlexibleCzechCoords("""Loc: 49°20'36.18"N 16°24'34.73"E""")
+        assertNotNull(dms)
+        assertEquals(49.343383, dms!!.first, 0.0001)
+        assertEquals(16.409647, dms.second, 0.0001)
+
+        // DM & decimal variants
+        val dm = BtsGeoUtils.parseFlexibleCzechCoords("49°20.603'N 16°24.579'E")
+        assertNotNull(dm)
+        assertEquals(49.343383, dm!!.first, 0.0002)
+
+        val dec = BtsGeoUtils.parseFlexibleCzechCoords("49.34929, 16.42580")
+        assertNotNull(dec)
+        assertEquals(49.34929, dec!!.first, 0.00001)
+        assertEquals(16.42580, dec.second, 0.00001)
+
+        // 2. Streetless descriptions must NEVER produce RUIAN town-center queries
+        assertTrue(BtsGeoUtils.buildRuianAddressQueries("Tišnov").isEmpty())
+        assertTrue(BtsGeoUtils.buildRuianAddressQueries("Tišnov, TV převaděč").isEmpty())
+        assertTrue(BtsGeoUtils.buildRuianAddressQueries("Tišnov, stožár vodojem").isEmpty())
+        val streetQueries = BtsGeoUtils.buildRuianAddressQueries("Tišnov, Na Hrádku 20, gymnázium")
+        assertTrue(streetQueries.isNotEmpty())
+        assertTrue(streetQueries.first().contains("Na Hrádku 20"))
+
+        // 3. Overpass OSM physical mast parser picks TV repeater over generic building/tower
+        val overpassJson = """
+            {
+              "elements": [
+                {
+                  "type": "node",
+                  "id": 1001,
+                  "lat": 49.3480,
+                  "lon": 16.4230,
+                  "tags": {
+                    "man_made": "tower",
+                    "tower:type": "observation",
+                    "name": "Rozhledna Klucanina"
+                  }
+                },
+                {
+                  "type": "node",
+                  "id": 1002,
+                  "lat": 49.34338,
+                  "lon": 16.40965,
+                  "tags": {
+                    "man_made": "mast",
+                    "tower:type": "communication",
+                    "name": "Tišnov, TV převaděč"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedMast = BtsGeocoder.parseOverpassMastResponse(
+            jsonBody = overpassJson,
+            rawUmisteni = "Tišnov, TV převaděč",
+            centerLat = 49.3485,
+            centerLon = 16.4235
+        )
+        assertNotNull(parsedMast)
+        assertEquals("OSM_MAST", parsedMast!!.source)
+        assertEquals(49.34338, parsedMast.latitude, 0.0001)
+        assertEquals(16.40965, parsedMast.longitude, 0.0001)
+    }
+
+    @Test
+    fun testGpxGeojsonCommaNtmImportsAndMocnPartnerSharing() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = db.btsDao()
+            val repo = BtsRepository(context, dao)
+            runBlocking {
+                // 1. Comma-delimited NetMonster .ntm
+                val ntmComma = """
+                    4G,230,01,237686101,25400,111,49.34338,16.40965,"Tišnov, TV převaděč"
+                """.trimIndent()
+                val ntmRes = BtsCsvImporter.importStream(
+                    inputStream = ByteArrayInputStream(ntmComma.toByteArray()),
+                    btsDao = dao,
+                    defaultOperatorPlmn = "23001",
+                    fileNameHint = "tisnov.ntm",
+                    replaceOperator = false
+                )
+                assertEquals(1, ntmRes.importedCount)
+                val ntmRow = dao.findByPlmnAndCellId("23001", 237686101L)!!
+                assertEquals("NTM", ntmRow.coordSource)
+                assertEquals(49.34338, ntmRow.latitude!!, 0.0001)
+
+                // 2. GPX <wpt> import
+                val gpxXml = """
+                    <?xml version="1.0" encoding="UTF-8"?>
+                    <gpx version="1.1">
+                      <wpt lat="49.34400" lon="16.41050">
+                        <name>eNB 928492 Tišnov Květnice</name>
+                        <desc>23003 CI 237686528 TAC 25403 800M</desc>
+                      </wpt>
+                    </gpx>
+                """.trimIndent()
+                val gpxRes = BtsCsvImporter.importStream(
+                    inputStream = ByteArrayInputStream(gpxXml.toByteArray()),
+                    btsDao = dao,
+                    defaultOperatorPlmn = "23003",
+                    fileNameHint = "tisnov.gpx",
+                    replaceOperator = false
+                )
+                assertEquals(1, gpxRes.importedCount)
+                val gpxRow = dao.findByPlmnAndCellId("23003", 237686528L)!!
+                assertEquals("GPX", gpxRow.coordSource)
+
+                // 3. GeoJSON FeatureCollection import
+                val geoJson = """
+                    {
+                      "type": "FeatureCollection",
+                      "features": [
+                        {
+                          "type": "Feature",
+                          "geometry": { "type": "Point", "coordinates": [16.42580, 49.34929] },
+                          "properties": {
+                            "plmn": "23001",
+                            "cellId": 237686027,
+                            "enodebId": 928461,
+                            "tac": 25400,
+                            "band": "800",
+                            "name": "Tišnov, Na Hrádku 20, gymnázium"
+                          }
+                        }
+                      ]
+                    }
+                """.trimIndent()
+                val gjRes = BtsCsvImporter.importStream(
+                    inputStream = ByteArrayInputStream(geoJson.toByteArray()),
+                    btsDao = dao,
+                    defaultOperatorPlmn = null,
+                    fileNameHint = "towers.geojson",
+                    replaceOperator = false
+                )
+                assertEquals(1, gjRes.importedCount)
+                val gjRow = dao.findByPlmnAndCellId("23001", 237686027L)!!
+                assertEquals("GEOJSON", gjRow.coordSource)
+
+                // 4. MOCN partner coordinate sharing (23001 T-Mobile -> 23002 O2 CZ on same eNB 928491)
+                dao.upsertBatch(
+                    listOf(
+                        BtsTowerEntity(
+                            operatorPlmn = "23001",
+                            cellId = 237686011L,
+                            enodebId = 928491L,
+                            sectorId = 11,
+                            band = "800",
+                            locationName = "Tišnov, TV převaděč",
+                            latitude = null,
+                            longitude = null
+                        ),
+                        BtsTowerEntity(
+                            operatorPlmn = "23002",
+                            cellId = 237686080L,
+                            enodebId = 928491L,
+                            sectorId = 80,
+                            band = "800",
+                            locationName = "Tišnov, TV převaděč",
+                            latitude = null,
+                            longitude = null
+                        )
+                    )
+                )
+                repo.saveSiteCoordinates(
+                    plmn = "23001",
+                    cellId = 237686011L,
+                    enodebId = 928491L,
+                    locationName = "Tišnov, TV převaděč",
+                    lat = 49.34338,
+                    lon = 16.40965,
+                    source = "MANUAL",
+                    applyToEntireSite = true,
+                    shareWithMocnPartner = true
+                )
+                val o2Shared = dao.findByPlmnAndCellId("23002", 237686080L)!!
+                assertEquals(49.34338, o2Shared.latitude!!, 0.0001)
+                assertEquals(16.40965, o2Shared.longitude!!, 0.0001)
+                assertEquals("MANUAL", o2Shared.coordSource)
+            }
+        } finally {
+            db.close()
+        }
+    }
 }

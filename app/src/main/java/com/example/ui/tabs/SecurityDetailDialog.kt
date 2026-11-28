@@ -312,9 +312,9 @@ fun getSecurityCheckGuide(checkId: String, isCs: Boolean): SecurityCheckGuide {
 
         checkId.endsWith("_ta_vs_bts") -> SecurityCheckGuide(
             whatItMeans = if (isCs) {
-                "Timing Advance (TA) určuje přesnou dobu šíření rádiového signálu mezi mobilem a vysílačem. Porovnání vzdálenosti z TA se skutečnou GPS polohou BTS v databázi odhalí podvržený vysílač (IMSI Catcher), který je mnohem blíže než oficiální BTS."
+                "Timing Advance (TA) určuje přesnou dobu šíření rádiového signálu mezi mobilem a vysílačem. Porovnání vzdálenosti z TA se skutečnou GPS polohou BTS v databázi odhalí podvržený vysílač (IMSI Catcher), který je mnohem blíže než oficiální BTS. Pro hrubé odhady pokrytí (OpenCelliD, BeaconDB) aplikace automaticky rozšiřuje toleranci, aby nedocházelo k planým poplachům."
             } else {
-                "Timing Advance (TA) measures actual radio propagation time between UE and serving tower. Comparing TA distance against the database BTS range exposes rogue transmitters operating much closer than the real mast."
+                "Timing Advance (TA) measures actual radio propagation time between UE and serving tower. Comparing TA distance against the database BTS range exposes rogue transmitters operating much closer than the real mast. Coarse coverage centroids (OpenCelliD, BeaconDB) automatically use a wider tolerance to prevent false positives."
             },
             howItIsCalculated = if (isCs) {
                 "TA_vzdálenost = TA × krok (1× = 78,12 m LTE, 2× = 156,24 m).\n" +
@@ -324,9 +324,11 @@ fun getSecurityCheckGuide(checkId: String, isCs: Boolean): SecurityCheckGuide {
                     "ΔTA = TA_range − Haversine_BTS_distance [m]."
             },
             thresholds = if (isCs) {
-                "OK: |ΔTA| ≤ 1 500 m · WARNING (+35 b.): |ΔTA| > 1 500 m · CRITICAL (+65 b.): |ΔTA| > 3 500 m (při BTS < 30 km)."
+                "Přesný stožár (RÚIAN, OSM_MAST, CLF/NTM, Ruční): OK ≤ 1 500 m · WARNING (+35 b.) > 1 500 m · CRITICAL (+65 b.) > 3 500 m.\n" +
+                    "Hrubý centroid (BeaconDB, OpenCelliD, Geocoder): OK ≤ 4 500 m · WARNING (+25 b.) > 4 500 m."
             } else {
-                "OK: |ΔTA| ≤ 1,500 m · WARNING (+35 pts): |ΔTA| > 1,500 m · CRITICAL (+65 pts): |ΔTA| > 3,500 m (when BTS < 30 km)."
+                "Exact mast (RUIAN, OSM_MAST, CLF/NTM, Manual): OK ≤ 1,500 m · WARNING (+35 pts) > 1,500 m · CRITICAL (+65 pts) > 3,500 m.\n" +
+                    "Coarse centroid (BeaconDB, OpenCelliD, Geocoder): OK ≤ 4,500 m · WARNING (+25 pts) > 4,500 m."
             }
         )
 

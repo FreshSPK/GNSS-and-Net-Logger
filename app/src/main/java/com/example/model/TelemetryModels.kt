@@ -251,7 +251,8 @@ data class MapTrailPoint(
     val satellitesUsed: Int,
     val satellitesInView: Int = 0,
     val pdop: Float,
-    val timestampMs: Long
+    val timestampMs: Long,
+    val horizontalAccuracyM: Float = 0f
 )
 
 enum class LogTriggerMode {

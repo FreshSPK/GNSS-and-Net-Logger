@@ -294,7 +294,8 @@ class SignalLoggerApp : Application() {
                                 satellitesUsed = g.satellitesUsedInFix,
                                 satellitesInView = g.satellitesInView,
                                 pdop = g.pdop,
-                                timestampMs = now
+                                timestampMs = now,
+                                horizontalAccuracyM = g.horizontalAccuracyM
                             )
                         )
                     }

@@ -37,6 +37,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.bts.BtsGeoUtils
 import com.example.data.db.TelemetryRecord
 import com.example.model.ThreatSeverity
 import com.example.service.TelemetryLoggingService
@@ -623,10 +624,14 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (showBtsDatabaseDialog) {
+                    val refCoords = if (gnssState.hasFix && BtsGeoUtils.isValidCzechCoord(gnssState.latitude, gnssState.longitude)) {
+                        gnssState.latitude to gnssState.longitude
+                    } else null
                     BtsDatabaseDialog(
                         btsRepository = app.btsRepository,
                         lang = currentLang,
                         initialQuery = btsDialogInitialQuery,
+                        referenceLocation = refCoords,
                         onDismiss = { showBtsDatabaseDialog = false },
                         onShowTowerOnMap = { lat, lon, label ->
                             showBtsDatabaseDialog = false

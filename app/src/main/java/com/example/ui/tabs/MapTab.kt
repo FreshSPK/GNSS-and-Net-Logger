@@ -65,17 +65,21 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 
 enum class MapVisualizationMode {
     RSRP_SIGNAL,
     SPEED,
     SATELLITES,
     PDOP,
+    ACCURACY,
     BTS_ONLY
 }
 
@@ -111,7 +115,8 @@ private fun computeSegmentColor(
     sim2Rsrp: Int?,
     speedKmh: Float,
     satellitesUsed: Int,
-    pdop: Float
+    pdop: Float,
+    horizontalAccuracyM: Float = 0f
 ): Int {
     return when (mode) {
         MapVisualizationMode.RSRP_SIGNAL -> {
@@ -149,6 +154,16 @@ private fun computeSegmentColor(
                 pdop < 2.5f -> AndroidColor.parseColor("#F97316")          // Orange
                 pdop <= 3.5f -> AndroidColor.parseColor("#8B5CF6")         // Distinct Violet
                 else -> AndroidColor.parseColor("#F43F5E")                 // Red (Worst)
+            }
+        }
+        MapVisualizationMode.ACCURACY -> {
+            when {
+                satellitesUsed < 4 || horizontalAccuracyM <= 0f -> AndroidColor.parseColor("#64748B")
+                horizontalAccuracyM <= 2.0f -> AndroidColor.parseColor("#10B981") // Dual-freq L1+L5 High
+                horizontalAccuracyM <= 5.0f -> AndroidColor.parseColor("#EAB308") // Very good
+                horizontalAccuracyM <= 12.0f -> AndroidColor.parseColor("#F97316") // Moderate
+                horizontalAccuracyM <= 25.0f -> AndroidColor.parseColor("#8B5CF6") // Degraded
+                else -> AndroidColor.parseColor("#F43F5E") // Poor / Jamming / Indoor
             }
         }
         MapVisualizationMode.BTS_ONLY -> AndroidColor.TRANSPARENT
@@ -231,6 +246,7 @@ fun MapTab(
     var mapViewInstance by remember { mutableStateOf<MapView?>(null) }
     var locationMarker by remember { mutableStateOf<Marker?>(null) }
     var selectedPointMarker by remember { mutableStateOf<Marker?>(null) }
+    var accuracyCircleOverlay by remember { mutableStateOf<Polygon?>(null) }
     var activeMode by remember { mutableStateOf(MapVisualizationMode.RSRP_SIGNAL) }
     var mapRsrpSimSlot by remember {
         mutableStateOf(if (cellular.sim2.isDataActive && !cellular.sim1.isDataActive) 2 else 1)
@@ -413,7 +429,8 @@ fun MapTab(
                         sim2Rsrp = r.sim2Rsrp,
                         speedKmh = r.speedKmh,
                         satellitesUsed = r.satellitesUsedInFix,
-                        pdop = r.pdop
+                        pdop = r.pdop,
+                        horizontalAccuracyM = r.horizontalAccuracyM
                     )
 
                     if (curPoints.isEmpty()) {
@@ -491,7 +508,8 @@ fun MapTab(
                         sim2Rsrp = p.sim2Rsrp,
                         speedKmh = p.speedKmh,
                         satellitesUsed = p.satellitesUsed,
-                        pdop = p.pdop
+                        pdop = p.pdop,
+                        horizontalAccuracyM = p.horizontalAccuracyM
                     )
 
                     if (curPoints.isEmpty()) {
@@ -534,6 +552,40 @@ fun MapTab(
         mv.invalidate()
     }
 
+    // Live CEP68 GNSS horizontal accuracy circle overlay when ACCURACY mode is active
+    LaunchedEffect(activeMode, gnss.latitude, gnss.longitude, gnss.horizontalAccuracyM, gnss.satellitesUsedInFix, gnss.pdop, gnss.hasFix, replayRecords, mapViewInstance) {
+        val mv = mapViewInstance ?: return@LaunchedEffect
+        accuracyCircleOverlay?.let { mv.overlays.remove(it) }
+        accuracyCircleOverlay = null
+        if (activeMode == MapVisualizationMode.ACCURACY && replayRecords == null &&
+            gnss.hasFix && (gnss.latitude != 0.0 || gnss.longitude != 0.0) &&
+            gnss.horizontalAccuracyM > 0f && gnss.horizontalAccuracyM <= 250f
+        ) {
+            val accColor = computeSegmentColor(
+                mode = MapVisualizationMode.ACCURACY,
+                simSlot = 1,
+                sim1Rsrp = null,
+                sim2Rsrp = null,
+                speedKmh = 0f,
+                satellitesUsed = gnss.satellitesUsedInFix,
+                pdop = gnss.pdop,
+                horizontalAccuracyM = gnss.horizontalAccuracyM
+            )
+            val circle = Polygon(mv).apply {
+                points = Polygon.pointsAsCircle(
+                    GeoPoint(gnss.latitude, gnss.longitude),
+                    gnss.horizontalAccuracyM.toDouble()
+                )
+                fillPaint.color = AndroidColor.argb(46, AndroidColor.red(accColor), AndroidColor.green(accColor), AndroidColor.blue(accColor))
+                outlinePaint.color = accColor
+                outlinePaint.strokeWidth = 3.5f
+            }
+            mv.overlays.add(circle)
+            accuracyCircleOverlay = circle
+        }
+        mv.invalidate()
+    }
+
     // Render BTS Layer: Serving BTS markers, RF link lines from UE to BTS, Focused BTS, and nearby towers
     LaunchedEffect(
         showBtsLayer,
@@ -564,12 +616,24 @@ fun MapTab(
         } else null
 
         val servingCoords = mutableSetOf<String>()
+        val occupiedMarkerCoords = mutableListOf<Pair<Double, Double>>()
+
+        fun displayPointFanned(rawLat: Double, rawLon: Double): GeoPoint {
+            val overlapCount = occupiedMarkerCoords.count { (la, lo) ->
+                kotlin.math.abs(la - rawLat) < 0.00005 && kotlin.math.abs(lo - rawLon) < 0.00005
+            }
+            occupiedMarkerCoords.add(rawLat to rawLon)
+            if (overlapCount == 0) return GeoPoint(rawLat, rawLon)
+            val angle = (overlapCount - 1) * (Math.PI / 3.0)
+            return GeoPoint(rawLat + 0.00009 * sin(angle), rawLon + 0.00013 * cos(angle))
+        }
 
         // 1. Serving SIM 1 & SIM 2 BTS + RF Link Line (skip dashed link line in BTS_ONLY pure map mode)
         val servingMatches = listOf(1 to cellular.sim1.btsMatch, 2 to cellular.sim2.btsMatch)
         for ((slot, match) in servingMatches) {
             if (match?.latitude != null && match.longitude != null) {
                 val btsPt = GeoPoint(match.latitude, match.longitude)
+                val markerDisplayPt = displayPointFanned(match.latitude, match.longitude)
                 val siteKey = "${match.operatorPlmn}:${match.enodebId}:${match.locationName}"
                 servingCoords.add(siteKey)
                 val opArgb = operatorMarkerArgb(match.operatorPlmn)
@@ -587,7 +651,7 @@ fun MapTab(
                 }
 
                 val marker = Marker(mv).apply {
-                    position = btsPt
+                    position = markerDisplayPt
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                     icon = createBtsMarkerDrawable(
                         context = context,
@@ -681,7 +745,7 @@ fun MapTab(
             }
             val opLabel = shortMapOperatorName(BtsGeoUtils.operatorDisplayName(tower.operatorPlmn))
             val marker = Marker(mv).apply {
-                position = GeoPoint(tLat, tLon)
+                position = displayPointFanned(tLat, tLon)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                 icon = createBtsMarkerDrawable(
                     context = context,
@@ -839,6 +903,7 @@ fun MapTab(
                 }
                 locationMarker = null
                 selectedPointMarker = null
+                accuracyCircleOverlay = null
                 trackOverlays.clear()
                 btsOverlays.clear()
                 mv.onPause()
@@ -885,6 +950,12 @@ fun MapTab(
                         label = "PDOP",
                         selected = activeMode == MapVisualizationMode.PDOP,
                         onClick = { activeMode = MapVisualizationMode.PDOP }
+                    )
+                    ModeButton(
+                        label = if (isCs) "Přesnost" else "Accuracy",
+                        selected = activeMode == MapVisualizationMode.ACCURACY,
+                        modifier = Modifier.testTag("map_mode_accuracy_button"),
+                        onClick = { activeMode = MapVisualizationMode.ACCURACY }
                     )
                     ModeButton(
                         label = if (isCs) "Jen BTS" else "BTS Only",
@@ -1009,6 +1080,33 @@ fun MapTab(
                         LegendRow(color = Color(0xFFF97316), text = if (isCs) "1.5 až 2.5 (Střední)" else "1.5 to 2.5 (Moderate)")
                         LegendRow(color = Purple5G, text = if (isCs) "2.5 až 3.5 (Zhoršený)" else "2.5 to 3.5 (Fair)")
                         LegendRow(color = RoseCritical, text = if (isCs) "> 3.5 (Nejhorší)" else "> 3.5 (Worst)")
+                    }
+                    MapVisualizationMode.ACCURACY -> {
+                        Text(
+                            text = if (isCs) "PŘESNOST GNSS (L1+L5)" else "GNSS ACCURACY (L1+L5)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = TextSecondaryDark
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LegendRow(color = EmeraldSignal, text = if (isCs) "≤ 2,0 m (L1+L5 Výborná)" else "≤ 2.0 m (L1+L5 High)")
+                        LegendRow(color = Color(0xFFEAB308), text = if (isCs) "2,0 až 5,0 m (Velmi dobrá)" else "2.0 to 5.0 m (Very good)")
+                        LegendRow(color = Color(0xFFF97316), text = if (isCs) "5,0 až 12,0 m (Střední)" else "5.0 to 12.0 m (Moderate)")
+                        LegendRow(color = Purple5G, text = if (isCs) "12,0 až 25,0 m (Zhoršená)" else "12.0 to 25.0 m (Degraded)")
+                        LegendRow(color = RoseCritical, text = if (isCs) "> 25,0 m (Slabá / Rušení)" else "> 25.0 m (Poor / Spoof)")
+                        if (replayRecords == null && gnss.hasFix && gnss.horizontalAccuracyM > 0f) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    if (isCs) "Aktuálně: ±%.1f m (CEP68)" else "Live: ±%.1f m (CEP68)",
+                                    gnss.horizontalAccuracyM
+                                ),
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                fontFamily = FontFamily.Monospace,
+                                color = CyanTertiary
+                            )
+                        }
                     }
                     MapVisualizationMode.BTS_ONLY -> {
                         Text(text = if (isCs) "MAPA VYSÍLAČŮ BTS" else "BTS TOWER MAP", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = CyanTertiary)
@@ -1181,11 +1279,19 @@ fun MapTab(
                         overflow = TextOverflow.Ellipsis
                     )
 
+                    val isExactSite = BtsGeoUtils.isExactMastCoordSource(site.coordSource)
                     val metaLine = buildList {
                         if (site.enodebId > 0) add("eNB ${site.enodebId}") else add("CI ${site.primaryCellId}")
                         if (site.districtCode.isNotBlank()) add("${if (isCs) "Okres" else "Dist"} ${site.districtCode}")
                         if (site.updatedDate.isNotBlank()) add(site.updatedDate)
-                        if (site.coordSource.isNotBlank()) add(site.coordSource)
+                        if (site.coordSource.isNotBlank()) {
+                            val kindTag = if (isExactSite) {
+                                if (isCs) "${site.coordSource} ✓ přesný" else "${site.coordSource} ✓ exact"
+                            } else {
+                                if (isCs) "${site.coordSource} ≈ hrubý centroid" else "${site.coordSource} ≈ coarse"
+                            }
+                            add(kindTag)
+                        }
                     }.joinToString(" • ")
                     Text(
                         text = metaLine,
@@ -1377,9 +1483,10 @@ fun MapTab(
                         Text(
                             text = String.format(
                                 Locale.US,
-                                "%.5f, %.5f • %.1f km/h • Sat %d/%d • PDOP %s • %dm",
+                                "%.5f, %.5f • ±%.1fm • %.1f km/h • Sat %d/%d • PDOP %s • %dm",
                                 pt.latitude,
                                 pt.longitude,
+                                pt.horizontalAccuracyM,
                                 pt.speedKmh,
                                 pt.satellitesUsedInFix,
                                 pt.satellitesInView,
@@ -1497,9 +1604,15 @@ fun MapTab(
 }
 
 @Composable
-private fun ModeButton(label: String, selected: Boolean, onClick: () -> Unit) {
+private fun ModeButton(
+    label: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
     Button(
         onClick = onClick,
+        modifier = modifier,
         colors = ButtonDefaults.buttonColors(
             containerColor = if (selected) BlueSatellite else Color.Transparent,
             contentColor = if (selected) Color.White else TextSecondaryDark

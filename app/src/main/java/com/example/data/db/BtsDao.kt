@@ -263,6 +263,44 @@ interface BtsDao {
 
     @Query(
         "SELECT * FROM bts_towers " +
+            "WHERE (:districtCode IS NULL OR districtCode = :districtCode) " +
+            "AND (:plmn IS NULL OR operatorPlmn = :plmn) " +
+            "AND ((latitude IS NULL OR longitude IS NULL) " +
+            "OR UPPER(coordSource) IN ('GEOCODER', 'NOMINATIM', 'BEACONDB', 'OPENCELLID', 'CELLMAPPER_LOG', 'RUIAN')) " +
+            "GROUP BY CASE " +
+            "WHEN locationName != '' AND locationName NOT LIKE 'OpenCelliD%' AND locationName NOT LIKE 'CellMapper%' AND locationName NOT LIKE 'BeaconDB%' " +
+            "THEN 'LOC:' || operatorPlmn || '|' || locationName " +
+            "WHEN enodebId > 0 THEN 'ENB:' || operatorPlmn || '|' || CAST(enodebId AS TEXT) " +
+            "ELSE 'CI:' || operatorPlmn || '|' || CAST(cellId AS TEXT) END " +
+            "ORDER BY CASE WHEN latitude IS NULL OR longitude IS NULL THEN 0 " +
+            "WHEN UPPER(coordSource) IN ('GEOCODER', 'NOMINATIM', 'CELLMAPPER_LOG') THEN 1 " +
+            "WHEN UPPER(coordSource) IN ('BEACONDB', 'OPENCELLID') THEN 2 ELSE 3 END, cellId ASC " +
+            "LIMIT :limit"
+    )
+    suspend fun getCoarseOrUnlocatedSites(
+        districtCode: String?,
+        plmn: String?,
+        limit: Int = 120
+    ): List<BtsTowerEntity>
+
+    @Query(
+        "SELECT * FROM bts_towers " +
+            "WHERE districtCode = :districtCode AND latitude IS NOT NULL AND longitude IS NOT NULL " +
+            "ORDER BY CASE WHEN UPPER(coordSource) IN ('MANUAL','CLF','NTM','KML','GPX','GEOJSON','RUIAN','OSM_MAST') THEN 0 ELSE 1 END " +
+            "LIMIT 1"
+    )
+    suspend fun findDistrictAnchor(districtCode: String): BtsTowerEntity?
+
+    @Query(
+        "SELECT districtCode FROM bts_towers " +
+            "WHERE districtCode != '' AND latitude IS NOT NULL AND longitude IS NOT NULL " +
+            "ORDER BY ((latitude - :lat) * (latitude - :lat) + 0.42 * (longitude - :lon) * (longitude - :lon)) ASC " +
+            "LIMIT 1"
+    )
+    suspend fun findNearestDistrict(lat: Double, lon: Double): String?
+
+    @Query(
+        "SELECT * FROM bts_towers " +
             "WHERE locationName = :locationName " +
             "AND locationName != '' " +
             "AND locationName NOT LIKE 'OpenCelliD%' " +

@@ -530,12 +530,12 @@ object UserManualPdfGenerator {
 
         y = drawCalloutCard(
             c, y,
-            if (isCs) "Databáze českých BTS (RÚIAN + BeaconDB + NTM/CLF/CellMapper) a výpočet FSPL"
-            else "Czech 3-Operator BTS Registry (RUIAN + BeaconDB + NTM/CLF/CellMapper) & FSPL",
+            if (isCs) "Databáze českých BTS (RÚIAN + OSM + BeaconDB + NTM/CLF/GPX) a přesnost TA"
+            else "Czech 3-Operator BTS Registry (RUIAN + OSM + BeaconDB + NTM/CLF/GPX) & TA",
             if (isCs) {
-                "Lokální databáze Room páruje CellID i sdílené eNodeB operátorů 23001/23002/23003 (včetně MOCN). Podporuje import GSMweb CSV, CLF v3/v4, NetMonster .ntm, CellMapper eNB CSV, KML, OpenCelliD (.csv.gz) i .ZIP s prioritou přesnosti (Ruční > CLF/NTM/KML > ČÚZK RÚIAN > CellMapper > BeaconDB > OpenCelliD). Pro přesné GPS u adres z GSMwebu využívá ČÚZK RÚIAN (~2–10 m) a pro lesní či neznámé buňky BeaconDB. Počítá Haversine vzdálenost, azimut, ΔTA a útlum: FSPL = 20·log10(d_km) + 20·log10(f_MHz) + 32,45."
+                "Lokální databáze Room páruje CellID i sdílené eNodeB operátorů 23001/23002/23003 (včetně MOCN). Podporuje import GSMweb CSV, CLF v3/v4, NetMonster .ntm, CellMapper eNB CSV, KML, GPX, GeoJSON, OpenCelliD (.csv.gz) i .ZIP s prioritou (Ruční > CLF/NTM/KML/GPX > ČÚZK RÚIAN > OSM_MAST > CellMapper > BeaconDB > OpenCelliD). Adresy překládá RÚIAN (~2–10 m), mimoměstské stožáry OSM Overpass (OSM_MAST) bez falešného středu obce. Přesné stožáry hlídají ΔTA ≤ 1 500 m, hrubé centroidy ≤ 4 500 m; FSPL = 20·log10(d_km) + 20·log10(f_MHz) + 32,45."
             } else {
-                "The local Room database matches CellID and sibling eNodeB towers across 23001/23002/23003 (including MOCN). Supports GSMweb CSV, CLF v3/v4, NetMonster .ntm, CellMapper eNB CSV, KML, OpenCelliD (.csv.gz), and .ZIP with precision ranking (Manual > CLF/NTM/KML > RUIAN > CellMapper > BeaconDB > OpenCelliD). Resolves GSMweb addresses via CUZK RUIAN (~2–10 m) and rural/unknown cells via BeaconDB to compute Haversine distance, bearing, ΔTA, and FSPL = 20·log10(d_km) + 20·log10(f_MHz) + 32.45."
+                "The local Room database matches CellID and sibling eNodeB towers across 23001/23002/23003 (including MOCN). Supports GSMweb CSV, CLF v3/v4, NetMonster .ntm, CellMapper eNB CSV, KML, GPX, GeoJSON, OpenCelliD (.csv.gz), and .ZIP with precision ranking (Manual > CLF/NTM/KML/GPX > RUIAN > OSM_MAST > CellMapper > BeaconDB > OpenCelliD). Resolves street addresses via RUIAN (~2–10 m) and rural masts via OSM Overpass without town-center pins. Exact masts enforce |ΔTA| ≤ 1,500 m while coarse centroids widen to ≤ 4,500 m; FSPL = 20·log10(d_km) + 20·log10(f_MHz) + 32.45."
             },
             COLOR_CYAN_BG, COLOR_CYAN
         )
@@ -891,10 +891,10 @@ object UserManualPdfGenerator {
         )
 
         val mapItems = if (isCs) listOf(
-            "Vrstva Mapa (OpenStreetMap)" to "• RSRP (S1/S2): Zelená (> -80 dBm), Limetková (-80 až -90), Oranžová (-90 až -105), Červená (< -105 dBm).\n• Satelity: < 5 červená, 5–20 oranžová, 21–30 žlutá, 31–50 zelená, > 50 fialová.\n• PDOP: < 0,7 zelená, 0,7–1,5 žlutá, 1,5–2,5 oranžová, 2,5–3,5 fialová, > 3,5 červená.",
+            "Vrstva Mapa (OpenStreetMap)" to "• RSRP (S1/S2): Zelená (> -80 dBm), Limetková (-80 až -90), Oranžová (-90 až -105), Červená (< -105 dBm).\n• Satelity: < 5 červená, 5–20 oranžová, 21–30 žlutá, 31–50 zelená, > 50 fialová.\n• PDOP: < 0,7 zelená, 0,7–1,5 žlutá, 1,5–2,5 oranžová, 2,5–3,5 fialová, > 3,5 červená.\n• Přesnost (L1+L5): ≤ 2 m zelená, 2–5 m žlutá, 5–12 m oranžová, 12–25 m fialová, > 25 m červená (+ živá kružnice CEP68).",
             "Exporty z Historie (Download/GNSS_Net_Logger/)" to "• CSV: Kompletní tabulka pro Excel/Python (včetně SIM1/SIM2 BTS vzdáleností, azimutů, CA, satelitů i skóre spoofingu, ΔTA a NTP).\n• 3D KML: Barevná trasa + špendlíky Waypointů pro Google Earth.\n• GPX 1.1 & GeoJSON: Otevřené standardy (vč. bezpečnostních rozšíření) pro QGIS, ArcGIS a GPS nástroje."
         ) else listOf(
-            "Map Layers (OpenStreetMap)" to "• RSRP (S1/S2): Green (> -80 dBm), Lime (-80..-90), Orange (-90..-105), Red (< -105 dBm).\n• Satellites: < 5 Red, 5–20 Orange, 21–30 Yellow, 31–50 Green, > 50 Violet.\n• PDOP: < 0.7 Green, 0.7–1.5 Yellow, 1.5–2.5 Orange, 2.5–3.5 Violet, > 3.5 Red.",
+            "Map Layers (OpenStreetMap)" to "• RSRP (S1/S2): Green (> -80 dBm), Lime (-80..-90), Orange (-90..-105), Red (< -105 dBm).\n• Satellites: < 5 Red, 5–20 Orange, 21–30 Yellow, 31–50 Green, > 50 Violet.\n• PDOP: < 0.7 Green, 0.7–1.5 Yellow, 1.5–2.5 Orange, 2.5–3.5 Violet, > 3.5 Red.\n• Accuracy (L1+L5): ≤ 2 m Green, 2–5 m Yellow, 5–12 m Orange, 12–25 m Violet, > 25 m Red (+ live CEP68 circle).",
             "History Exports (Download/GNSS_Net_Logger/)" to "• CSV: Full spreadsheet schema (including SIM 1 / SIM 2 BTS distances, bearings, CA, satellites, risk score, ΔTA & NTP).\n• 3D KML: Color-coded path + Waypoint pins for Google Earth.\n• GPX 1.1 & GeoJSON: Open GIS standards (with security extensions) ready for QGIS & ArcGIS."
         )
         for ((k, v) in mapItems) {

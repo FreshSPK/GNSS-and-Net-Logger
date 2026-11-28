@@ -44,6 +44,7 @@ fun BtsDatabaseDialog(
     btsRepository: BtsRepository,
     lang: String,
     initialQuery: String = "",
+    referenceLocation: Pair<Double, Double>? = null,
     onDismiss: () -> Unit,
     onShowTowerOnMap: (lat: Double, lon: Double, label: String) -> Unit = { _, _, _ -> }
 ) {
@@ -65,6 +66,8 @@ fun BtsDatabaseDialog(
     var filterOperatorPlmn by remember { mutableStateOf<String?>(null) }
     var searchResults by remember { mutableStateOf<List<BtsTowerEntity>>(emptyList()) }
     var selectedDistrict by remember { mutableStateOf<String?>(null) } // null = All districts
+    var districtAutoPicked by remember { mutableStateOf(false) }
+    var includeCoarseUpgrade by remember { mutableStateOf(false) }
     var lastBatchGeocodeSummary by remember { mutableStateOf<String?>(null) }
 
     var editingTower by remember { mutableStateOf<BtsTowerEntity?>(null) }
@@ -73,6 +76,16 @@ fun BtsDatabaseDialog(
     fun refreshSearch() {
         scope.launch {
             searchResults = btsRepository.searchTowers(searchQuery, filterOperatorPlmn, limit = 100)
+        }
+    }
+
+    LaunchedEffect(districts, referenceLocation) {
+        if (!districtAutoPicked && selectedDistrict == null && referenceLocation != null && districts.isNotEmpty()) {
+            val nearest = btsRepository.inferNearestDistrict(referenceLocation.first, referenceLocation.second)
+            if (nearest != null && nearest in districts) {
+                selectedDistrict = nearest
+            }
+            districtAutoPicked = true
         }
     }
 
@@ -246,7 +259,7 @@ fun BtsDatabaseDialog(
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
-                                    text = if (isCs) "IMPORT BTS (.CSV / .CLF / .NTM / .KML / .GZ / .ZIP)" else "IMPORT BTS (.CSV / .CLF / .NTM / .KML / .GZ / .ZIP)",
+                                    text = if (isCs) "IMPORT BTS (.CSV / .CLF / .NTM / .KML / .GPX / .GEOJSON / .ZIP)" else "IMPORT BTS (.CSV / .CLF / .NTM / .KML / .GPX / .GEOJSON / .ZIP)",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = CyanTertiary
@@ -254,9 +267,9 @@ fun BtsDatabaseDialog(
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = if (isCs) {
-                                        "Podporované formáty: GSMweb.cz (tlte/o2lte/vlte CSV), CLF v3/v4, NetMonster (.ntm / nm2300x), CellMapper (eNB CSV i signal log), KML, OpenCelliD (230.csv.gz) a .ZIP.\nPriorita přesnosti GPS: Ruční > CLF/NTM/KML > ČÚZK RÚIAN > CellMapper eNB > BeaconDB > OpenCelliD (méně přesné zdroje nikdy nepřepíší přesnější polohu stožáru)."
+                                        "Podporované formáty: GSMweb.cz (tlte/o2lte/vlte CSV), CLF v3/v4, NetMonster (.ntm / nm2300x), CellMapper (eNB CSV i log), KML, GPX, GeoJSON, OpenCelliD (230.csv.gz) a .ZIP.\nPriorita přesnosti GPS: Ruční > CLF/NTM/KML/GPX > ČÚZK RÚIAN > OSM Stožár > CellMapper eNB > BeaconDB > OpenCelliD (hrubé odhady nikdy nepřepíší přesný stožár)."
                                     } else {
-                                        "Supported formats: GSMweb.cz CSV, CLF v3/v4, NetMonster (.ntm / nm2300x), CellMapper (eNB Tower CSV & logs), KML, OpenCelliD (230.csv.gz) & .ZIP archives.\nGPS priority: Manual > CLF/NTM/KML > CUZK RUIAN > CellMapper eNB > BeaconDB > OpenCelliD (coarse centroids never overwrite exact mast coordinates)."
+                                        "Supported formats: GSMweb.cz CSV, CLF v3/v4, NetMonster (.ntm / nm2300x), CellMapper (eNB CSV & logs), KML, GPX, GeoJSON, OpenCelliD (230.csv.gz) & .ZIP archives.\nGPS priority: Manual > CLF/NTM/KML/GPX > CUZK RUIAN > OSM Mast > CellMapper eNB > BeaconDB > OpenCelliD (coarse centroids never overwrite exact masts)."
                                     },
                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                                     color = TextSecondaryDark
@@ -294,6 +307,35 @@ fun BtsDatabaseDialog(
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = CyanTertiary
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            runCatching {
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse("https://www.gsmweb.cz/mapa/index.php"))
+                                                )
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("open_gsmweb_mapa_button"),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, Purple5G.copy(alpha = 0.65f))
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Map,
+                                            contentDescription = null,
+                                            tint = Purple5G,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = if (isCs) "GSMweb Mapa (Loc)" else "GSMweb Map (Loc)",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Purple5G
                                         )
                                     }
 
@@ -509,7 +551,7 @@ fun BtsDatabaseDialog(
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
                                     Text(
-                                        text = if (isCs) "PŘESNÉ DOPLNĚNÍ GPS (ČÚZK RÚIAN + BEACONDB)" else "PRECISION TOWER GPS (CUZK RUIAN + BEACONDB)",
+                                        text = if (isCs) "PŘESNÉ DOPLNĚNÍ GPS (RÚIAN + OSM + BEACONDB)" else "PRECISION TOWER GPS (RUIAN + OSM + BEACONDB)",
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = AmberWarning
@@ -517,9 +559,9 @@ fun BtsDatabaseDialog(
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
                                         text = if (isCs) {
-                                            "1) Adresy z GSMwebu (ulice + č.p.) lokalizuje na budovu s přesností ~2–10 m přes oficiální registr ČÚZK RÚIAN.\n2) Stožáry v lese / bez ulice dohledá bez API klíče přes BeaconDB (api.beacondb.net).\nPozn.: Přímo na gsmweb.cz/celltrack/clf/ je zakázán výpis složky (403) – na GSMwebu stahujte přes hlavní menu, nebo využijte automatické zaměření zde."
+                                            "1) Adresy z GSMwebu (ulice + č.p.) lokalizuje na budovu (~2–10 m) přes ČÚZK RÚIAN.\n2) Mimoměstské stožáry (TV převaděč, rozhledna, vodojem) dohledá přes fyzickou mapu OSM Overpass (OSM_MAST) nebo BeaconDB – nikdy neukládá střed obce jako stožár."
                                         } else {
-                                            "1) Resolves GSMweb street addresses to ~2–10m building accuracy via official Czech CUZK RUIAN.\n2) Resolves rural/streetless masts via BeaconDB cell lookup (no API key required)."
+                                            "1) Resolves GSMweb street addresses (~2–10m) via official Czech CUZK RUIAN.\n2) Resolves rural/hilltop masts via OpenStreetMap Overpass physical tower lookup (OSM_MAST) or BeaconDB — never saves town-center centroids."
                                         },
                                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                                         color = TextSecondaryDark
@@ -543,7 +585,25 @@ fun BtsDatabaseDialog(
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (isCs) "Zpřesnit i hrubé/staré GPS (RÚIAN + OSM)" else "Refine existing coarse GPS (RUIAN + OSM)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = TextSecondaryDark,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Switch(
+                                            checked = includeCoarseUpgrade,
+                                            onCheckedChange = { includeCoarseUpgrade = it },
+                                            modifier = Modifier.testTag("bts_refine_coarse_switch")
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(6.dp))
 
                                     lastBatchGeocodeSummary?.let { summaryText ->
                                         Surface(
@@ -585,14 +645,16 @@ fun BtsDatabaseDialog(
                                                     val summary = btsRepository.batchGeocodeSites(
                                                         districtCode = selectedDistrict,
                                                         plmnFilter = filterOperatorPlmn,
-                                                        limit = 50
+                                                        limit = 120,
+                                                        includeCoarseUpgrade = includeCoarseUpgrade,
+                                                        searchCenterHint = referenceLocation
                                                     )
                                                     val propSuffixCs = if (summary.propagatedCount > 0) " (+${summary.propagatedCount} dokopírováno lokálně)" else ""
                                                     val propSuffixEn = if (summary.propagatedCount > 0) " (+${summary.propagatedCount} propagated locally)" else ""
                                                     val msg = if (isCs) {
-                                                        "Nalezeno ${summary.resolved}/${summary.attempted} stožárů$propSuffixCs • RÚIAN: ${summary.ruianCount} • BeaconDB: ${summary.beaconDbCount} • Ostatní: ${summary.fallbackCount}"
+                                                        "Nalezeno ${summary.resolved}/${summary.attempted} stožárů$propSuffixCs • RÚIAN: ${summary.ruianCount} • OSM: ${summary.osmMastCount} • BeaconDB: ${summary.beaconDbCount} • Ostatní: ${summary.fallbackCount}"
                                                     } else {
-                                                        "Resolved ${summary.resolved}/${summary.attempted} masts$propSuffixEn • RUIAN: ${summary.ruianCount} • BeaconDB: ${summary.beaconDbCount} • Other: ${summary.fallbackCount}"
+                                                        "Resolved ${summary.resolved}/${summary.attempted} masts$propSuffixEn • RUIAN: ${summary.ruianCount} • OSM: ${summary.osmMastCount} • BeaconDB: ${summary.beaconDbCount} • Other: ${summary.fallbackCount}"
                                                     }
                                                     lastBatchGeocodeSummary = msg
                                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
@@ -609,7 +671,11 @@ fun BtsDatabaseDialog(
                                             Icon(imageVector = Icons.Default.TravelExplore, contentDescription = null, tint = DarkSlate900, modifier = Modifier.size(18.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
                                             Text(
-                                                text = if (isCs) "Dohledat GPS ($districtBtnLabel • max 50)" else "Resolve GPS ($districtBtnLabel • up to 50)",
+                                                text = if (isCs) {
+                                                    if (includeCoarseUpgrade) "Zpřesnit GPS ($districtBtnLabel • max 120)" else "Dohledat GPS ($districtBtnLabel • max 120)"
+                                                } else {
+                                                    if (includeCoarseUpgrade) "Refine GPS ($districtBtnLabel • up to 120)" else "Resolve GPS ($districtBtnLabel • up to 120)"
+                                                },
                                                 fontWeight = FontWeight.Bold,
                                                 color = DarkSlate900,
                                                 fontSize = 12.sp
@@ -704,7 +770,8 @@ fun BtsDatabaseDialog(
                                             enodebId = tower.enodebId,
                                             locationName = tower.locationName,
                                             tac = tower.tac,
-                                            band = tower.band
+                                            band = tower.band,
+                                            searchCenterHint = referenceLocation
                                         )
                                         if (res != null) {
                                             Toast.makeText(
@@ -762,9 +829,12 @@ fun BtsDatabaseDialog(
     }
 
     editingTower?.let { tower ->
+        var pasteText by remember(tower) { mutableStateOf("") }
         var latText by remember(tower) { mutableStateOf(tower.latitude?.toString() ?: "") }
         var lonText by remember(tower) { mutableStateOf(tower.longitude?.toString() ?: "") }
         var applyToSite by remember(tower) { mutableStateOf(true) }
+        val hasMocnPartner = remember(tower) { BtsGeoUtils.mocnPartnerPlmn(tower.operatorPlmn) != null }
+        var shareWithMocn by remember(tower) { mutableStateOf(hasMocnPartner) }
 
         AlertDialog(
             onDismissRequest = { editingTower = null },
@@ -790,7 +860,26 @@ fun BtsDatabaseDialog(
                             color = TextSecondaryDark
                         )
                     }
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = pasteText,
+                        onValueChange = { raw ->
+                            pasteText = raw
+                            BtsGeoUtils.parseFlexibleCzechCoords(raw)?.let { (la, lo) ->
+                                latText = String.format(Locale.US, "%.6f", la)
+                                lonText = String.format(Locale.US, "%.6f", lo)
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = if (isCs) "Vložit DMS / des. (např. Loc: 49°20'36.18\"N 16°24'34.73\"E)" else "Paste DMS / decimal (e.g. Loc: 49°20'36.18\"N 16°24'34.73\"E)",
+                                fontSize = 11.sp
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("bts_edit_paste_coords")
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
                     OutlinedTextField(
                         value = latText,
                         onValueChange = { latText = it },
@@ -814,6 +903,15 @@ fun BtsDatabaseDialog(
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
+                    if (hasMocnPartner) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = shareWithMocn, onCheckedChange = { shareWithMocn = it })
+                            Text(
+                                text = if (isCs) "Sdílet i s MOCN partnerem (T-Mobile ↔ O2)" else "Share with MOCN partner (T-Mobile ↔ O2)",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -830,7 +928,8 @@ fun BtsDatabaseDialog(
                                 lat = lat!!,
                                 lon = lon!!,
                                 source = "MANUAL",
-                                applyToEntireSite = applyToSite
+                                applyToEntireSite = applyToSite,
+                                shareWithMocnPartner = hasMocnPartner && shareWithMocn
                             )
                             editingTower = null
                             refreshSearch()
@@ -1046,7 +1145,7 @@ private fun BtsTowerRowCard(
             ) {
                 if (hasCoords) {
                     val srcColor = when (tower.coordSource.uppercase(Locale.ROOT)) {
-                        "MANUAL", "CLF", "NTM", "KML", "RUIAN", "IMPORT" -> EmeraldSignal
+                        "MANUAL", "CLF", "NTM", "KML", "GPX", "GEOJSON", "RUIAN", "OSM_MAST", "IMPORT" -> EmeraldSignal
                         "CELLMAPPER", "BEACONDB" -> CyanTertiary
                         else -> AmberWarning
                     }
