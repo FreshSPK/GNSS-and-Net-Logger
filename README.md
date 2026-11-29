@@ -4,15 +4,15 @@
 
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026--36)-3DDC84.svg?style=flat&logo=android)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Compose%20M3-7F52FF.svg?style=flat&logo=kotlin)](https://kotlinlang.org/)
-[![Room](https://img.shields.io/badge/Database-Room%20v7%20SQLite-FFA000.svg?style=flat)](https://developer.android.com/training/data-storage/room)
+[![Room](https://img.shields.io/badge/Database-Room%20v8%20SQLite-FFA000.svg?style=flat)](https://developer.android.com/training/data-storage/room)
 [![OpenStreetMap](https://img.shields.io/badge/Map-OSMDroid-7EBC6F.svg?style=flat&logo=openstreetmap)](https://github.com/osmdroid/osmdroid)
-[![Release](https://img.shields.io/badge/Release-v1.8-10B981.svg?style=flat)](RELEASE_v1.8.md)
+[![Release](https://img.shields.io/badge/Release-v1.9-10B981.svg?style=flat)](RELEASE_v1.9.md)
 [![VUT FEKT](https://img.shields.io/badge/VUT-FEKT%20Brno-E4002B.svg?style=flat)](https://www.fekt.vut.cz/)
 
-Standalone native Android application for field RF drive-testing, multi-constellation GNSS satellite diagnostics, Dual-SIM (4G LTE / 5G NSA / 5G SA) network telemetry logging, high-precision Czech 3-operator BTS localization (**ČÚZK RÚIAN + BeaconDB + multi-format NTM/CLF/CellMapper/KML/OpenCelliD**), and real-time GNSS/RF anti-spoofing & jamming detection. Runs **100% locally** with zero external API keys, cloud accounts, or tracking SDKs.
+Standalone native Android application for field RF drive-testing, multi-constellation GNSS satellite diagnostics, Dual-SIM (4G LTE / 5G NSA / 5G SA) network telemetry logging, high-precision Czech 3-operator BTS localization (**ČÚZK RÚIAN + BeaconDB + multi-format NTM/CLF/CellMapper/KML/OpenCelliD**), and real-time GNSS/RF anti-spoofing & jamming detection. Runs **100% locally** with zero external API keys, cloud accounts, or tracking SDKs (optional opt-in online BTS lookups).
 
 * **Author:** Ing. Jan Kufa, Ph.D. — Department of Radio Electronics (UREL), FEKT, Brno University of Technology (VUT Brno)
-* **Links:** [VUT Profile](https://www.vut.cz/lide/jan-kufa-125512) · [Latest Release (v1.8)](RELEASE_v1.8.md) · [All Releases](https://github.com/FreshSPK/GNSS-and-Net-Logger/releases)
+* **Links:** [VUT Profile](https://www.vut.cz/lide/jan-kufa-125512) · [Latest Release (v1.9)](RELEASE_v1.9.md) · [All Releases](https://github.com/FreshSPK/GNSS-and-Net-Logger/releases)
 * **Contact:** `kufa@vut.cz` / `kufa@vutbr.cz`
 
 ---
@@ -24,9 +24,9 @@ Standalone native Android application for field RF drive-testing, multi-constell
 │                        GNSS & Net Logger (100% On-Device)                      │
 ├─────────────────────┬───────────────────────────┬──────────────────────────────┤
 │   Hardware & Radio  │     Analysis & Engine     │     Persistence & Output     │
-│  • LocationManager  │  • Dual-SIM Cell Engine   │  • Room SQLite (v7, MIG 6→7) │
+│  • LocationManager  │  • Dual-SIM Cell Engine   │  • Room SQLite (v8, MIG 7→8) │
 │  • GnssStatus / Raw │  • GNSS & SkyPlot Engine  │  • Foreground Service + Mark │
-│  • TelephonyManager │  • BtsRepository (v1.8)   │  • CSV / 3D KML / GPX / JSON │
+│  • TelephonyManager │  • BtsRepository (v1.9)   │  • CSV / 3D KML / GPX / JSON │
 │  • IMU & Barometer  │  • ČÚZK RÚIAN + BeaconDB │  • OSMDroid Map + BTS Layer  │
 │  • SNTP UDP:123     │  • SecurityAnalyzer (18) │  • 6-Page Vector PDF Manual  │
 └─────────────────────┴───────────────────────────┴──────────────────────────────┘
@@ -88,13 +88,13 @@ Interactive touch-scrubbing Canvas waveforms (live & historical): **Dual-SIM RSR
 * **Deep GNSS Anti-Spoofing & Multi-Sensor Fusion:** Evaluates `Location.isMock`, AGC compression, uniform C/N₀ & elevation inversion, orbital Doppler spread (`σ_v < 45 m/s`), L1-only & single-constellation GPS drops, raw `$GNGGA/$GNRMC` vs. Android Location (`> 35 m`), carrier-phase **ADR** collapse, opposite Doppler-vs-elevation trends, `≥ 60 s` sky freeze, `C/N₀` takeover steps, **Gyroscope `ΔYaw` vs. GNSS bearing**, magnetometer `|B|` (`18–95 µT`), zero-permission walking cadence (`imu_step_speed`), barometer `Δh > 40 m`, teleport jumps, and GNSS-vs-BTS distance (`> 45 km`).
 * **Demo Attack Simulator:** One-tap Demo Mode verification scenarios (*GNSS Spoof*, *GNSS Jamming*, *2G IMSI Catcher*, *TA + Power*, *Time Drift*).
 
-### 7. History & Exports (Room DB v7)
-* **Session Management & Analytics:** Search, rename, view Dual-SIM analytics (`S1` + `S2` RSRP ranges, `5G/4G` share, avg PDOP, **Max Security Risk** & **Incident Count**), open waveforms in **Charts**, or inspect 1-based samples (`#1`, `#2`, …) with per-point **Security Status & Alert summary**, **jump-to-Map**, and single-point deletion.
-* **Streaming Exports (`Download/GNSS_Net_Logger/` & Share Sheet):**
-  * **CSV** (complete SIM 1 + SIM 2 RF, `Sim1Bts*` / `Sim2Bts*`, `UniqueSats*`, `UsedSatellites`, `VisibleSatellites`, `Sim1CA` / `Sim2CA`, `WaypointNote`, NMEA, Doppler, sensors, plus 10 v1.6 security columns: `SecurityRiskScore`, `SecurityStatus`, `GnssRiskScore`, `RfRiskScore`, `TimeRiskScore`, `GnssMinusNtpMs`, `Sim1TaVsBtsDelta_m`, `Sim1RsrpResidual_dB`, `Sim1RssiRsrpGap_dB`, `SecurityAlertsSummary`)
+### 7. History & Exports (Room DB v8)
+* **Session Management & Analytics:** Search, rename, delete with confirmation + 5 s Undo Snackbar, view Dual-SIM analytics (`S1` + `S2` RSRP ranges, `5G/4G` share, avg PDOP, **Max Security Risk** & **Incident Count**), open waveforms in **Charts**, or inspect 1-based samples (`#1`, `#2`, …) with per-point **Security Status & Alert summary**, **jump-to-Map**, and single-point deletion.
+* **Streaming Paged Exports (`Download/GNSS_Net_Logger/` & Share Sheet):**
+  * **CSV** (1,000-row paged export with formula-injection protection, complete SIM 1 + SIM 2 RF, `Sim1Bts*` / `Sim2Bts*`, `UniqueSats*`, `UsedSatellites`, `VisibleSatellites`, `Sim1CA` / `Sim2CA`, `WaypointNote`, NMEA, Doppler, sensors, plus 10 security columns: `SecurityRiskScore`, `SecurityStatus`, `GnssRiskScore`, `RfRiskScore`, `TimeRiskScore`, `GnssMinusNtpMs`, `Sim1TaVsBtsDelta_m`, `Sim1RsrpResidual_dB`, `Sim1RssiRsrpGap_dB`, `SecurityAlertsSummary`)
   * **3D KML** (color-coded path + waypoint `<Placemark>` pins)
   * **GPX 1.1** (`<trkpt>`, `<wpt>`, RF, BTS, satellite, and `<security_*>` `<extensions>`)
-  * **GeoJSON** (QGIS/ArcGIS-ready features with full BTS, satellite, CA, and security properties)
+  * **GeoJSON** (QGIS/ArcGIS-ready features filtering `(0, 0)` points with full BTS, satellite, CA, and security properties)
 
 ---
 
@@ -142,39 +142,41 @@ Interaktivní dotykové křivky s min/prům/max statistikou (živě i pro histor
 * **GNSS Anti-Spoofing & fúze senzorů:** Kontroluje `Location.isMock`, kompresi AGC, jednotný `C/N₀` i inverzi elevace, kolaps Dopplerova rozptylu, vymizení L5/E5a i ostatních konstelací při silném GPS, nesoulad surových vět `$GNGGA/$GNRMC` s `Location API` (`> 35 m`), výpadek nosné fáze **ADR**, opačný Doppler vůči elevaci, zamrzlou oblohu (`≥ 60 s`), skok `C/N₀`, **fúzi gyroskopu (`ΔYaw` vs. kurz GNSS)**, magnetometr `|B|` (`18–95 µT`), detekci chůze (`imu_step_speed`), barometr (`Δh > 40 m`), skoky polohy a vzdálenost GNSS vs. BTS (`> 45 km`).
 * **Demo Simulátor útoků:** V Demo režimu testuje scénáře *GNSS Spoof*, *GNSS Jamming*, *2G IMSI Catcher*, *TA + Výkon* a *Časový útok*.
 
-### 7. Historie & Exporty (Room DB v7)
-* **Správa relací & statistiky:** Vyhledávání, přejmenování, Dual-SIM přehled (`S1` + `S2` RSRP rozsahy, podíl `5G/4G`, průměrný PDOP, **Max. riziko** a **Počet incidentů**), otevření průběhů v **Grafech** a bodový inspektor číslovaný od **`#1`** se stavem zabezpečení, **skokem na Mapu** a mazáním bodů.
-* **Streamované exporty (`Download/GNSS_Net_Logger/` & Sdílení):**
-  * **CSV** (kompletní sloupce SIM 1 + SIM 2, `Sim1Bts*` / `Sim2Bts*`, `UniqueSats*`, `UsedSatellites`, `VisibleSatellites`, `Sim1CA` / `Sim2CA`, `WaypointNote`, NMEA, Doppler, senzory + 10 bezpečnostních sloupců v1.6: `SecurityRiskScore`, `SecurityStatus`, `GnssRiskScore`, `RfRiskScore`, `TimeRiskScore`, `GnssMinusNtpMs`, `Sim1TaVsBtsDelta_m`, `Sim1RsrpResidual_dB`, `Sim1RssiRsrpGap_dB`, `SecurityAlertsSummary`)
+### 7. Historie & Exporty (Room DB v8)
+* **Správa relací & statistiky:** Vyhledávání, přejmenování, mazání s potvrzením a 5s Snackbar *Vrátit*, Dual-SIM přehled (`S1` + `S2` RSRP rozsahy, podíl `5G/4G`, průměrný PDOP, **Max. riziko** a **Počet incidentů**), otevření průběhů v **Grafech** a bodový inspektor číslovaný od **`#1`** se stavem zabezpečení, **skokem na Mapu** a mazáním bodů.
+* **Stránkované streamované exporty (`Download/GNSS_Net_Logger/` & Sdílení):**
+  * **CSV** (stránkovaný export po 1 000 záznamech s ochranou proti CSV injection, kompletní sloupce SIM 1 + SIM 2, `Sim1Bts*` / `Sim2Bts*`, `UniqueSats*`, `UsedSatellites`, `VisibleSatellites`, `Sim1CA` / `Sim2CA`, `WaypointNote`, NMEA, Doppler, senzory + 10 bezpečnostních sloupců: `SecurityRiskScore`, `SecurityStatus`, `GnssRiskScore`, `RfRiskScore`, `TimeRiskScore`, `GnssMinusNtpMs`, `Sim1TaVsBtsDelta_m`, `Sim1RsrpResidual_dB`, `Sim1RssiRsrpGap_dB`, `SecurityAlertsSummary`)
   * **3D KML** (barevná trasa + špendlíky značek)
   * **GPX 1.1** (`<trkpt>`, `<wpt>`, RF, BTS, satelitní a `<security_*>` `<extensions>`)
-  * **GeoJSON** (vrstva pro QGIS/ArcGIS včetně BTS, satelitů, CA a bezpečnostních metrik)
+  * **GeoJSON** (vrstva pro QGIS/ArcGIS bez bodů `(0, 0)` včetně BTS, satelitů, CA a bezpečnostních metrik)
 
 ---
 
 ## Settings, PDF Manual, Permissions & Releases / Nastavení, PDF manuál, oprávnění a vydání
 
 ### Settings & Illustrated PDF Manual / Nastavení a PDF manuál
-* **Language / Jazyk:** Czech, English, or System default / Čeština, Angličtina nebo dle systému.
+* **Language & Accessibility / Jazyk a čitelnost:** Czech, English, or System default; **Driving Mode (`Jízda`)** HUD with 6 large tiles (`≥ 28 sp`) and quick waypoint presets, **High Contrast**, **Font Scale (`100 / 125 / 150 %`)**, and **Keep Screen On**.
 * **Demo Mode / Demo režim:** Synthetic drive-test around FEKT VUT Brno with `DEMO` badge & attack simulator; cleanly resets on exit.
-* **Sampling & Calibration / Vzorkování & Kalibrace:** **Walking (`5s / 10m`)**, **Driving (`10s / 50m`)**, **Static (`10s`)** + continuous sliders (`1–60 s`, `5–200 m`), **IMU Stationary Filter (`IMU KLID • Hold`)** suppressing ~10 m indoor/weak-signal drift when still, TA multiplier (`1× 78.12 m` / `2× 156.24 m`), QNH pressure (`1013.25 hPa`), and optional BTS geocoding toggle.
-* **6-Page Vector PDF Manual / 6stránkový ilustrovaný PDF manuál:** Tap the top-right **Info (`ⓘ`)** icon to download into `Download/GNSS_Net_Logger/GNSS_Net_Logger_v1.8_Manual_*.pdf` or open/share a bilingual vector-illustrated handbook covering every GNSS, RF, BTS, TA, and anti-spoofing model.
+* **Sampling & Calibration / Vzorkování & Kalibrace:** **Walking (`5s / 10m`)**, **Driving (`10s / 50m`)**, **Static (`10s`)** + continuous sliders (`1–60 s`, `5–200 m`), **IMU Stationary Filter (`IMU KLID • Hold`)**, default **`1×` TA multiplier (`78.12 m`)** (with optional `2×`), configurable per-PLMN NR gNB ID bit length (`22–32`), ping interval (`2.5 / 10 / 30 s`), QNH pressure (`1013.25 hPa`), and opt-in online BTS lookup toggle (disabled by default).
+* **6-Page Vector PDF Manual / 6stránkový ilustrovaný PDF manuál:** Tap the top-right **Info (`ⓘ`)** icon to download into `Download/GNSS_Net_Logger/GNSS_Net_Logger_v1.9_Manual_*.pdf` or open/share a bilingual vector-illustrated handbook covering every GNSS, RF, BTS, TA, and anti-spoofing model.
 
 ### Permissions & Privacy / Oprávnění a soukromí
 | Permission / Oprávnění | Purpose (EN) | Účel (CZ) |
 | :--- | :--- | :--- |
 | `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` | GNSS position, raw satellites & cellular cell measurements | GNSS poloha, surová data družic a parametry mobilních buněk |
 | `READ_PHONE_STATE` | Dual-SIM operator label resolution only (no calls, SMS, contacts, or IMEI) | Pouze rozlišení operátorů u Dual-SIM (bez hovorů, SMS, kontaktů či IMEI) |
+| `ACTIVITY_RECOGNITION` | Hardware step-detector fusion for IMU kinematics & stationary filter | Hardwarová detekce kroků pro kinematiku IMU a filtr klidového stavu |
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_LOCATION` | Uninterrupted background logging | Nepřerušované logování na pozadí |
 | `POST_NOTIFICATIONS` | Active recording notification | Zobrazení notifikace běžícího záznamu |
-| `INTERNET` / `ACCESS_NETWORK_STATE` | OpenStreetMap tiles, SNTP UDP:123 clock audit, ČÚZK RÚIAN / BeaconDB BTS lookup & `8.8.8.8:53` ping | Mapové dlaždice OSM, přesný čas SNTP UDP:123, dohledání BTS přes ČÚZK RÚIAN / BeaconDB a ping `8.8.8.8:53` |
+| `INTERNET` / `ACCESS_NETWORK_STATE` | OpenStreetMap tiles, SNTP UDP:123 clock audit, opt-in ČÚZK RÚIAN / BeaconDB BTS lookup & cellular ping | Mapové dlaždice OSM, přesný čas SNTP UDP:123, volitelné dohledání BTS (RÚIAN / BeaconDB) a mobilní ping |
 
-> All telemetry stays strictly on-device in Room/SQLite storage (`v7`). Zero cloud uploads or analytics SDKs are used.  
-> Veškerá data zůstávají výhradně v lokální databázi zařízení (`Room v7`) bez jakéhokoli cloudu či analytických SDK.
+> All telemetry stays strictly on-device in Room/SQLite storage (`v8`, excluded from cloud backup). Zero cloud uploads or analytics SDKs are used.  
+> Veškerá data zůstávají výhradně v lokální databázi zařízení (`Room v8`, vyloučeno z cloudové zálohy) bez jakéhokoli cloudu či analytických SDK.
 
 ### Releases / Vydání
 | Version | Release Notes | APK Package |
 | :---: | :--- | :--- |
+| **v1.9** | [RELEASE_v1.9.md](RELEASE_v1.9.md) | [`APK/GNSS_Net_Logger_v1.9.apk.zip`](APK/GNSS_Net_Logger_v1.9.apk.zip) |
 | **v1.8** | [RELEASE_v1.8.md](RELEASE_v1.8.md) | [`APK/GNSS_Net_Logger_v1.8.apk.zip`](APK/GNSS_Net_Logger_v1.8.apk.zip) |
 | **v1.7** | [RELEASE_v1.7.md](RELEASE_v1.7.md) | [`APK/GNSS_Net_Logger_v1.7.apk.zip`](APK/GNSS_Net_Logger_v1.7.apk.zip) |
 | **v1.6** | [RELEASE_v1.6.md](RELEASE_v1.6.md) | [`APK/GNSS_Net_Logger_v1.6.apk.zip`](APK/GNSS_Net_Logger_v1.6.apk.zip) |
