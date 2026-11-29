@@ -8,6 +8,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GppBad
+import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Warning
@@ -160,25 +161,23 @@ fun getSecurityCheckGuide(checkId: String, isCs: Boolean): SecurityCheckGuide {
 
         checkId == "time_triple_sync" -> SecurityCheckGuide(
             whatItMeans = if (isCs) {
-                "Nezávisle porovnává tři hodinové zdroje: 1) atomový čas GNSS satelitů, 2) síťový/systémový čas NITZ a 3) internetový SNTP server (UDP:123). Mezi pravidelnými 60s dotazy běží NTP referenční čas přes monotónní čítač elapsedRealtime() (hodiny OS nemění), zatímco NITZ se ze sítě stahuje jen při událostech (Attach / změna TA či 4G↔5G) s krokem 1 s."
+                "Nezávisle porovnává tři hodinové zdroje: 1) atomový čas GNSS satelitů, 2) síťový/systémový čas OS/NITZ a 3) internetový SNTP server (UDP:123). Mezi pravidelnými 60s dotazy běží NTP referenční čas přes monotónní čítač elapsedRealtime() (hodiny OS nemění)."
             } else {
-                "Cross-audits three independent clocks: 1) GNSS UTC, 2) Cellular NITZ/System clock, and 3) Internet SNTP UTC (UDP:123). Between automatic 60s SNTP polls, the NTP clock runs on monotonic elapsedRealtime() (without changing OS time), while NITZ updates event-driven (Attach / TA / RAT change) at 1s steps."
+                "Cross-audits three independent clocks: 1) GNSS UTC, 2) OS/NITZ clock, and 3) Internet SNTP UTC (UDP:123). Between automatic 60s SNTP polls, the NTP clock runs on monotonic elapsedRealtime() without altering OS time."
             },
             howItIsCalculated = if (isCs) {
-                "GNSS−NTP = GNSS UTC − NTP (UDP:123 s kompenzací poloviny RTT)\n" +
-                    "NITZ−NTP = Systémový/NITZ čas − NTP\n" +
-                    "GNSS−NITZ = GNSS UTC − Systémový/NITZ čas\n" +
-                    "Pozn.: NITZ v mobilní síti má granulaci celých sekund a Android jej synchronizuje jen občas (proto má NITZ−NTP vyšší toleranci)."
+                "GNSS−NTP = GNSS UTC − NTP (medián až 3 serverů UDP:123)\n" +
+                    "OS/NITZ−NTP = Systémový/NITZ čas − NTP\n" +
+                    "GNSS−OS/NITZ = GNSS UTC − Systémový/NITZ čas"
             } else {
-                "GNSS−NTP = GNSS UTC − NTP (UDP:123 with RTT/2 correction)\n" +
-                    "NITZ−NTP = System/NITZ clock − NTP\n" +
-                    "GNSS−NITZ = GNSS UTC − System/NITZ clock\n" +
-                    "Note: Carrier NITZ updates have 1 s granularity (higher NITZ−NTP tolerance)."
+                "GNSS−NTP = GNSS UTC − NTP (median of up to 3 UDP:123 servers)\n" +
+                    "OS/NITZ−NTP = System/NITZ clock − NTP\n" +
+                    "GNSS−OS/NITZ = GNSS UTC − System/NITZ clock"
             },
             thresholds = if (isCs) {
-                "OK: |GNSS−NTP| ≤ 2 000 ms, |GNSS−NITZ| ≤ 2 500 ms, |NITZ−NTP| ≤ 3 500 ms · WARNING (+20 b.): GNSS−NTP > 2 000 ms, GNSS−NITZ > 2 500 ms nebo NITZ−NTP > 3 500 ms · CRITICAL (+70 b.): > 5 000 ms / 6 000 ms / 8 000 ms."
+                "OK: |GNSS−NTP| ≤ 2 000 ms, |GNSS−OS/NITZ| ≤ 2 500 ms, |OS/NITZ−NTP| ≤ 3 500 ms · WARNING (+20 b.): > 2 000 / 2 500 / 3 500 ms (nebo ruční čas OS) · CRITICAL (+70 b.): > 5 000 / 6 000 / 8 000 ms."
             } else {
-                "OK: |GNSS−NTP| ≤ 2,000 ms, |GNSS−NITZ| ≤ 2,500 ms, |NITZ−NTP| ≤ 3,500 ms · WARNING (+20 pts): > 2,000 / 2,500 / 3,500 ms · CRITICAL (+70 pts): > 5,000 / 6,000 / 8,000 ms."
+                "OK: |GNSS−NTP| ≤ 2,000 ms, |GNSS−OS/NITZ| ≤ 2,500 ms, |OS/NITZ−NTP| ≤ 3,500 ms · WARNING (+20 pts): > 2,000 / 2,500 / 3,500 ms (or manual OS time) · CRITICAL (+70 pts): > 5,000 / 6,000 / 8,000 ms."
             }
         )
 
@@ -367,9 +366,9 @@ fun getSecurityCheckGuide(checkId: String, isCs: Boolean): SecurityCheckGuide {
                 "Wideband gap = RSSI [dBm] − RSRP [dBm], evaluated alongside SINR [dB] and RSRQ [dB]."
             },
             thresholds = if (isCs) {
-                "OK: SINR ≥ −2 dB, Δ < 36 dB · WARNING (+30 b.): Δ > 35 dB · CRITICAL (+70 b.): Δ > 38 dB (s SINR < 5 dB či RSRQ < −15 dB) nebo RSRP > −90 dBm při SINR < −3 dB."
+                "OK: Δ ≤ 35 dB (resp. Δ ≤ expGap + 6 dB dle N_RB), SINR ≥ 0 dB · WARNING (+30 b.): Δ > expGap + 6 dB nebo nízké SINR · CRITICAL (+70 b.): Δ > expGap + 9 dB a SINR < 0 dB (≥ 5 s)."
             } else {
-                "OK: SINR ≥ −2 dB, Δ < 36 dB · WARNING (+30 pts): Δ > 35 dB · CRITICAL (+70 pts): Δ > 38 dB (with SINR < 5 dB or RSRQ < −15 dB) or RSRP > −90 dBm with SINR < −3 dB."
+                "OK: Δ ≤ 35 dB (or Δ ≤ expGap + 6 dB per N_RB), SINR ≥ 0 dB · WARNING (+30 pts): Δ > expGap + 6 dB or low SINR · CRITICAL (+70 pts): Δ > expGap + 9 dB & SINR < 0 dB (≥ 5s)."
             }
         )
 
@@ -448,7 +447,7 @@ fun getSecurityCheckGuide(checkId: String, isCs: Boolean): SecurityCheckGuide {
         else -> SecurityCheckGuide(
             whatItMeans = if (isCs) "Bezpečnostní diagnostika rádiového či polohového subsystému." else "Security diagnostic check for radio or positioning telemetry.",
             howItIsCalculated = if (isCs) "Porovnává živou telemetrii s fyzikálními a síťovými limity." else "Compares live telemetry against physical and protocol bounds.",
-            thresholds = checkId
+            thresholds = if (isCs) "Kontrola $checkId je hodnocena proti fyzikálním mezím telemetrie." else "Check $checkId is evaluated against physical telemetry thresholds."
         )
     }
 }
@@ -464,12 +463,14 @@ fun SecurityCheckDetailDialog(
         ThreatSeverity.WARNING -> AmberWarning
         ThreatSeverity.INFO -> CyanTertiary
         ThreatSeverity.OK -> EmeraldSignal
+        ThreatSeverity.NOT_EVALUATED -> TextSecondaryDark
     }
     val icon = when (check.severity) {
         ThreatSeverity.CRITICAL -> Icons.Default.GppBad
         ThreatSeverity.WARNING -> Icons.Default.Warning
         ThreatSeverity.INFO -> Icons.Default.Info
         ThreatSeverity.OK -> Icons.Default.VerifiedUser
+        ThreatSeverity.NOT_EVALUATED -> Icons.Default.HelpOutline
     }
     val guide = getSecurityCheckGuide(check.id, isCs)
 
@@ -515,10 +516,13 @@ fun SecurityCheckDetailDialog(
                         )
                     }
                     Text(
-                        text = if (check.scoreImpact > 0) {
-                            if (isCs) "Vliv na riziko: +${check.scoreImpact} b." else "Risk impact: +${check.scoreImpact} pts"
-                        } else {
-                            if (isCs) "Vliv na riziko: 0 b. (v normě)" else "Risk impact: 0 pts (nominal)"
+                        text = when {
+                            check.severity == ThreatSeverity.NOT_EVALUATED ->
+                                if (isCs) "Vliv na riziko: nevyhodnoceno" else "Risk impact: not evaluated"
+                            check.scoreImpact > 0 ->
+                                if (isCs) "Vliv na riziko: +${check.scoreImpact} b." else "Risk impact: +${check.scoreImpact} pts"
+                            else ->
+                                if (isCs) "Vliv na riziko: 0 b. (v normě)" else "Risk impact: 0 pts (nominal)"
                         },
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,

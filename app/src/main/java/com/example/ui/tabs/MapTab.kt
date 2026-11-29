@@ -63,16 +63,25 @@ import org.osmdroid.events.ZoomEvent
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.FolderOverlay
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
+import org.osmdroid.views.overlay.simplefastpoint.LabelledGeoPoint
+import org.osmdroid.views.overlay.simplefastpoint.SimpleFastPointOverlay
+import org.osmdroid.views.overlay.simplefastpoint.SimpleFastPointOverlayOptions
+import org.osmdroid.views.overlay.simplefastpoint.SimplePointTheme
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 enum class MapVisualizationMode {
     RSRP_SIGNAL,
@@ -120,7 +129,7 @@ private fun computeSegmentColor(
 ): Int {
     return when (mode) {
         MapVisualizationMode.RSRP_SIGNAL -> {
-            val rsrp = if (simSlot == 1) (sim1Rsrp ?: sim2Rsrp) else (sim2Rsrp ?: sim1Rsrp)
+            val rsrp = if (simSlot == 1) sim1Rsrp else sim2Rsrp
             when {
                 rsrp == null -> AndroidColor.parseColor("#64748B")
                 rsrp >= -80 -> AndroidColor.parseColor("#10B981")
@@ -184,19 +193,25 @@ private fun operatorComposeColor(plmn: String): Color = when (plmn) {
     else -> CyanTertiary
 }
 
-private fun createBtsMarkerDrawable(
+private fun createBtsMarkerDrawableCached(
     context: Context,
+    cache: MutableMap<String, BitmapDrawable>,
     fillArgb: Int,
     strokeArgb: Int,
     label: String,
     isServing: Boolean = false
 ): BitmapDrawable {
-    val sizePx = if (isServing) 52 else 38
+    val key = "$fillArgb:$strokeArgb:$label:$isServing"
+    cache[key]?.let { return it }
+    val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
+    val baseDp = if (isServing) 28f else 20f
+    val sizePx = (baseDp * density).toInt().coerceAtLeast(24)
     val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     val cx = sizePx / 2f
     val cy = sizePx / 2f
-    val radius = sizePx / 2f - 4f
+    val strokeW = (if (isServing) 2.2f else 1.4f) * density
+    val radius = sizePx / 2f - strokeW
 
     val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = fillArgb
@@ -205,11 +220,11 @@ private fun createBtsMarkerDrawable(
     val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = strokeArgb
         style = Paint.Style.STROKE
-        strokeWidth = if (isServing) 4.5f else 2.5f
+        strokeWidth = strokeW
     }
     val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = AndroidColor.WHITE
-        textSize = if (isServing) 18f else 13f
+        textSize = (if (isServing) 9.5f else 7.2f) * density
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
@@ -218,7 +233,60 @@ private fun createBtsMarkerDrawable(
     canvas.drawCircle(cx, cy, radius, strokePaint)
     val baseline = cy - (textPaint.descent() + textPaint.ascent()) / 2f
     canvas.drawText(label, cx, baseline, textPaint)
-    return BitmapDrawable(context.resources, bmp)
+    return BitmapDrawable(context.resources, bmp).also { cache[key] = it }
+}
+
+private fun douglasPeuckerGeoPoints(points: List<GeoPoint>, toleranceDeg: Double): List<GeoPoint> {
+    if (points.size <= 2 || toleranceDeg <= 0.0) return points
+    val keep = BooleanArray(points.size)
+    keep[0] = true
+    keep[points.lastIndex] = true
+    val stack = ArrayDeque<Pair<Int, Int>>()
+    stack.addLast(0 to points.lastIndex)
+    val tolSq = toleranceDeg * toleranceDeg
+    while (stack.isNotEmpty()) {
+        val (start, end) = stack.removeLast()
+        if (end - start <= 1) continue
+        val ax = points[start].longitude
+        val ay = points[start].latitude
+        val bx = points[end].longitude
+        val by = points[end].latitude
+        val dx = bx - ax
+        val dy = by - ay
+        val lenSq = dx * dx + dy * dy
+        var maxDistSq = -1.0
+        var maxIdx = -1
+        for (i in (start + 1) until end) {
+            val px = points[i].longitude
+            val py = points[i].latitude
+            val dSq = if (lenSq <= 1e-18) {
+                val ex = px - ax
+                val ey = py - ay
+                ex * ex + ey * ey
+            } else {
+                val t = (((px - ax) * dx + (py - ay) * dy) / lenSq).coerceIn(0.0, 1.0)
+                val projX = ax + t * dx
+                val projY = ay + t * dy
+                val ex = px - projX
+                val ey = py - projY
+                ex * ex + ey * ey
+            }
+            if (dSq > maxDistSq) {
+                maxDistSq = dSq
+                maxIdx = i
+            }
+        }
+        if (maxIdx != -1 && maxDistSq > tolSq) {
+            keep[maxIdx] = true
+            stack.addLast(start to maxIdx)
+            stack.addLast(maxIdx to end)
+        }
+    }
+    return buildList(points.size) {
+        for (i in points.indices) {
+            if (keep[i]) add(points[i])
+        }
+    }
 }
 
 @Composable
@@ -256,13 +324,20 @@ fun MapTab(
     var selectedReplayPoint by remember { mutableStateOf<TelemetryRecord?>(null) }
     var selectedBtsSite by remember { mutableStateOf<SelectedBtsSite?>(null) }
     var mapViewportCenter by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var btsQueryCenter by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var mapZoomLevel by remember { mutableStateOf(16.5) }
 
     val latestReplayRecords by rememberUpdatedState(replayRecords)
     val latestActiveMode by rememberUpdatedState(activeMode)
     val latestContext by rememberUpdatedState(context)
 
-    val trackOverlays = remember { mutableListOf<org.osmdroid.views.overlay.Overlay>() }
-    val btsOverlays = remember { mutableListOf<org.osmdroid.views.overlay.Overlay>() }
+    val btsDrawableCache = remember { HashMap<String, BitmapDrawable>() }
+    val accuracyFolder = remember { FolderOverlay() }
+    val routeFolder = remember { FolderOverlay() }
+    val btsFolder = remember { FolderOverlay() }
+    val markersFolder = remember { FolderOverlay() }
+    var sim1LinkPolyline by remember { mutableStateOf<Polyline?>(null) }
+    var sim2LinkPolyline by remember { mutableStateOf<Polyline?>(null) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
     // Intercept system Back gesture inside MapTab before MainActivity handles tab switching
@@ -374,7 +449,7 @@ fun MapTab(
     // Highlight marker for tapped replay route point
     LaunchedEffect(selectedReplayPoint, activeMode, mapViewInstance) {
         val mv = mapViewInstance ?: return@LaunchedEffect
-        selectedPointMarker?.let { mv.overlays.remove(it) }
+        selectedPointMarker?.let { markersFolder.remove(it) }
         selectedPointMarker = null
 
         val pt = selectedReplayPoint
@@ -383,8 +458,9 @@ fun MapTab(
             val highlight = Marker(mv).apply {
                 position = GeoPoint(pt.latitude, pt.longitude)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                icon = createBtsMarkerDrawable(
+                icon = createBtsMarkerDrawableCached(
                     context = context,
+                    cache = btsDrawableCache,
                     fillArgb = CyanTertiary.toArgb(),
                     strokeArgb = AndroidColor.WHITE,
                     label = idx,
@@ -392,36 +468,39 @@ fun MapTab(
                 )
                 setOnMarkerClickListener { _, _ -> true }
             }
-            mv.overlays.add(highlight)
+            markersFolder.add(highlight)
             selectedPointMarker = highlight
         }
         mv.invalidate()
     }
 
     // Unified colored polyline renderer for BOTH Live trail AND Historical Replay (suppressed in BTS_ONLY)
-    LaunchedEffect(replayRecords, liveTrail, activeMode, mapRsrpSimSlot, focusedReplayPoint, mapViewInstance) {
+    val zoomBucket = remember(mapZoomLevel) { floor(mapZoomLevel * 2.0) / 2.0 }
+    LaunchedEffect(replayRecords, liveTrail, activeMode, mapRsrpSimSlot, focusedReplayPoint, zoomBucket, mapViewInstance) {
         val mv = mapViewInstance ?: return@LaunchedEffect
-
-        if (trackOverlays.isNotEmpty()) {
-            mv.overlays.removeAll(trackOverlays.toSet())
-            trackOverlays.clear()
-        }
+        routeFolder.items?.clear()
 
         if (activeMode == MapVisualizationMode.BTS_ONLY) {
-            locationMarker?.let { mv.overlays.remove(it) }
+            locationMarker?.let { markersFolder.remove(it) }
             mv.invalidate()
             return@LaunchedEffect
         }
 
+        val centerLat = mv.mapCenter.latitude.coerceIn(-80.0, 80.0)
+        val metersPerPx = (156543.03392 * cos(Math.toRadians(centerLat))) / Math.pow(2.0, zoomBucket)
+        val dpToleranceDeg = (1.5 * metersPerPx * context.resources.displayMetrics.density) / 111320.0
+
         if (replayRecords != null && replayRecords.isNotEmpty()) {
-            val validRecords = replayRecords.filter { it.latitude != 0.0 || it.longitude != 0.0 }
-            if (validRecords.size >= 2) {
+            val validIndexedRecords = replayRecords.withIndex().filter {
+                it.value.latitude != 0.0 || it.value.longitude != 0.0
+            }
+            if (validIndexedRecords.size >= 2) {
                 var curPoints = mutableListOf<GeoPoint>()
                 var curColor = 0
 
-                for (i in 0 until validRecords.size - 1) {
-                    val r = validRecords[i]
-                    val nextR = validRecords[i + 1]
+                for (i in 0 until validIndexedRecords.size - 1) {
+                    val r = validIndexedRecords[i].value
+                    val nextR = validIndexedRecords[i + 1].value
                     val segColor = computeSegmentColor(
                         mode = activeMode,
                         simSlot = mapRsrpSimSlot,
@@ -443,10 +522,9 @@ fun MapTab(
                         val poly = Polyline().apply {
                             outlinePaint.strokeWidth = 10f
                             outlinePaint.color = curColor
-                            setPoints(curPoints)
+                            setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
                         }
-                        mv.overlays.add(poly)
-                        trackOverlays.add(poly)
+                        routeFolder.add(poly)
 
                         curPoints = mutableListOf(GeoPoint(r.latitude, r.longitude), GeoPoint(nextR.latitude, nextR.longitude))
                         curColor = segColor
@@ -457,25 +535,48 @@ fun MapTab(
                     val poly = Polyline().apply {
                         outlinePaint.strokeWidth = 10f
                         outlinePaint.color = curColor
-                        setPoints(curPoints)
+                        setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
                     }
-                    mv.overlays.add(poly)
-                    trackOverlays.add(poly)
+                    routeFolder.add(poly)
                 }
             }
 
-            // Start, End, Waypoint, and Focused Point markers
-            validRecords.forEachIndexed { idx, r ->
+            // Render all replay points cleanly with one SimpleFastPointOverlay (O(1) overlay count)
+            if (validIndexedRecords.isNotEmpty()) {
+                val fastPts = validIndexedRecords.map { (origIdx, r) ->
+                    LabelledGeoPoint(r.latitude, r.longitude, "#${origIdx + 1}")
+                }
+                val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.FILL
+                    color = Color(0xCC38BDF8).toArgb()
+                }
+                val fastOpt = SimpleFastPointOverlayOptions.getDefaultStyle()
+                    .setAlgorithm(SimpleFastPointOverlayOptions.RenderingAlgorithm.MAXIMUM_OPTIMIZATION)
+                    .setRadius(5f)
+                    .setIsClickable(true)
+                    .setPointStyle(pointPaint)
+                val fastOverlay = SimpleFastPointOverlay(SimplePointTheme(fastPts, false), fastOpt)
+                fastOverlay.setOnClickListener { _, pointIdx ->
+                    validIndexedRecords.getOrNull(pointIdx)?.let { (_, rec) ->
+                        selectedBtsSite = null
+                        selectedReplayPoint = rec
+                    }
+                }
+                routeFolder.add(fastOverlay)
+            }
+
+            // Start, End, Waypoint, and Focused Point markers using pre-indexed positions (O(N))
+            validIndexedRecords.forEachIndexed { posIdx, (origIdx, r) ->
                 val isWaypoint = !r.waypointNote.isNullOrBlank()
                 val isFocused = focusedReplayPoint != null && r.id == focusedReplayPoint.id
-                val sessionIdx = replayRecords.indexOfFirst { it.id == r.id }.let { if (it >= 0) it + 1 else idx + 1 }
-                if (isFocused || isWaypoint || idx == 0 || idx == validRecords.lastIndex) {
+                val sessionIdx = origIdx + 1
+                if (isFocused || isWaypoint || posIdx == 0 || posIdx == validIndexedRecords.lastIndex) {
                     val m = Marker(mv).apply {
                         position = GeoPoint(r.latitude, r.longitude)
                         title = when {
                             isFocused -> if (isCs) "Vybraný bod #$sessionIdx" else "Selected #$sessionIdx"
                             isWaypoint -> "★ ${r.waypointNote}"
-                            idx == 0 -> "Start"
+                            posIdx == 0 -> "Start"
                             else -> if (isCs) "Konec" else "End"
                         }
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
@@ -485,13 +586,12 @@ fun MapTab(
                             true
                         }
                     }
-                    mv.overlays.add(m)
-                    trackOverlays.add(m)
+                    routeFolder.add(m)
                 }
             }
 
             // Hide live cursor marker while replaying historical track
-            locationMarker?.let { mv.overlays.remove(it) }
+            locationMarker?.let { markersFolder.remove(it) }
         } else {
             // LIVE MODE: draw segmented colored path from background liveTrail
             if (liveTrail.size >= 2) {
@@ -522,10 +622,9 @@ fun MapTab(
                         val poly = Polyline().apply {
                             outlinePaint.strokeWidth = 9f
                             outlinePaint.color = curColor
-                            setPoints(curPoints)
+                            setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
                         }
-                        mv.overlays.add(poly)
-                        trackOverlays.add(poly)
+                        routeFolder.add(poly)
 
                         curPoints = mutableListOf(GeoPoint(p.latitude, p.longitude), GeoPoint(nextP.latitude, nextP.longitude))
                         curColor = segColor
@@ -536,17 +635,16 @@ fun MapTab(
                     val poly = Polyline().apply {
                         outlinePaint.strokeWidth = 9f
                         outlinePaint.color = curColor
-                        setPoints(curPoints)
+                        setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
                     }
-                    mv.overlays.add(poly)
-                    trackOverlays.add(poly)
+                    routeFolder.add(poly)
                 }
             }
 
-            // Keep live position marker above polylines
             locationMarker?.let { marker ->
-                mv.overlays.remove(marker)
-                mv.overlays.add(marker)
+                if (markersFolder.items?.contains(marker) != true) {
+                    markersFolder.add(marker)
+                }
             }
         }
         mv.invalidate()
@@ -555,7 +653,7 @@ fun MapTab(
     // Live CEP68 GNSS horizontal accuracy circle overlay when ACCURACY mode is active
     LaunchedEffect(activeMode, gnss.latitude, gnss.longitude, gnss.horizontalAccuracyM, gnss.satellitesUsedInFix, gnss.pdop, gnss.hasFix, replayRecords, mapViewInstance) {
         val mv = mapViewInstance ?: return@LaunchedEffect
-        accuracyCircleOverlay?.let { mv.overlays.remove(it) }
+        accuracyFolder.items?.clear()
         accuracyCircleOverlay = null
         if (activeMode == MapVisualizationMode.ACCURACY && replayRecords == null &&
             gnss.hasFix && (gnss.latitude != 0.0 || gnss.longitude != 0.0) &&
@@ -580,47 +678,96 @@ fun MapTab(
                 outlinePaint.color = accColor
                 outlinePaint.strokeWidth = 3.5f
             }
-            mv.overlays.add(circle)
+            accuracyFolder.add(circle)
             accuracyCircleOverlay = circle
         }
         mv.invalidate()
     }
 
-    // Render BTS Layer: Serving BTS markers, RF link lines from UE to BTS, Focused BTS, and nearby towers
+    // Update BTS query center only when map center or auto-followed UE moves > 200 m
+    LaunchedEffect(mapViewportCenter, gnss.latitude, gnss.longitude, gnss.hasFix, autoFollow, activeMode) {
+        val cand = (if (!autoFollow || activeMode == MapVisualizationMode.BTS_ONLY) mapViewportCenter else null)
+            ?: if (gnss.hasFix && (gnss.latitude != 0.0 || gnss.longitude != 0.0)) gnss.latitude to gnss.longitude else null
+            ?: mapViewportCenter
+            ?: return@LaunchedEffect
+        val prev = btsQueryCenter
+        if (prev == null || BtsGeoUtils.haversineDistanceMeters(prev.first, prev.second, cand.first, cand.second) > 200.0) {
+            btsQueryCenter = cand
+        }
+    }
+
+    // Separate lightweight RF link line updater (runs per GNSS tick without touching BTS DB markers)
     LaunchedEffect(
         showBtsLayer,
         activeMode,
-        cellular.sim1.btsMatch,
-        cellular.sim2.btsMatch,
+        replayRecords,
         gnss.latitude,
         gnss.longitude,
         gnss.hasFix,
-        focusedBts,
-        replayRecords,
-        mapViewportCenter,
-        autoFollow,
+        cellular.sim1.btsMatch,
+        cellular.sim2.btsMatch,
         mapViewInstance
     ) {
         val mv = mapViewInstance ?: return@LaunchedEffect
-        if (btsOverlays.isNotEmpty()) {
-            mv.overlays.removeAll(btsOverlays.toSet())
-            btsOverlays.clear()
-        }
-        if (!showBtsLayer) {
-            mv.invalidate()
-            return@LaunchedEffect
-        }
-
         val uePoint = if (gnss.hasFix && (gnss.latitude != 0.0 || gnss.longitude != 0.0)) {
             GeoPoint(gnss.latitude, gnss.longitude)
         } else null
+        val drawLinks = showBtsLayer && uePoint != null && replayRecords == null && activeMode != MapVisualizationMode.BTS_ONLY
 
+        fun updateLink(existing: Polyline?, match: com.example.model.BtsMatchInfo?): Polyline? {
+            if (!drawLinks || match?.latitude == null || match.longitude == null) {
+                existing?.let { routeFolder.remove(it) }
+                return null
+            }
+            val btsPt = GeoPoint(match.latitude, match.longitude)
+            val opArgb = operatorMarkerArgb(match.operatorPlmn)
+            val poly = existing ?: Polyline().apply {
+                outlinePaint.alpha = 210
+                outlinePaint.strokeWidth = 6f
+                outlinePaint.pathEffect = DashPathEffect(floatArrayOf(18f, 12f), 0f)
+            }
+            poly.outlinePaint.color = opArgb
+            poly.outlinePaint.alpha = 210
+            poly.setPoints(listOf(uePoint!!, btsPt))
+            if (routeFolder.items?.contains(poly) != true) {
+                routeFolder.add(poly)
+            }
+            return poly
+        }
+
+        sim1LinkPolyline = updateLink(sim1LinkPolyline, cellular.sim1.btsMatch)
+        sim2LinkPolyline = updateLink(sim2LinkPolyline, cellular.sim2.btsMatch)
+        mv.invalidate()
+    }
+
+    val isClusteredZoom = remember(mapZoomLevel) { mapZoomLevel < 12.0 }
+
+    // Render BTS markers only when serving BTS, focused BTS, visibility, >200m center move, or zoom cluster mode changes (debounced 300 ms)
+    LaunchedEffect(
+        showBtsLayer,
+        cellular.sim1.btsMatch,
+        cellular.sim2.btsMatch,
+        focusedBts,
+        replayRecords,
+        btsQueryCenter,
+        isClusteredZoom,
+        mapViewInstance
+    ) {
+        val mv = mapViewInstance ?: return@LaunchedEffect
+        if (!showBtsLayer) {
+            btsFolder.items?.clear()
+            mv.invalidate()
+            return@LaunchedEffect
+        }
+        delay(300)
+
+        btsFolder.items?.clear()
         val servingCoords = mutableSetOf<String>()
         val occupiedMarkerCoords = mutableListOf<Pair<Double, Double>>()
 
         fun displayPointFanned(rawLat: Double, rawLon: Double): GeoPoint {
             val overlapCount = occupiedMarkerCoords.count { (la, lo) ->
-                kotlin.math.abs(la - rawLat) < 0.00005 && kotlin.math.abs(lo - rawLon) < 0.00005
+                abs(la - rawLat) < 0.00005 && abs(lo - rawLon) < 0.00005
             }
             occupiedMarkerCoords.add(rawLat to rawLon)
             if (overlapCount == 0) return GeoPoint(rawLat, rawLon)
@@ -628,33 +775,21 @@ fun MapTab(
             return GeoPoint(rawLat + 0.00009 * sin(angle), rawLon + 0.00013 * cos(angle))
         }
 
-        // 1. Serving SIM 1 & SIM 2 BTS + RF Link Line (skip dashed link line in BTS_ONLY pure map mode)
+        // 1. Serving SIM 1 & SIM 2 BTS markers
         val servingMatches = listOf(1 to cellular.sim1.btsMatch, 2 to cellular.sim2.btsMatch)
         for ((slot, match) in servingMatches) {
             if (match?.latitude != null && match.longitude != null) {
-                val btsPt = GeoPoint(match.latitude, match.longitude)
                 val markerDisplayPt = displayPointFanned(match.latitude, match.longitude)
                 val siteKey = "${match.operatorPlmn}:${match.enodebId}:${match.locationName}"
                 servingCoords.add(siteKey)
                 val opArgb = operatorMarkerArgb(match.operatorPlmn)
 
-                if (uePoint != null && replayRecords == null && activeMode != MapVisualizationMode.BTS_ONLY) {
-                    val linkLine = Polyline().apply {
-                        outlinePaint.color = opArgb
-                        outlinePaint.alpha = 210
-                        outlinePaint.strokeWidth = 6f
-                        outlinePaint.pathEffect = DashPathEffect(floatArrayOf(18f, 12f), 0f)
-                        setPoints(listOf(uePoint, btsPt))
-                    }
-                    mv.overlays.add(linkLine)
-                    btsOverlays.add(linkLine)
-                }
-
                 val marker = Marker(mv).apply {
                     position = markerDisplayPt
                     setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                    icon = createBtsMarkerDrawable(
+                    icon = createBtsMarkerDrawableCached(
                         context = context,
+                        cache = btsDrawableCache,
                         fillArgb = opArgb,
                         strokeArgb = AndroidColor.WHITE,
                         label = "S$slot",
@@ -685,25 +820,28 @@ fun MapTab(
                             val cells = runCatching {
                                 loadSiteCells(match.operatorPlmn, match.enodebId, match.cellId)
                             }.getOrDefault(emptyList())
-                            if (selectedBtsSite?.enodebId == match.enodebId && selectedBtsSite?.primaryCellId == match.cellId) {
+                            val cur = selectedBtsSite
+                            if (cur != null && cur.plmn == match.operatorPlmn &&
+                                cur.enodebId == match.enodebId && cur.primaryCellId == match.cellId
+                            ) {
                                 selectedBtsSite = initial.copy(siteCells = cells, isLoadingCells = false)
                             }
                         }
                         true
                     }
                 }
-                mv.overlays.add(marker)
-                btsOverlays.add(marker)
+                btsFolder.add(marker)
             }
         }
 
-        // 2. Focused BTS pin (opened from Search/RF tab)
+        // 2. Focused BTS pin
         focusedBts?.let { (lat, lon, label) ->
             val focusMarker = Marker(mv).apply {
                 position = GeoPoint(lat, lon)
                 setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                icon = createBtsMarkerDrawable(
+                icon = createBtsMarkerDrawableCached(
                     context = context,
+                    cache = btsDrawableCache,
                     fillArgb = AmberWarning.toArgb(),
                     strokeArgb = AndroidColor.WHITE,
                     label = "BTS",
@@ -712,19 +850,16 @@ fun MapTab(
                 title = label
                 snippet = String.format(Locale.US, "%.5f, %.5f", lat, lon)
             }
-            mv.overlays.add(focusMarker)
-            btsOverlays.add(focusMarker)
+            btsFolder.add(focusMarker)
         }
 
-        // 3. Nearby imported Czech BTS towers in database around active center
-        val queryLat = (if (!autoFollow || activeMode == MapVisualizationMode.BTS_ONLY) mapViewportCenter?.first else null)
+        // 3. Nearby imported Czech BTS towers in database around trigger center
+        val queryLat = btsQueryCenter?.first
             ?: focusedBts?.first
-            ?: uePoint?.latitude
             ?: replayRecords?.firstOrNull { it.latitude != 0.0 || it.longitude != 0.0 }?.latitude
             ?: mv.mapCenter.latitude
-        val queryLon = (if (!autoFollow || activeMode == MapVisualizationMode.BTS_ONLY) mapViewportCenter?.second else null)
+        val queryLon = btsQueryCenter?.second
             ?: focusedBts?.second
-            ?: uePoint?.longitude
             ?: replayRecords?.firstOrNull { it.latitude != 0.0 || it.longitude != 0.0 }?.longitude
             ?: mv.mapCenter.longitude
 
@@ -734,78 +869,162 @@ fun MapTab(
             .filter { "${it.operatorPlmn}:${it.enodebId}:${it.locationName}" !in servingCoords }
             .take(220)
 
-        for (tower in dedupedMasts) {
-            val tLat = tower.latitude ?: continue
-            val tLon = tower.longitude ?: continue
-            val shortOp = when (tower.operatorPlmn) {
-                "23001" -> "TM"
-                "23002" -> "O2"
-                "23003" -> "VF"
-                else -> "CZ"
-            }
-            val opLabel = shortMapOperatorName(BtsGeoUtils.operatorDisplayName(tower.operatorPlmn))
-            val marker = Marker(mv).apply {
-                position = displayPointFanned(tLat, tLon)
-                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                icon = createBtsMarkerDrawable(
-                    context = context,
-                    fillArgb = operatorMarkerArgb(tower.operatorPlmn),
-                    strokeArgb = DarkSlate900.toArgb(),
-                    label = shortOp,
-                    isServing = false
-                )
-                setOnMarkerClickListener { _, _ ->
-                    selectedReplayPoint = null
-                    val initial = SelectedBtsSite(
-                        plmn = tower.operatorPlmn,
-                        operatorName = opLabel,
-                        locationName = tower.locationName,
-                        enodebId = tower.enodebId,
-                        primaryCellId = tower.cellId,
-                        primaryBand = tower.band,
-                        primaryPci = tower.pci,
-                        primaryTac = tower.tac,
-                        latitude = tLat,
-                        longitude = tLon,
-                        coordSource = tower.coordSource,
-                        districtCode = tower.districtCode,
-                        updatedDate = tower.updatedDate,
-                        bandsSummary = listOfNotNull(tower.band.takeIf { it.isNotBlank() }),
-                        isServingSlot = null,
-                        isLoadingCells = true
-                    )
-                    selectedBtsSite = initial
-                    coroutineScope.launch {
-                        val cells = runCatching {
-                            loadSiteCells(tower.operatorPlmn, tower.enodebId, tower.cellId)
-                        }.getOrDefault(emptyList())
-                        if (selectedBtsSite?.enodebId == tower.enodebId && selectedBtsSite?.primaryCellId == tower.cellId) {
-                            val collectedBands = cells.mapNotNull { it.band.takeIf { b -> b.isNotBlank() } }.distinct()
-                            selectedBtsSite = initial.copy(
-                                siteCells = cells,
-                                bandsSummary = collectedBands.ifEmpty { initial.bandsSummary },
-                                isLoadingCells = false
-                            )
+        if (isClusteredZoom && dedupedMasts.isNotEmpty()) {
+            val gridDeg = 0.045
+            val clusters = dedupedMasts.filter { it.latitude != null && it.longitude != null }
+                .groupBy { ((it.latitude!! / gridDeg).toInt()) to ((it.longitude!! / gridDeg).toInt()) }
+            for ((_, group) in clusters) {
+                if (group.size >= 2) {
+                    val avgLat = group.mapNotNull { it.latitude }.average()
+                    val avgLon = group.mapNotNull { it.longitude }.average()
+                    val cMarker = Marker(mv).apply {
+                        position = GeoPoint(avgLat, avgLon)
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                        icon = createBtsMarkerDrawableCached(
+                            context = context,
+                            cache = btsDrawableCache,
+                            fillArgb = CyanSecondary.toArgb(),
+                            strokeArgb = AndroidColor.WHITE,
+                            label = "${group.size}",
+                            isServing = true
+                        )
+                        setOnMarkerClickListener { _, _ ->
+                            autoFollow = false
+                            mv.controller.animateTo(GeoPoint(avgLat, avgLon))
+                            mv.controller.setZoom((mv.zoomLevelDouble + 2.5).coerceAtLeast(13.0))
+                            true
                         }
                     }
-                    true
+                    btsFolder.add(cMarker)
+                    continue
                 }
+                val tower = group.first()
+                val tLat = tower.latitude ?: continue
+                val tLon = tower.longitude ?: continue
+                val shortOp = when (tower.operatorPlmn) {
+                    "23001" -> "TM"
+                    "23002" -> "O2"
+                    "23003" -> "VF"
+                    else -> "CZ"
+                }
+                val opLabel = shortMapOperatorName(BtsGeoUtils.operatorDisplayName(tower.operatorPlmn))
+                val marker = Marker(mv).apply {
+                    position = displayPointFanned(tLat, tLon)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    icon = createBtsMarkerDrawableCached(
+                        context = context,
+                        cache = btsDrawableCache,
+                        fillArgb = operatorMarkerArgb(tower.operatorPlmn),
+                        strokeArgb = DarkSlate900.toArgb(),
+                        label = shortOp,
+                        isServing = false
+                    )
+                    setOnMarkerClickListener { _, _ ->
+                        selectedReplayPoint = null
+                        val initial = SelectedBtsSite(
+                            plmn = tower.operatorPlmn,
+                            operatorName = opLabel,
+                            locationName = tower.locationName,
+                            enodebId = tower.enodebId,
+                            primaryCellId = tower.cellId,
+                            primaryBand = tower.band,
+                            primaryPci = tower.pci,
+                            primaryTac = tower.tac,
+                            latitude = tLat,
+                            longitude = tLon,
+                            coordSource = tower.coordSource,
+                            districtCode = tower.districtCode,
+                            updatedDate = tower.updatedDate,
+                            bandsSummary = listOfNotNull(tower.band.takeIf { it.isNotBlank() }),
+                            isServingSlot = null,
+                            isLoadingCells = true
+                        )
+                        selectedBtsSite = initial
+                        coroutineScope.launch {
+                            val cells = runCatching {
+                                loadSiteCells(tower.operatorPlmn, tower.enodebId, tower.cellId)
+                            }.getOrDefault(emptyList())
+                            val cur = selectedBtsSite
+                            if (cur != null && cur.plmn == tower.operatorPlmn &&
+                                cur.enodebId == tower.enodebId && cur.primaryCellId == tower.cellId
+                            ) {
+                                val collectedBands = cells.mapNotNull { it.band.takeIf { b -> b.isNotBlank() } }.distinct()
+                                selectedBtsSite = initial.copy(
+                                    siteCells = cells,
+                                    bandsSummary = collectedBands.ifEmpty { initial.bandsSummary },
+                                    isLoadingCells = false
+                                )
+                            }
+                        }
+                        true
+                    }
+                }
+                btsFolder.add(marker)
             }
-            mv.overlays.add(marker)
-            btsOverlays.add(marker)
-        }
-
-        // Keep live cursor above BTS overlays when not in BTS_ONLY or replay
-        if (replayRecords == null && activeMode != MapVisualizationMode.BTS_ONLY) {
-            locationMarker?.let { marker ->
-                mv.overlays.remove(marker)
-                mv.overlays.add(marker)
+        } else {
+            for (tower in dedupedMasts) {
+                val tLat = tower.latitude ?: continue
+                val tLon = tower.longitude ?: continue
+                val shortOp = when (tower.operatorPlmn) {
+                    "23001" -> "TM"
+                    "23002" -> "O2"
+                    "23003" -> "VF"
+                    else -> "CZ"
+                }
+                val opLabel = shortMapOperatorName(BtsGeoUtils.operatorDisplayName(tower.operatorPlmn))
+                val marker = Marker(mv).apply {
+                    position = displayPointFanned(tLat, tLon)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    icon = createBtsMarkerDrawableCached(
+                        context = context,
+                        cache = btsDrawableCache,
+                        fillArgb = operatorMarkerArgb(tower.operatorPlmn),
+                        strokeArgb = DarkSlate900.toArgb(),
+                        label = shortOp,
+                        isServing = false
+                    )
+                    setOnMarkerClickListener { _, _ ->
+                        selectedReplayPoint = null
+                        val initial = SelectedBtsSite(
+                            plmn = tower.operatorPlmn,
+                            operatorName = opLabel,
+                            locationName = tower.locationName,
+                            enodebId = tower.enodebId,
+                            primaryCellId = tower.cellId,
+                            primaryBand = tower.band,
+                            primaryPci = tower.pci,
+                            primaryTac = tower.tac,
+                            latitude = tLat,
+                            longitude = tLon,
+                            coordSource = tower.coordSource,
+                            districtCode = tower.districtCode,
+                            updatedDate = tower.updatedDate,
+                            bandsSummary = listOfNotNull(tower.band.takeIf { it.isNotBlank() }),
+                            isServingSlot = null,
+                            isLoadingCells = true
+                        )
+                        selectedBtsSite = initial
+                        coroutineScope.launch {
+                            val cells = runCatching {
+                                loadSiteCells(tower.operatorPlmn, tower.enodebId, tower.cellId)
+                            }.getOrDefault(emptyList())
+                            val cur = selectedBtsSite
+                            if (cur != null && cur.plmn == tower.operatorPlmn &&
+                                cur.enodebId == tower.enodebId && cur.primaryCellId == tower.cellId
+                            ) {
+                                val collectedBands = cells.mapNotNull { it.band.takeIf { b -> b.isNotBlank() } }.distinct()
+                                selectedBtsSite = initial.copy(
+                                    siteCells = cells,
+                                    bandsSummary = collectedBands.ifEmpty { initial.bandsSummary },
+                                    isLoadingCells = false
+                                )
+                            }
+                        }
+                        true
+                    }
+                }
+                btsFolder.add(marker)
             }
-        }
-        // Keep highlighted replay point marker on top of everything
-        selectedPointMarker?.let { sel ->
-            mv.overlays.remove(sel)
-            mv.overlays.add(sel)
         }
         mv.invalidate()
     }
@@ -872,13 +1091,17 @@ fun MapTab(
                         override fun longPressHelper(p: GeoPoint?): Boolean = false
                     })
                     overlays.add(0, tapEventsOverlay)
+                    overlays.add(1, accuracyFolder)
+                    overlays.add(2, routeFolder)
+                    overlays.add(3, btsFolder)
+                    overlays.add(4, markersFolder)
 
                     val marker = Marker(this).apply {
                         position = initPos
                         title = if (isCs) "Aktuální pozice" else "Current position"
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
                     }
-                    overlays.add(marker)
+                    markersFolder.add(marker)
                     locationMarker = marker
                     addMapListener(DelayedMapListener(object : MapListener {
                         override fun onScroll(event: ScrollEvent?): Boolean {
@@ -889,6 +1112,7 @@ fun MapTab(
                         override fun onZoom(event: ZoomEvent?): Boolean {
                             val c = mapCenter
                             mapViewportCenter = c.latitude to c.longitude
+                            mapZoomLevel = zoomLevelDouble
                             return false
                         }
                     }, 350L))
@@ -904,8 +1128,13 @@ fun MapTab(
                 locationMarker = null
                 selectedPointMarker = null
                 accuracyCircleOverlay = null
-                trackOverlays.clear()
-                btsOverlays.clear()
+                sim1LinkPolyline = null
+                sim2LinkPolyline = null
+                accuracyFolder.items?.clear()
+                routeFolder.items?.clear()
+                btsFolder.items?.clear()
+                markersFolder.items?.clear()
+                btsDrawableCache.clear()
                 mv.onPause()
                 mv.overlays.clear()
                 mv.onDetach()
@@ -1348,7 +1577,9 @@ fun MapTab(
                             }
                         }
                     } else {
-                        val bandLabel = if (site.primaryBand.isNotBlank()) "${site.primaryBand} MHz" else "—"
+                        val bandLabel = if (site.primaryBand.isNotBlank()) {
+                            if (site.primaryBand.all { it.isDigit() }) "${site.primaryBand} MHz" else site.primaryBand
+                        } else "—"
                         val pciLabel = if (site.primaryPci > 0) "PCI ${site.primaryPci}" else "PCI —"
                         val tacLabel = if (site.primaryTac > 0) "TAC ${site.primaryTac}" else "TAC —"
                         Text(
@@ -1420,9 +1651,11 @@ fun MapTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val ptNumber = (replayRecords?.indexOfFirst { it.id == pt.id } ?: -1).let { if (it >= 0) it + 1 else pt.id }
+                            val ptLabel = if (isCs) "Bod" else "Point"
+                            val cleanNote = pt.waypointNote?.takeIf { it.isNotBlank() }
                             Text(
-                                text = pt.waypointNote?.let { "★ $it (Bod #$ptNumber • ${tf.format(Date(pt.timestampMs))})" }
-                                    ?: (if (isCs) "Bod #$ptNumber (${tf.format(Date(pt.timestampMs))})" else "Point #$ptNumber (${tf.format(Date(pt.timestampMs))})"),
+                                text = cleanNote?.let { "★ $it ($ptLabel #$ptNumber • ${tf.format(Date(pt.timestampMs))})" }
+                                    ?: "$ptLabel #$ptNumber (${tf.format(Date(pt.timestampMs))})",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Bold,
                                 color = CyanTertiary,
@@ -1431,8 +1664,8 @@ fun MapTab(
                             IconButton(onClick = {
                                 selectedReplayPoint = null
                                 onClearFocusedPoint()
-                            }, modifier = Modifier.size(24.dp)) {
-                                Icon(imageVector = Icons.Default.Close, contentDescription = if (isCs) "Zavřít" else "Close", tint = TextSecondaryDark, modifier = Modifier.size(15.dp))
+                            }, modifier = Modifier.size(36.dp)) {
+                                Icon(imageVector = Icons.Default.Close, contentDescription = if (isCs) "Zavřít" else "Close", tint = TextSecondaryDark, modifier = Modifier.size(16.dp))
                             }
                         }
 
@@ -1441,16 +1674,22 @@ fun MapTab(
                         val s1Op = shortMapOperatorName(pt.sim1Operator)
                         val s1Sinr = pt.sim1Sinr?.let { String.format(Locale.US, " SINR %.0fdB", it) } ?: ""
                         Text(
-                            text = "S1 $s1Op (${pt.sim1NetworkGen} ${pt.sim1Band}): ${pt.sim1Rsrp ?: "N/A"} dBm$s1Sinr • PCI ${if (pt.sim1Pci > 0) pt.sim1Pci else "—"}",
+                            text = "S1 $s1Op (${pt.sim1NetworkGen} ${pt.sim1Band}): ${pt.sim1Rsrp ?: "N/A"} dBm$s1Sinr • PCI ${if (pt.sim1Pci >= 0) pt.sim1Pci else "—"}",
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
                             fontFamily = FontFamily.Monospace,
                             color = TextPrimaryDark
                         )
-                        if (pt.sim2Rsrp != null || pt.sim2Operator.isNotBlank()) {
+                        val hasSim2Row = pt.sim2Rsrp != null || (
+                            pt.sim2Operator.isNotBlank() &&
+                                !pt.sim2Operator.equals("No SIM", ignoreCase = true) &&
+                                !pt.sim2Operator.equals("Žádná SIM", ignoreCase = true) &&
+                                !pt.sim2Operator.equals("N/A", ignoreCase = true)
+                            )
+                        if (hasSim2Row) {
                             val s2Op = shortMapOperatorName(pt.sim2Operator.ifBlank { "SIM 2" })
                             val s2Sinr = pt.sim2Sinr?.let { String.format(Locale.US, " SINR %.0fdB", it) } ?: ""
                             Text(
-                                text = "S2 $s2Op (${pt.sim2NetworkGen} ${pt.sim2Band}): ${pt.sim2Rsrp ?: "N/A"} dBm$s2Sinr • PCI ${if (pt.sim2Pci > 0) pt.sim2Pci else "—"}",
+                                text = "S2 $s2Op (${pt.sim2NetworkGen} ${pt.sim2Band}): ${pt.sim2Rsrp ?: "N/A"} dBm$s2Sinr • PCI ${if (pt.sim2Pci >= 0) pt.sim2Pci else "—"}",
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
                                 fontFamily = FontFamily.Monospace,
                                 color = TextPrimaryDark

@@ -32,12 +32,13 @@ object BandMapper {
     fun nrArfcnToBand(nrarfcn: Int): String {
         return when (nrarfcn) {
             in 158200..164200 -> "n20 (800 MHz FDD)"
-            in 140000..158199 -> "n28 (700 MHz FDD)"
+            in 151600..160600 -> "n28 (700 MHz FDD)"
             in 185000..192000 -> "n8 (900 MHz FDD)"
             in 361000..376000 -> "n3 (1800 MHz FDD)"
             in 422000..434000 -> "n1 (2100 MHz FDD)"
             in 514000..524000 -> "n38 (2600 MHz TDD)"
-            in 499200..538000 -> "n7 (2600 MHz FDD)"
+            in 524000..538000 -> "n7 (2600 MHz FDD)"
+            in 499200..537999 -> "n41 (2500 MHz TDD)"
             in 620000..653333 -> "n78 (3500 MHz C-Band)"
             in 653334..693333 -> "n77 (3700 MHz C-Band)"
             else -> if (nrarfcn > 0) "NR-ARFCN $nrarfcn" else "Unknown NR Band"
@@ -142,20 +143,23 @@ object BandMapper {
     }
 
     /**
-     * Decode gNodeB ID and Sector ID from 36-bit NR NCI.
+     * Decode gNodeB ID and Sector ID from 36-bit NR NCI using configurable gNB ID bit length (22..32, default 24).
      */
-    fun decodeNrCellId(nci: Long): Pair<Long, Int> {
-        if (nci <= 0 || nci == 2147483647L) return Pair(0L, 0)
-        val gnodebId = nci ushr 8
-        val sectorId = (nci and 0xFF).toInt()
+    fun decodeNrCellId(nci: Long, gnbIdLen: Int = 24): Pair<Long, Int> {
+        if (nci <= 0L || nci == Long.MAX_VALUE || nci == 2147483647L) return Pair(0L, 0)
+        val clampedLen = gnbIdLen.coerceIn(22, 32)
+        val sectorBits = 36 - clampedLen
+        val gnodebId = nci ushr sectorBits
+        val sectorMask = (1L shl sectorBits) - 1L
+        val sectorId = (nci and sectorMask).toInt()
         return Pair(gnodebId, sectorId)
     }
 
     /**
      * LTE Timing Advance to meters distance.
-     * @param multiplierMode 1 for theoretical 78.12 m, 2 for user calibrated ~156 m
+     * @param multiplierMode 1 for theoretical 78.12 m (default), 2 for calibrated ~156.24 m
      */
-    fun calculateLteDistanceMeters(ta: Int?, multiplierMode: Int = 2): Double? {
+    fun calculateLteDistanceMeters(ta: Int?, multiplierMode: Int = 1): Double? {
         if (ta == null || ta < 0 || ta > 1282) return null
         val baseStep = if (multiplierMode == 2) 156.24 else 78.12
         return ta * baseStep
@@ -234,8 +238,8 @@ object BandMapper {
             )
         }
 
-        // 4. Invalid Cell ID / Area code check
-        if (enbOrGnbId == "0" || sectorId == "0" || tac == "0" || tac == "65534") {
+        // 4. Invalid Cell ID / Area code check (sectorId == "0" is valid in LTE/NR)
+        if (enbOrGnbId == "0" || tac == "0" || tac == "65534") {
             list.add(
                 com.example.model.CellularAnomaly(
                     type = com.example.model.AnomalyType.INVALID_CELL_ID,

@@ -4,7 +4,16 @@ enum class ThreatSeverity {
     OK,
     INFO,
     WARNING,
-    CRITICAL
+    CRITICAL,
+    NOT_EVALUATED
+}
+
+fun ThreatSeverity.rank(): Int = when (this) {
+    ThreatSeverity.CRITICAL -> 3
+    ThreatSeverity.WARNING -> 2
+    ThreatSeverity.INFO -> 1
+    ThreatSeverity.OK -> 0
+    ThreatSeverity.NOT_EVALUATED -> -1
 }
 
 enum class ThreatCategory {
@@ -54,7 +63,9 @@ data class TimeSyncDiagnostics(
     val gnssMinusSystemMs: Long? = null,
     val clockDiscontinuityCount: Int = 0,
     val clockDriftNanosPerSec: Double? = null,
-    val clockBiasUncertaintyNanos: Double? = null
+    val clockBiasUncertaintyNanos: Double? = null,
+    val ntpValidServersCount: Int = 0,
+    val lastNtpSyncElapsedMs: Long? = null
 )
 
 data class GnssSecurityMetrics(
@@ -92,7 +103,9 @@ data class GnssSecurityMetrics(
     val gyroTurnMismatch: Boolean = false,
     val magneticFieldUt: Float? = null,
     val stepsLast6s: Int = 0,
-    val walkingVsGnssMismatch: Boolean = false
+    val walkingVsGnssMismatch: Boolean = false,
+    // v1.9 rolling 120s jumps
+    val jumpsLast120s: Int = 0
 )
 
 data class SimRfSecurityMetrics(
@@ -123,7 +136,13 @@ data class SimRfSecurityMetrics(
     val fsplExcessDb: Int? = null,
     val suspiciousCellOrBwIssue: String? = null,
     val cqiPoorWithStrongRf: Boolean = false,
-    val stationaryTaDrop: Boolean = false
+    val stationaryTaDrop: Boolean = false,
+    // v1.9 RF / IMSI Catcher scoring fields
+    val imsiCatcherScore: Int = 0,
+    val isExactBtsPin: Boolean = false,
+    val btsMatchType: String = "",
+    val unknownCellInDenseDb: Boolean = false,
+    val tacNotInDbNear5km: Boolean = false
 )
 
 data class SecurityIncident(

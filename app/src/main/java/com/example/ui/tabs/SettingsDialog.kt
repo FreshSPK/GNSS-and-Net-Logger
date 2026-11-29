@@ -42,6 +42,12 @@ fun SettingsDialog(
     var audioAlerts by remember { mutableStateOf(settings.audioAnomalyAlerts) }
     var autoGeocodeBts by remember { mutableStateOf(settings.autoGeocodeBts) }
     var smartStationary by remember { mutableStateOf(settings.smartStationaryFilter) }
+    var pingIntervalMs by remember { mutableStateOf(settings.pingIntervalMs) }
+    var nrGnbIdLenByPlmn by remember { mutableStateOf(settings.nrGnbIdLenByPlmn) }
+    var drivingMode by remember { mutableStateOf(settings.drivingMode) }
+    var highContrastMode by remember { mutableStateOf(settings.highContrastMode) }
+    var fontScaleMultiplier by remember { mutableStateOf(settings.fontScaleMultiplier) }
+    var keepScreenOn by remember { mutableStateOf(settings.keepScreenOn) }
 
     val effectiveIsCs = remember(selectedLang, lang) {
         if (selectedLang == "SYSTEM") {
@@ -163,6 +169,124 @@ fun SettingsDialog(
                 HorizontalDivider(color = DarkSlate700)
                 Spacer(modifier = Modifier.height(12.dp))
 
+                // U12 Field Readability & Driving Mode
+                Text(
+                    text = if (effectiveIsCs) "Čitelnost v terénu & Režim Jízda" else "Field Readability & Driving Mode",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CyanTertiary,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (effectiveIsCs) "Režim „Jízda“ (velké dlaždice)" else "Driving Mode (Large HUD Tiles)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (effectiveIsCs) {
+                                "6 velkých dlaždic (≥ 28 sp) a tlačítka pro ovládání v autě"
+                            } else {
+                                "6 high-visibility HUD tiles (≥ 28 sp) and quick car controls"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = drivingMode,
+                        onCheckedChange = { drivingMode = it },
+                        modifier = Modifier.testTag("settings_driving_mode_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (effectiveIsCs) "Vysoký kontrast" else "High Contrast Mode",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (effectiveIsCs) {
+                                "Černé pozadí a jasnější text pro čitelnost na přímém slunci"
+                            } else {
+                                "Pure black surfaces and brighter text for direct sunlight"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = highContrastMode,
+                        onCheckedChange = { highContrastMode = it },
+                        modifier = Modifier.testTag("settings_high_contrast_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (effectiveIsCs) "Nezhasínat displej" else "Keep Screen On",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (effectiveIsCs) {
+                                "Udrží obrazovku rozsvícenou, dokud je aplikace otevřená"
+                            } else {
+                                "Prevents screen timeout while app is visible"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = keepScreenOn,
+                        onCheckedChange = { keepScreenOn = it },
+                        modifier = Modifier.testTag("settings_keep_screen_on_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = if (effectiveIsCs) "Velikost písma" else "Font Scale",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(1.0f to "100 %", 1.25f to "125 %", 1.5f to "150 %").forEach { (scale, label) ->
+                        FilterChip(
+                            selected = kotlin.math.abs(fontScaleMultiplier - scale) < 0.05f,
+                            onClick = { fontScaleMultiplier = scale },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = DarkSlate700)
+                Spacer(modifier = Modifier.height(12.dp))
+
                 // Simulation / Demo Mode Toggle
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -244,7 +368,7 @@ fun SettingsDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Auto-Geocode Serving BTS Toggle
+                // S20 Online Lookups Toggle (opt-in)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -252,15 +376,19 @@ fun SettingsDialog(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (effectiveIsCs) "Automaticky dohledat GPS BTS" else "Auto-Geocode Serving BTS",
+                            text = if (effectiveIsCs) {
+                                "Online dotazy (BeaconDB, Nominatim, Overpass, RÚIAN)"
+                            } else {
+                                "Online lookups (BeaconDB, Nominatim, Overpass, RUIAN)"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
                             text = if (effectiveIsCs) {
-                                "Dohledá přesné GPS přes ČÚZK RÚIAN (adresy GSMweb) a BeaconDB (lesní/neznámé buňky)"
+                                "Odesílá souřadnice nebo ID obslužných buněk externím službám pro dohledání polohy BTS (výchozí: vypnuto)"
                             } else {
-                                "Resolves precise GPS via CUZK RUIAN (GSMweb addresses) and BeaconDB (rural/unknown cells)"
+                                "Sends coordinates or serving cell IDs to external services to locate BTS masts (default: off)"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -304,7 +432,7 @@ fun SettingsDialog(
                 HorizontalDivider(color = DarkSlate700)
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Timing Advance (TA) Distance Multiplier Setting
+                // Timing Advance (TA) Distance Multiplier Setting (S5)
                 Text(
                     text = if (effectiveIsCs) "Výpočet vzdálenosti z Timing Advance (TA)" else "Timing Advance (TA) Distance Calculation",
                     style = MaterialTheme.typography.titleSmall,
@@ -314,15 +442,108 @@ fun SettingsDialog(
                 Spacer(modifier = Modifier.height(6.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
-                        selected = taMultiplier == 2,
-                        onClick = { taMultiplier = 2 },
-                        label = { Text(if (effectiveIsCs) "2× (156 m / krok)" else "2× (156 m / step)") }
-                    )
-                    FilterChip(
                         selected = taMultiplier == 1,
                         onClick = { taMultiplier = 1 },
-                        label = { Text(if (effectiveIsCs) "1× (78 m / krok)" else "1× (78 m / step)") }
+                        label = { Text(if (effectiveIsCs) "1× (78 m — výchozí)" else "1× (78 m — default)") }
                     )
+                    FilterChip(
+                        selected = taMultiplier == 2,
+                        onClick = { taMultiplier = 2 },
+                        label = { Text(if (effectiveIsCs) "2× (156 m — ruční)" else "2× (156 m — manual)") }
+                    )
+                }
+                Text(
+                    text = if (effectiveIsCs) {
+                        "Standard LTE TS = 78,12 m (1×); režim 2× použijte pouze pro výjimečné sítě"
+                    } else {
+                        "Standard LTE step = 78.12 m (1×); use 2× override only for legacy deployments"
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = DarkSlate700)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // T13 Ping Interval Setting
+                Text(
+                    text = if (effectiveIsCs) "Interval síťové odezvy (Ping)" else "Network Latency (Ping) Interval",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CyanTertiary,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(2_500L to "2,5 s", 10_000L to "10 s", 30_000L to "30 s").forEach { (ms, label) ->
+                        FilterChip(
+                            selected = pingIntervalMs == ms,
+                            onClick = { pingIntervalMs = ms },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = DarkSlate700)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // T10 NR gNB ID bit length per PLMN
+                Text(
+                    text = if (effectiveIsCs) "Délka gNB ID v 5G NR NCI (bity)" else "5G NR NCI gNB ID Bit Length",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CyanTertiary,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = if (effectiveIsCs) {
+                        "Výchozí 24 bitů (gnbId = NCI >>> (36 − bity), rozsah 22–32)"
+                    } else {
+                        "Default 24 bits (gnbId = NCI >>> (36 − bits), range 22–32)"
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                listOf("23001" to "T-Mobile (23001)", "23002" to "O2 CZ (23002)", "23003" to "Vodafone (23003)").forEach { (plmn, name) ->
+                    val currentLen = (nrGnbIdLenByPlmn[plmn] ?: 24).coerceIn(22, 32)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(text = name, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    val next = (currentLen - 1).coerceAtLeast(22)
+                                    nrGnbIdLenByPlmn = nrGnbIdLenByPlmn + (plmn to next)
+                                },
+                                enabled = currentLen > 22,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("−")
+                            }
+                            Text(
+                                text = "$currentLen b",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = CyanTertiary
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val next = (currentLen + 1).coerceAtMost(32)
+                                    nrGnbIdLenByPlmn = nrGnbIdLenByPlmn + (plmn to next)
+                                },
+                                enabled = currentLen < 32,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text("+")
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -519,7 +740,13 @@ fun SettingsDialog(
                             darkMapMode = darkMap,
                             audioAnomalyAlerts = audioAlerts,
                             autoGeocodeBts = autoGeocodeBts,
-                            smartStationaryFilter = smartStationary
+                            smartStationaryFilter = smartStationary,
+                            pingIntervalMs = pingIntervalMs,
+                            nrGnbIdLenByPlmn = nrGnbIdLenByPlmn,
+                            drivingMode = drivingMode,
+                            highContrastMode = highContrastMode,
+                            fontScaleMultiplier = fontScaleMultiplier,
+                            keepScreenOn = keepScreenOn
                         )
                     )
                     onDismiss()

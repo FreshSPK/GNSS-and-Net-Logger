@@ -27,6 +27,7 @@ import com.example.ui.theme.TextSecondaryDark
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -41,24 +42,25 @@ fun RealtimeSparklineChart(
     maxY: Float? = null,
     modifier: Modifier = Modifier
 ) {
-    val nonNulls = remember(values) { values.filterNotNull() }
+    val nonNulls = remember(values) { values.filterNotNull().filter { it.isFinite() } }
     val dataMin = nonNulls.minOrNull() ?: 0f
     val dataMax = nonNulls.maxOrNull() ?: 100f
 
-    // Adaptive bounds: expand suggested bounds whenever real data exceeds them
+    // Adaptive bounds: expand suggested bounds whenever real data exceeds them (safe for negative values)
     val autoMin = if (minY != null) minOf(minY, dataMin) else dataMin
-    val autoMax = if (maxY != null) maxOf(maxY, dataMax * 1.05f) else (dataMax + 1f)
+    val autoMax = if (maxY != null) maxOf(maxY, dataMax + abs(dataMax) * 0.05f) else (dataMax + 1f)
     val range = if (autoMax - autoMin > 0.001f) autoMax - autoMin else 1f
-    val cleanValues = remember(values, autoMin) { values.map { it ?: autoMin } }
 
-    var inspectedIndex by remember(values.size) { mutableStateOf<Int?>(null) }
+    var inspectedIndex by remember { mutableStateOf<Int?>(null) }
+    val activeInspectedIdx = inspectedIndex?.takeIf { it in values.indices }
+    val currentValues by rememberUpdatedState(values)
     val tf = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
-    val displayedValStr = inspectedIndex?.let { idx ->
-        values.getOrNull(idx)?.let { String.format(Locale.US, "%.1f", it) } ?: "—"
+    val displayedValStr = activeInspectedIdx?.let { idx ->
+        values.getOrNull(idx)?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.1f", it) } ?: "—"
     } ?: currentValue
 
-    val inspectedTimeStr = inspectedIndex?.let { idx ->
+    val inspectedTimeStr = activeInspectedIdx?.let { idx ->
         timestampsMs.getOrNull(idx)?.let { tf.format(Date(it)) }
     }
 
@@ -137,23 +139,25 @@ fun RealtimeSparklineChart(
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(cleanValues) {
+                        .pointerInput(Unit) {
                             detectTapGestures { offset ->
-                                if (cleanValues.size >= 2 && size.width > 0) {
-                                    val idx = ((offset.x / size.width) * (cleanValues.size - 1))
-                                        .roundToInt().coerceIn(0, cleanValues.lastIndex)
+                                val count = currentValues.size
+                                if (count >= 2 && size.width > 0) {
+                                    val idx = ((offset.x / size.width) * (count - 1))
+                                        .roundToInt().coerceIn(0, count - 1)
                                     inspectedIndex = if (inspectedIndex == idx) null else idx
                                 }
                             }
                         }
-                        .pointerInput(cleanValues) {
+                        .pointerInput(Unit) {
                             detectHorizontalDragGestures(
                                 onDragEnd = { inspectedIndex = null },
                                 onDragCancel = { inspectedIndex = null }
                             ) { change, _ ->
-                                if (cleanValues.size >= 2 && size.width > 0) {
-                                    val idx = ((change.position.x / size.width) * (cleanValues.size - 1))
-                                        .roundToInt().coerceIn(0, cleanValues.lastIndex)
+                                val count = currentValues.size
+                                if (count >= 2 && size.width > 0) {
+                                    val idx = ((change.position.x / size.width) * (count - 1))
+                                        .roundToInt().coerceIn(0, count - 1)
                                     inspectedIndex = idx
                                 }
                             }
@@ -166,13 +170,13 @@ fun RealtimeSparklineChart(
                     drawLine(color = Color.White.copy(alpha = 0.08f), start = Offset(0f, h / 2f), end = Offset(w, h / 2f), strokeWidth = 1f)
                     drawLine(color = Color.White.copy(alpha = 0.08f), start = Offset(0f, h), end = Offset(w, h), strokeWidth = 1f)
 
-                    if (cleanValues.size >= 2) {
-                        val stepX = w / (cleanValues.size - 1).coerceAtLeast(1)
+                    if (values.size >= 2) {
+                        val stepX = w / (values.size - 1).coerceAtLeast(1)
                         val path = Path()
                         var started = false
 
                         values.forEachIndexed { i, rawVal ->
-                            if (rawVal != null) {
+                            if (rawVal != null && rawVal.isFinite()) {
                                 val normY = ((rawVal - autoMin) / range).coerceIn(0f, 1f)
                                 val y = h - (normY * h)
                                 val x = i * stepX
@@ -182,6 +186,8 @@ fun RealtimeSparklineChart(
                                 } else {
                                     path.lineTo(x, y)
                                 }
+                            } else {
+                                started = false
                             }
                         }
 
@@ -190,12 +196,12 @@ fun RealtimeSparklineChart(
                         }
 
                         // Highlight inspected point or end point
-                        val highlightIdx = inspectedIndex ?: values.indexOfLast { it != null }
-                        if (highlightIdx in values.indices && values[highlightIdx] != null) {
-                            val v = values[highlightIdx]!!
+                        val highlightIdx = activeInspectedIdx ?: values.indexOfLast { it != null && it.isFinite() }
+                        val hv = values.getOrNull(highlightIdx)
+                        if (highlightIdx in values.indices && hv != null && hv.isFinite()) {
                             val hx = highlightIdx * stepX
-                            val hy = h - (((v - autoMin) / range).coerceIn(0f, 1f) * h)
-                            if (inspectedIndex != null) {
+                            val hy = h - (((hv - autoMin) / range).coerceIn(0f, 1f) * h)
+                            if (activeInspectedIdx != null) {
                                 drawLine(
                                     color = Color.White.copy(alpha = 0.45f),
                                     start = Offset(hx, 0f),
@@ -240,21 +246,23 @@ fun DualRealtimeSparklineChart(
     maxY: Float = -65f,
     modifier: Modifier = Modifier
 ) {
-    val allNonNull = remember(values1, values2) { (values1 + values2).filterNotNull() }
+    val allNonNull = remember(values1, values2) { (values1 + values2).filterNotNull().filter { it.isFinite() } }
     val effMin = minOf(minY, allNonNull.minOrNull() ?: minY)
-    val effMax = maxOf(maxY, allNonNull.maxOrNull() ?: maxY)
+    val effMax = maxOf(maxY, (allNonNull.maxOrNull() ?: maxY).let { it + abs(it) * 0.05f })
     val range = if (effMax - effMin > 0.001f) effMax - effMin else 1f
 
     val maxCount = maxOf(values1.size, values2.size)
-    var inspectedIndex by remember(maxCount) { mutableStateOf<Int?>(null) }
+    var inspectedIndex by remember { mutableStateOf<Int?>(null) }
+    val activeInspectedIdx = inspectedIndex?.takeIf { it in 0 until maxCount }
+    val currentMaxCount by rememberUpdatedState(maxCount)
     val tf = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
-    val dispVal1 = inspectedIndex?.let { idx ->
-        values1.getOrNull(idx)?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
+    val dispVal1 = activeInspectedIdx?.let { idx ->
+        values1.getOrNull(idx)?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
     } ?: currentValue1
 
-    val dispVal2 = inspectedIndex?.let { idx ->
-        values2.getOrNull(idx)?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
+    val dispVal2 = activeInspectedIdx?.let { idx ->
+        values2.getOrNull(idx)?.takeIf { it.isFinite() }?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
     } ?: currentValue2
 
     Column(
@@ -274,7 +282,7 @@ fun DualRealtimeSparklineChart(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontWeight = FontWeight.Medium
             )
-            inspectedIndex?.let { idx ->
+            activeInspectedIdx?.let { idx ->
                 timestampsMs.getOrNull(idx)?.let { ts ->
                     Text(
                         text = "@ ${tf.format(Date(ts))}",
@@ -338,23 +346,25 @@ fun DualRealtimeSparklineChart(
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(maxCount) {
+                        .pointerInput(Unit) {
                             detectTapGestures { offset ->
-                                if (maxCount >= 2 && size.width > 0) {
-                                    val idx = ((offset.x / size.width) * (maxCount - 1))
-                                        .roundToInt().coerceIn(0, maxCount - 1)
+                                val count = currentMaxCount
+                                if (count >= 2 && size.width > 0) {
+                                    val idx = ((offset.x / size.width) * (count - 1))
+                                        .roundToInt().coerceIn(0, count - 1)
                                     inspectedIndex = if (inspectedIndex == idx) null else idx
                                 }
                             }
                         }
-                        .pointerInput(maxCount) {
+                        .pointerInput(Unit) {
                             detectHorizontalDragGestures(
                                 onDragEnd = { inspectedIndex = null },
                                 onDragCancel = { inspectedIndex = null }
                             ) { change, _ ->
-                                if (maxCount >= 2 && size.width > 0) {
-                                    val idx = ((change.position.x / size.width) * (maxCount - 1))
-                                        .roundToInt().coerceIn(0, maxCount - 1)
+                                val count = currentMaxCount
+                                if (count >= 2 && size.width > 0) {
+                                    val idx = ((change.position.x / size.width) * (count - 1))
+                                        .roundToInt().coerceIn(0, count - 1)
                                     inspectedIndex = idx
                                 }
                             }
@@ -367,49 +377,55 @@ fun DualRealtimeSparklineChart(
                     drawLine(color = Color.White.copy(alpha = 0.08f), start = Offset(0f, h / 2f), end = Offset(w, h / 2f), strokeWidth = 1f)
                     drawLine(color = Color.White.copy(alpha = 0.08f), start = Offset(0f, h), end = Offset(w, h), strokeWidth = 1f)
 
-                    if (values1.size >= 2) {
-                        val stepX = w / (values1.size - 1).coerceAtLeast(1)
-                        val path1 = Path()
-                        var s1 = false
-                        values1.forEachIndexed { i, v ->
-                            if (v != null) {
-                                val y = h - (((v - effMin) / range).coerceIn(0f, 1f) * h)
-                                val x = i * stepX
-                                if (!s1) { path1.moveTo(x, y); s1 = true } else path1.lineTo(x, y)
+                    if (maxCount >= 2) {
+                        val stepX = w / (maxCount - 1).coerceAtLeast(1)
+
+                        if (values1.size >= 2) {
+                            val path1 = Path()
+                            var s1 = false
+                            values1.forEachIndexed { i, v ->
+                                if (v != null && v.isFinite()) {
+                                    val y = h - (((v - effMin) / range).coerceIn(0f, 1f) * h)
+                                    val x = i * stepX
+                                    if (!s1) { path1.moveTo(x, y); s1 = true } else path1.lineTo(x, y)
+                                } else {
+                                    s1 = false
+                                }
+                            }
+                            if (s1) drawPath(path = path1, color = color1, style = Stroke(width = 2.5.dp.toPx()))
+
+                            val hIdx = activeInspectedIdx ?: values1.indexOfLast { it != null && it.isFinite() }
+                            val hv1 = values1.getOrNull(hIdx)
+                            if (hIdx in values1.indices && hv1 != null && hv1.isFinite()) {
+                                val hy = h - (((hv1 - effMin) / range).coerceIn(0f, 1f) * h)
+                                drawCircle(color = color1, radius = 4.dp.toPx(), center = Offset(hIdx * stepX, hy))
                             }
                         }
-                        if (s1) drawPath(path = path1, color = color1, style = Stroke(width = 2.5.dp.toPx()))
 
-                        val hIdx = inspectedIndex ?: values1.indexOfLast { it != null }
-                        if (hIdx in values1.indices && values1[hIdx] != null) {
-                            val hy = h - (((values1[hIdx]!! - effMin) / range).coerceIn(0f, 1f) * h)
-                            drawCircle(color = color1, radius = 4.dp.toPx(), center = Offset(hIdx * stepX, hy))
-                        }
-                    }
+                        if (values2.size >= 2) {
+                            val path2 = Path()
+                            var s2 = false
+                            values2.forEachIndexed { i, v ->
+                                if (v != null && v.isFinite()) {
+                                    val y = h - (((v - effMin) / range).coerceIn(0f, 1f) * h)
+                                    val x = i * stepX
+                                    if (!s2) { path2.moveTo(x, y); s2 = true } else path2.lineTo(x, y)
+                                } else {
+                                    s2 = false
+                                }
+                            }
+                            if (s2) drawPath(path = path2, color = color2, style = Stroke(width = 2.5.dp.toPx()))
 
-                    if (values2.size >= 2) {
-                        val stepX = w / (values2.size - 1).coerceAtLeast(1)
-                        val path2 = Path()
-                        var s2 = false
-                        values2.forEachIndexed { i, v ->
-                            if (v != null) {
-                                val y = h - (((v - effMin) / range).coerceIn(0f, 1f) * h)
-                                val x = i * stepX
-                                if (!s2) { path2.moveTo(x, y); s2 = true } else path2.lineTo(x, y)
+                            val hIdx = activeInspectedIdx ?: values2.indexOfLast { it != null && it.isFinite() }
+                            val hv2 = values2.getOrNull(hIdx)
+                            if (hIdx in values2.indices && hv2 != null && hv2.isFinite()) {
+                                val hy = h - (((hv2 - effMin) / range).coerceIn(0f, 1f) * h)
+                                drawCircle(color = color2, radius = 4.dp.toPx(), center = Offset(hIdx * stepX, hy))
                             }
                         }
-                        if (s2) drawPath(path = path2, color = color2, style = Stroke(width = 2.5.dp.toPx()))
 
-                        val hIdx = inspectedIndex ?: values2.indexOfLast { it != null }
-                        if (hIdx in values2.indices && values2[hIdx] != null) {
-                            val hy = h - (((values2[hIdx]!! - effMin) / range).coerceIn(0f, 1f) * h)
-                            drawCircle(color = color2, radius = 4.dp.toPx(), center = Offset(hIdx * stepX, hy))
-                        }
-                    }
-
-                    inspectedIndex?.let { idx ->
-                        if (maxCount >= 2) {
-                            val hx = idx * (w / (maxCount - 1))
+                        activeInspectedIdx?.let { idx ->
+                            val hx = idx * stepX
                             drawLine(color = Color.White.copy(alpha = 0.45f), start = Offset(hx, 0f), end = Offset(hx, h), strokeWidth = 1.5f)
                         }
                     }
@@ -431,7 +447,8 @@ fun DualRealtimeSparklineChart(
 }
 
 private fun formatAxisVal(value: Float): String {
-    return if (kotlin.math.abs(value) >= 10f || value == value.roundToInt().toFloat()) {
+    if (!value.isFinite()) return "—"
+    return if (abs(value) >= 10f || value == value.roundToInt().toFloat()) {
         value.roundToInt().toString()
     } else {
         String.format(Locale.US, "%.1f", value)

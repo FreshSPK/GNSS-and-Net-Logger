@@ -14,12 +14,14 @@ import com.example.model.LogTriggerMode
 import com.example.model.LoggingSettings
 import com.example.model.MapTrailPoint
 import com.example.model.SimCellInfo
+import com.example.security.BtsDensityResult
 import com.example.security.SecurityMonitorEngine
 import com.example.service.TelemetryLoggingService
 import com.example.telemetry.CellularTelemetryEngine
 import com.example.telemetry.DemoSimulationEngine
 import com.example.telemetry.EnvironmentSensorEngine
 import com.example.telemetry.GnssTelemetryEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,12 +34,25 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.osmdroid.config.Configuration
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SignalLoggerApp : Application() {
+    companion object {
+        fun resolveIsCs(language: String): Boolean {
+            return if (language == "SYSTEM") {
+                Locale.getDefault().language.equals("cs", ignoreCase = true)
+            } else {
+                language != "EN"
+            }
+        }
+    }
+
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     val database by lazy { AppDatabase.getInstance(this) }
-    val btsRepository by lazy { BtsRepository(this, database.btsDao()) }
+    val btsRepository by lazy { BtsRepository(this, database.btsDao(), database) }
     val cellularEngine by lazy { CellularTelemetryEngine(this, applicationScope) }
     val gnssEngine by lazy { GnssTelemetryEngine(this, applicationScope) }
     val environmentEngine by lazy { EnvironmentSensorEngine(this) }
@@ -46,6 +61,10 @@ class SignalLoggerApp : Application() {
 
     private val _settings = MutableStateFlow(LoggingSettings())
     val settings: StateFlow<LoggingSettings> = _settings.asStateFlow()
+
+    private val deepScanActive = AtomicBoolean(false)
+    private val btsDensityCache = ConcurrentHashMap<String, BtsDensityResult>()
+    private val pendingDensityKeys = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var isUiInForeground: Boolean = false
@@ -65,7 +84,7 @@ class SignalLoggerApp : Application() {
         Configuration.getInstance().osmdroidBasePath = osmDir
         Configuration.getInstance().osmdroidTileCache = File(osmDir, "tiles")
 
-        // Load preferences (including full field selections, TA mode, darkMapMode, audio alerts)
+        // Load preferences (including full field selections, TA mode, darkMapMode, audio alerts, v1.9 controls)
         val sp = getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
         val isDemo = sp.getBoolean("is_demo_mode", false)
         val lang = sp.getString("language", "SYSTEM") ?: "SYSTEM"
@@ -74,11 +93,26 @@ class SignalLoggerApp : Application() {
         val interval = sp.getInt("time_interval", 1)
         val dist = sp.getFloat("dist_threshold", 5f)
         val qnh = sp.getFloat("qnh_hpa", 1013.25f)
-        val taMode = sp.getInt("ta_multiplier_mode", 2)
+        // S5: One-time migration to default taMultiplierMode = 1
+        val taMode = if (!sp.contains("ta_mode_migrated_v19")) {
+            sp.edit()
+                .putInt("ta_multiplier_mode", 1)
+                .putBoolean("ta_mode_migrated_v19", true)
+                .apply()
+            1
+        } else {
+            sp.getInt("ta_multiplier_mode", 1)
+        }
         val darkMap = sp.getBoolean("dark_map_mode", true)
         val audioAlerts = sp.getBoolean("audio_anomaly_alerts", false)
-        val autoGeocode = sp.getBoolean("auto_geocode_bts", true)
+        val autoGeocode = sp.getBoolean("auto_geocode_bts", false) // S20: privacy-first default false
         val smartStationary = sp.getBoolean("smart_stationary_filter", true)
+        val pingIntervalMs = sp.getLong("ping_interval_ms", 10_000L).coerceIn(2500L, 60_000L)
+        val nrGnbMap = parseNrGnbMap(sp.getString("nr_gnb_id_len_map", "").orEmpty())
+        val drivingMode = sp.getBoolean("driving_mode", false)
+        val highContrastMode = sp.getBoolean("high_contrast_mode", false)
+        val fontScaleMultiplier = sp.getFloat("font_scale_multiplier", 1.0f).coerceIn(1.0f, 1.5f)
+        val keepScreenOn = sp.getBoolean("keep_screen_on", false)
 
         val fields = LoggedFieldsSelection(
             logGnss = sp.getBoolean("field_gnss", true),
@@ -103,21 +137,88 @@ class SignalLoggerApp : Application() {
             audioAnomalyAlerts = audioAlerts,
             autoGeocodeBts = autoGeocode,
             smartStationaryFilter = smartStationary,
+            pingIntervalMs = pingIntervalMs,
+            nrGnbIdLenByPlmn = nrGnbMap,
+            drivingMode = drivingMode,
+            highContrastMode = highContrastMode,
+            fontScaleMultiplier = fontScaleMultiplier,
+            keepScreenOn = keepScreenOn,
             fieldsSelection = fields
         )
         _settings.value = loaded
         wasDemoMode = loaded.isDemoMode
 
+        // T2: Close any orphan open sessions left after process death / crash
+        applicationScope.launch(Dispatchers.IO) {
+            try {
+                val dao = database.telemetryDao()
+                val openSessions = dao.getOpenSessions()
+                for (session in openSessions) {
+                    val lastTs = dao.getLastRecordTimestampForSession(session.id)
+                    val cnt = dao.getRecordCountForSession(session.id)
+                    dao.updateSession(
+                        session.copy(
+                            endTimeMs = lastTs ?: session.startTimeMs,
+                            pointCount = cnt
+                        )
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {}
+        }
+
         applicationScope.launch {
             btsRepository.seedBundledSampleIfNeeded()
         }
+
+        // S1: Provide cached async BTS density/TAC lookup to SecurityMonitorEngine
+        securityEngine.setBtsDensityLookup { plmn, tac, ci, hasMatch, lat, lon ->
+            val latBucket = (lat * 200.0).toInt()
+            val lonBucket = (lon * 200.0).toInt()
+            val key = "$plmn|$tac|$ci|$hasMatch|$latBucket|$lonBucket"
+            btsDensityCache[key]?.let { return@setBtsDensityLookup it }
+
+            if (pendingDensityKeys.add(key)) {
+                applicationScope.launch(Dispatchers.IO) {
+                    try {
+                        val res = btsRepository.getDenseCellAndTacStatus(
+                            plmnRaw = plmn,
+                            tacRaw = tac,
+                            ciRaw = ci,
+                            hasMatch = hasMatch,
+                            lat = lat,
+                            lon = lon
+                        )
+                        if (btsDensityCache.size > 200) {
+                            btsDensityCache.clear()
+                        }
+                        btsDensityCache[key] = res
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingDensityKeys.remove(key)
+                    }
+                }
+            }
+            BtsDensityResult()
+        }
+
         cellularEngine.setBtsEnricher { sim ->
             enrichSimCell(sim, gnssEngine.gnssState.value, _settings.value.isDemoMode)
         }
 
         environmentEngine.setQnh(loaded.qnhHpa)
         cellularEngine.setTaMultiplierMode(loaded.taMultiplierMode)
+        cellularEngine.setPingIntervalMs(loaded.pingIntervalMs)
+        cellularEngine.setNrGnbIdLenByPlmn(loaded.nrGnbIdLenByPlmn)
         reconcileEngines()
+    }
+
+    fun clearBtsDensityCache() {
+        btsDensityCache.clear()
+        pendingDensityKeys.clear()
     }
 
     private suspend fun enrichSimCell(
@@ -125,23 +226,25 @@ class SignalLoggerApp : Application() {
         gnss: GnssState,
         isDemo: Boolean
     ): SimCellInfo {
+        val currentSettings = _settings.value
         val match = btsRepository.matchSimCell(
             sim = sim,
             ueLat = gnss.latitude,
             ueLon = gnss.longitude,
             hasGnssFix = gnss.hasFix,
-            isDemoMode = isDemo
+            isDemoMode = isDemo,
+            nrGnbIdLenByPlmn = currentSettings.nrGnbIdLenByPlmn
         )
         if (match == null) {
-            if (_settings.value.autoGeocodeBts && !isDemo && sim.isServing) {
+            if (currentSettings.autoGeocodeBts && !isDemo && sim.isServing) {
                 applicationScope.launch {
-                    btsRepository.resolveUnknownCellViaBeaconDb(sim)
+                    btsRepository.resolveUnknownCellViaBeaconDb(sim, currentSettings.nrGnbIdLenByPlmn)
                 }
             }
             return sim
         }
 
-        if (_settings.value.autoGeocodeBts && !isDemo && match.latitude == null && (match.locationName.isNotBlank() || match.cellId > 0L)) {
+        if (currentSettings.autoGeocodeBts && !isDemo && match.latitude == null && (match.locationName.isNotBlank() || match.cellId > 0L)) {
             applicationScope.launch {
                 btsRepository.geocodeSiteIfNotAttempted(
                     plmn = match.operatorPlmn,
@@ -155,7 +258,7 @@ class SignalLoggerApp : Application() {
         }
 
         val updatedAnomalies = if (match.pciMismatch || match.tacMismatch) {
-            val isCs = _settings.value.language != "EN"
+            val isCs = resolveIsCs(currentSettings.language)
             val details = buildList {
                 if (match.pciMismatch) add("PCI ${sim.pci} ≠ DB ${match.dbPci}")
                 if (match.tacMismatch) add("TAC ${sim.tac} ≠ DB ${match.dbTac}")
@@ -183,6 +286,7 @@ class SignalLoggerApp : Application() {
         reconcileEngines()
     }
 
+    @Synchronized
     fun reconcileEngines() {
         val current = _settings.value
         if (wasDemoMode != current.isDemoMode) {
@@ -198,6 +302,11 @@ class SignalLoggerApp : Application() {
         val loggingActive = TelemetryLoggingService.isLogging.value
         val needsTelemetry = isUiInForeground || loggingActive
         val isLiveNow = needsTelemetry && !current.isDemoMode
+
+        cellularEngine.setActivityContext(isUiInForeground, loggingActive)
+        cellularEngine.setPingIntervalMs(current.pingIntervalMs)
+        cellularEngine.setNrGnbIdLenByPlmn(current.nrGnbIdLenByPlmn)
+        environmentEngine.setLowPowerMode(!isUiInForeground)
 
         if (isLiveNow) {
             if (!wasLiveTelemetryRunning) {
@@ -267,41 +376,42 @@ class SignalLoggerApp : Application() {
                     isDemoMode = _settings.value.isDemoMode
                 )
 
-                if (g.hasFix && (g.latitude != 0.0 || g.longitude != 0.0)) {
-                    val suppressStationaryTrail = !_settings.value.isDemoMode &&
-                        _settings.value.smartStationaryFilter &&
-                        e.motion.isStationary
-                    val lastTrail = TelemetryLoggingService.liveMapTrail.value.lastOrNull()
-                    val shouldAddTrail = if (!suppressStationaryTrail || lastTrail == null) {
-                        true
-                    } else {
-                        val distM = com.example.bts.BtsGeoUtils.haversineDistanceMeters(
-                            lastTrail.latitude,
-                            lastTrail.longitude,
-                            g.latitude,
-                            g.longitude
-                        )
-                        distM >= maxOf(6.0, g.horizontalAccuracyM * 1.8)
-                    }
-                    if (shouldAddTrail) {
-                        TelemetryLoggingService.addMapTrailPoint(
-                            MapTrailPoint(
-                                latitude = g.latitude,
-                                longitude = g.longitude,
-                                sim1Rsrp = c.sim1.rsrp,
-                                sim2Rsrp = c.sim2.rsrp,
-                                speedKmh = g.speedKmh,
-                                satellitesUsed = g.satellitesUsedInFix,
-                                satellitesInView = g.satellitesInView,
-                                pdop = g.pdop,
-                                timestampMs = now,
-                                horizontalAccuracyM = g.horizontalAccuracyM
-                            )
-                        )
-                    }
-                }
-
+                // T16: Only feed live map trail & chart points here when service is NOT logging
                 if (!TelemetryLoggingService.isLogging.value) {
+                    if (g.hasFix && (g.latitude != 0.0 || g.longitude != 0.0)) {
+                        val suppressStationaryTrail = !_settings.value.isDemoMode &&
+                            _settings.value.smartStationaryFilter &&
+                            e.motion.isStationary
+                        val lastTrail = TelemetryLoggingService.liveMapTrail.value.lastOrNull()
+                        val shouldAddTrail = if (!suppressStationaryTrail || lastTrail == null) {
+                            true
+                        } else {
+                            val distM = com.example.bts.BtsGeoUtils.haversineDistanceMeters(
+                                lastTrail.latitude,
+                                lastTrail.longitude,
+                                g.latitude,
+                                g.longitude
+                            )
+                            distM >= maxOf(6.0, g.horizontalAccuracyM * 1.8)
+                        }
+                        if (shouldAddTrail) {
+                            TelemetryLoggingService.addMapTrailPoint(
+                                MapTrailPoint(
+                                    latitude = g.latitude,
+                                    longitude = g.longitude,
+                                    sim1Rsrp = c.sim1.rsrp,
+                                    sim2Rsrp = c.sim2.rsrp,
+                                    speedKmh = g.speedKmh,
+                                    satellitesUsed = g.satellitesUsedInFix,
+                                    satellitesInView = g.satellitesInView,
+                                    pdop = g.pdop,
+                                    timestampMs = now,
+                                    horizontalAccuracyM = g.horizontalAccuracyM
+                                )
+                            )
+                        }
+                    }
+
                     TelemetryLoggingService.addChartPoint(
                         ChartPoint(
                             timestampMs = now,
@@ -330,7 +440,7 @@ class SignalLoggerApp : Application() {
     }
 
     fun runDeepSecurityScan() {
-        if (securityEngine.securityState.value.isDeepScanning) return
+        if (!deepScanActive.compareAndSet(false, true)) return
         applicationScope.launch {
             securityEngine.setDeepScanActive(true)
             try {
@@ -349,6 +459,7 @@ class SignalLoggerApp : Application() {
                 )
             } finally {
                 securityEngine.setDeepScanActive(false, completedEpochMs = System.currentTimeMillis())
+                deepScanActive.set(false)
             }
         }
     }
@@ -364,10 +475,17 @@ class SignalLoggerApp : Application() {
             .putFloat("dist_threshold", newSettings.distanceThresholdMeters)
             .putFloat("qnh_hpa", newSettings.qnhHpa)
             .putInt("ta_multiplier_mode", newSettings.taMultiplierMode)
+            .putBoolean("ta_mode_migrated_v19", true)
             .putBoolean("dark_map_mode", newSettings.darkMapMode)
             .putBoolean("audio_anomaly_alerts", newSettings.audioAnomalyAlerts)
             .putBoolean("auto_geocode_bts", newSettings.autoGeocodeBts)
             .putBoolean("smart_stationary_filter", newSettings.smartStationaryFilter)
+            .putLong("ping_interval_ms", newSettings.pingIntervalMs)
+            .putString("nr_gnb_id_len_map", serializeNrGnbMap(newSettings.nrGnbIdLenByPlmn))
+            .putBoolean("driving_mode", newSettings.drivingMode)
+            .putBoolean("high_contrast_mode", newSettings.highContrastMode)
+            .putFloat("font_scale_multiplier", newSettings.fontScaleMultiplier)
+            .putBoolean("keep_screen_on", newSettings.keepScreenOn)
             .putBoolean("field_gnss", newSettings.fieldsSelection.logGnss)
             .putBoolean("field_cellular_rf", newSettings.fieldsSelection.logCellularRf)
             .putBoolean("field_neighbors", newSettings.fieldsSelection.logNeighbors)
@@ -380,9 +498,12 @@ class SignalLoggerApp : Application() {
 
         environmentEngine.setQnh(newSettings.qnhHpa)
         cellularEngine.setTaMultiplierMode(newSettings.taMultiplierMode)
+        cellularEngine.setPingIntervalMs(newSettings.pingIntervalMs)
+        cellularEngine.setNrGnbIdLenByPlmn(newSettings.nrGnbIdLenByPlmn)
         reconcileEngines()
     }
 
+    @Synchronized
     fun shutdownApp() {
         isUiInForeground = false
         wasLiveTelemetryRunning = false
@@ -397,4 +518,23 @@ class SignalLoggerApp : Application() {
         securityEngine.resetSessionBaselines(preserveNtp = false)
         securityEngine.clearIncidents()
     }
+
+    private fun parseNrGnbMap(raw: String): Map<String, Int> {
+        if (raw.isBlank()) return emptyMap()
+        val map = mutableMapOf<String, Int>()
+        raw.split(";").forEach { entry ->
+            val parts = entry.split("=")
+            if (parts.size == 2) {
+                val plmn = parts[0].trim()
+                val len = parts[1].trim().toIntOrNull()?.coerceIn(22, 32)
+                if (plmn.isNotBlank() && len != null) {
+                    map[plmn] = len
+                }
+            }
+        }
+        return map
+    }
+
+    private fun serializeNrGnbMap(map: Map<String, Int>): String =
+        map.entries.joinToString(";") { "${it.key}=${it.value.coerceIn(22, 32)}" }
 }

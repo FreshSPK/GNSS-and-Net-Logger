@@ -116,10 +116,10 @@ class SecurityAnalyzerTest {
         val spoofedCell = cleanCellular().let { c ->
             c.copy(
                 sim1 = c.sim1.copy(
-                    timingAdvance = 16, // ~2500m
+                    timingAdvance = 16, // ~1250m (1x) or 2500m (2x)
                     estimatedDistanceM = 2500.0,
-                    rsrp = -60, // impossibly strong for 2.5km
-                    rssi = -15, // gap = 45 dB (> 38 dB wideband jamming)
+                    rsrp = -50, // exceeds FSPL ceiling + 10 dB
+                    rssi = -5, // gap = 45 dB (> expGap 30.8 + 9 dB wideband jamming)
                     sinr = -5.5f
                 )
             )
@@ -129,7 +129,10 @@ class SecurityAnalyzerTest {
             gnssInput = cleanGnss(),
             cellularInput = spoofedCell,
             timeDiagInput = TimeSyncDiagnostics(ntpTimeMs = now, systemTimeMs = now),
-            ctx = SecurityContextSnapshot()
+            ctx = SecurityContextSnapshot(
+                sim1PowerVsTaFsplSustained5s = true,
+                sim1RfJamCriticalSustained5s = true
+            )
         )
         assertEquals("IMPOSSIBLE_STRONG_FAR_TA", result.sim1RfMetrics.powerVsTaAnomalyType)
         assertTrue(result.sim1RfMetrics.widebandJammingDetected)
@@ -155,7 +158,11 @@ class SecurityAnalyzerTest {
             gnssInput = spoofedGnss,
             cellularInput = cleanCellular(),
             timeDiagInput = TimeSyncDiagnostics(),
-            ctx = SecurityContextSnapshot(imuStationarySeconds = 8, isImuStationaryNow = true)
+            ctx = SecurityContextSnapshot(
+                imuStationarySeconds = 12,
+                isImuStationaryNow = true,
+                gnssSpeedDeltaWindowMps = 6.0f
+            )
         )
         assertTrue(result.gnssMetrics.elevationCn0Inversion)
         assertTrue(result.gnssMetrics.gnssVsImuMismatch)
@@ -194,7 +201,10 @@ class SecurityAnalyzerTest {
             gnssInput = gnssSpoof,
             cellularInput = cleanCellular(),
             timeDiagInput = TimeSyncDiagnostics(ntpTimeMs = 1700000000000L, systemTimeMs = 1700000000000L),
-            ctx = SecurityContextSnapshot()
+            ctx = SecurityContextSnapshot(
+                constellationDropSustained10s = true,
+                nmeaMismatchConsecutiveEpochs = 3
+            )
         )
         assertEquals(ThreatSeverity.CRITICAL, res.checks.first { it.id == "gnss_constellation_drop" }.severity)
         assertTrue(res.gnssMetrics.constellationDrop)
@@ -271,7 +281,7 @@ class SecurityAnalyzerTest {
         val now = 1700000000000L
         val timeDiag = TimeSyncDiagnostics(ntpTimeMs = now, systemTimeMs = now)
 
-        // 1. FSPL ceiling excess + test TAC + stationary IMU TA drop + private DNS
+        // 1. FSPL ceiling excess (exact mast) + test TAC + stationary IMU TA drop + private DNS changed in PLMN
         val clean = cleanCellular()
         val s1Test = clean.sim1.copy(
             plmn = "00101",
@@ -280,7 +290,11 @@ class SecurityAnalyzerTest {
             timingAdvance = 0,
             estimatedDistanceM = 0.0,
             neighbors = emptyList(),
-            btsMatch = clean.sim1.btsMatch!!.copy(fsplDb = 110.0) // maxExpected = 40 - 110 = -70 dBm -> excess +20 dB
+            btsMatch = clean.sim1.btsMatch!!.copy(
+                fsplDb = 110.0,
+                coordSource = "RUIAN",
+                matchType = "CI"
+            )
         )
         val res1 = SecurityAnalyzer.evaluate(
             gnssInput = cleanGnss(),
@@ -290,12 +304,27 @@ class SecurityAnalyzerTest {
                 stationaryTaDropDetectedSim1 = true,
                 stationaryTaDropDetailSim1 = "TA 10 -> 0 (PCI 21->21)",
                 dnsServers = listOf("192.168.8.1"),
-                hasPrivateCellularDns = true
+                hasPrivateCellularDns = true,
+                dnsChangedWithinPlmn = true
             )
         )
         assertEquals(ThreatSeverity.CRITICAL, res1.checks.first { it.id == "sim1_fspl_and_cqi" }.severity)
         assertEquals(ThreatSeverity.CRITICAL, res1.checks.first { it.id == "sim1_imu_ta_drop" }.severity)
-        assertEquals(ThreatSeverity.CRITICAL, res1.checks.first { it.id == "net_integrity" }.severity)
+        assertEquals(ThreatSeverity.WARNING, res1.checks.first { it.id == "net_integrity" }.severity)
+
+        // Private DNS alone with validated internet -> INFO (S2)
+        val resPrivInfo = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = clean,
+            timeDiagInput = timeDiag,
+            ctx = SecurityContextSnapshot(
+                dnsServers = listOf("10.0.0.1"),
+                hasPrivateCellularDns = true,
+                hasValidatedInternet = true,
+                dnsChangedWithinPlmn = false
+            )
+        )
+        assertEquals(ThreatSeverity.INFO, resPrivInfo.checks.first { it.id == "net_integrity" }.severity)
 
         // 2. Narrow LTE bandwidth / poor CQI at strong RSRP
         val s1NarrowCqi = clean.sim1.copy(channelBandwidthKhz = 1400, cqi = 2, rsrp = -75, rsrq = -17)
@@ -308,11 +337,13 @@ class SecurityAnalyzerTest {
         assertEquals(ThreatSeverity.WARNING, resNarrow.checks.first { it.id == "sim1_fspl_and_cqi" }.severity)
         assertTrue(resNarrow.sim1RfMetrics.cqiPoorWithStrongRf)
 
-        // 3. Dual-SIM divergence: SIM1 forced to 2G + TA=0 while SIM2 healthy 4G LTE + >40km BTS divergence
+        // 3. Dual-SIM divergence: SIM1 forced to 2G + unknown dense DB while SIM2 healthy 4G LTE + >40km exact BTS divergence -> WARNING (S1/S13)
         val s1Rogue = clean.sim1.copy(
             networkGen = "2G GSM",
             timingAdvance = 0,
-            btsMatch = clean.sim1.btsMatch!!.copy(latitude = 49.2266, longitude = 16.5746)
+            rsrp = -72,
+            neighbors = emptyList(),
+            btsMatch = null
         )
         val s2Healthy = clean.sim1.copy(
             slotIndex = 1,
@@ -320,14 +351,172 @@ class SecurityAnalyzerTest {
             plmn = "23002",
             networkGen = "4G LTE",
             timingAdvance = 5,
-            btsMatch = clean.sim1.btsMatch!!.copy(latitude = 50.0755, longitude = 14.4378) // Prague vs Brno (~185 km)
+            btsMatch = clean.sim1.btsMatch!!.copy(
+                coordSource = "RUIAN",
+                matchType = "CI",
+                latitude = 50.0755,
+                longitude = 14.4378
+            )
         )
         val resDual = SecurityAnalyzer.evaluate(
             gnssInput = cleanGnss(),
             cellularInput = CellularState(sim1 = s1Rogue, sim2 = s2Healthy),
             timeDiagInput = timeDiag,
+            ctx = SecurityContextSnapshot(sim1UnknownInDenseDb = true)
+        )
+        assertEquals(ThreatSeverity.WARNING, resDual.checks.first { it.id == "dual_sim_cross_check" }.severity)
+    }
+
+    @Test
+    fun s1_2gKnownCellIsInfoAndUnknownDenseDbZeroNeighborsIsCritical() {
+        val now = 1700000000000L
+        val timeDiag = TimeSyncDiagnostics(ntpTimeMs = now, systemTimeMs = now)
+        val base = cleanCellular()
+
+        // Known 2G cell in DB with neighbors -> INFO (score = 1)
+        val known2g = base.sim1.copy(
+            networkGen = "2G GSM",
+            timingAdvance = 2,
+            btsMatch = base.sim1.btsMatch!!.copy(coordSource = "RUIAN", matchType = "CI")
+        )
+        val knownRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = base.copy(sim1 = known2g),
+            timeDiagInput = timeDiag,
             ctx = SecurityContextSnapshot()
         )
-        assertEquals(ThreatSeverity.CRITICAL, resDual.checks.first { it.id == "dual_sim_cross_check" }.severity)
+        assertEquals(1, knownRes.sim1RfMetrics.imsiCatcherScore)
+        assertEquals(ThreatSeverity.INFO, knownRes.checks.first { it.id == "sim1_imsi_catcher" }.severity)
+
+        // Unknown 2G cell in dense DB + 0 neighbors + strong RSRP -> CRITICAL (score >= 4)
+        val unknown2g = base.sim1.copy(
+            networkGen = "2G GSM",
+            rsrp = -70,
+            timingAdvance = 0,
+            neighbors = emptyList(),
+            btsMatch = null
+        )
+        val critRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = base.copy(sim1 = unknown2g),
+            timeDiagInput = timeDiag,
+            ctx = SecurityContextSnapshot(
+                sim1UnknownInDenseDb = true,
+                sim1TacNotInDbNear5km = true
+            )
+        )
+        assertTrue(critRes.sim1RfMetrics.imsiCatcherScore >= 4)
+        assertEquals(ThreatSeverity.CRITICAL, critRes.checks.first { it.id == "sim1_imsi_catcher" }.severity)
+    }
+
+    @Test
+    fun s3_ta12RsrpMinus60Freq800IsPhysicallyValidOk() {
+        val now = 1700000000000L
+        val sim1 = cleanCellular().sim1.copy(
+            timingAdvance = 12,
+            estimatedDistanceM = 12 * 78.12,
+            rsrp = -60,
+            dlFreqMhz = 800.0,
+            sinr = 16f
+        )
+        val res = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = CellularState(sim1 = sim1),
+            timeDiagInput = TimeSyncDiagnostics(ntpTimeMs = now, systemTimeMs = now),
+            ctx = SecurityContextSnapshot()
+        )
+        val check = res.checks.first { it.id == "sim1_power_vs_ta" }
+        assertTrue(
+            "TA=12, RSRP=-60, 800MHz must not alarm (got ${check.severity})",
+            check.severity == ThreatSeverity.OK || check.severity == ThreatSeverity.INFO
+        )
+        assertNotEquals("IMPOSSIBLE_STRONG_FAR_TA", res.sim1RfMetrics.powerVsTaAnomalyType)
+    }
+
+    @Test
+    fun s4_coarseFsplExcessIsInfoWhileExactMastIsCritical() {
+        val now = 1700000000000L
+        val timeDiag = TimeSyncDiagnostics(ntpTimeMs = now, systemTimeMs = now)
+        val base = cleanCellular().sim1.copy(rsrp = -50, timingAdvance = 5, estimatedDistanceM = 390.0)
+
+        // Coarse CELLMAPPER with +20 dB excess -> max INFO (never CRITICAL)
+        val coarseRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = CellularState(
+                sim1 = base.copy(
+                    btsMatch = base.btsMatch!!.copy(fsplDb = 110.0, coordSource = "CELLMAPPER", matchType = "CI")
+                )
+            ),
+            timeDiagInput = timeDiag,
+            ctx = SecurityContextSnapshot()
+        )
+        assertEquals(ThreatSeverity.INFO, coarseRes.checks.first { it.id == "sim1_fspl_and_cqi" }.severity)
+
+        // Exact RUIAN CI pin with +20 dB excess -> CRITICAL
+        val exactRes = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss(),
+            cellularInput = CellularState(
+                sim1 = base.copy(
+                    btsMatch = base.btsMatch!!.copy(fsplDb = 110.0, coordSource = "RUIAN", matchType = "CI")
+                )
+            ),
+            timeDiagInput = timeDiag,
+            ctx = SecurityContextSnapshot()
+        )
+        assertEquals(ThreatSeverity.CRITICAL, exactRes.checks.first { it.id == "sim1_fspl_and_cqi" }.severity)
+    }
+
+    @Test
+    fun s7_missingOrExpiredGnssTimestampsProduceNoCritical() {
+        val now = 1700000000000L
+        val res = SecurityAnalyzer.evaluate(
+            gnssInput = cleanGnss().copy(fixTimestampMs = null, gnssHardwareUtcMs = null),
+            cellularInput = cleanCellular(),
+            timeDiagInput = TimeSyncDiagnostics(
+                ntpTimeMs = now,
+                systemTimeMs = now + 20L,
+                gnssFixTimeMs = null,
+                gnssHardwareUtcMs = null
+            ),
+            ctx = SecurityContextSnapshot()
+        )
+        val timeCheck = res.checks.first { it.id == "time_triple_sync" }
+        assertEquals(ThreatSeverity.OK, timeCheck.severity)
+        assertNotEquals(ThreatSeverity.CRITICAL, res.overallStatus)
+    }
+
+    @Test
+    fun s9_gyroTurnSameDirectionIsOkAndOppositeSignIsCritical() {
+        val now = 1700000000000L
+        val timeDiag = TimeSyncDiagnostics(ntpTimeMs = now, systemTimeMs = now)
+        val movingGnss = cleanGnss().copy(speedKmh = 45.0f, horizontalAccuracyM = 4.0f)
+
+        // +40 deg GNSS vs +40 deg Gyro -> OK
+        val sameRes = SecurityAnalyzer.evaluate(
+            gnssInput = movingGnss,
+            cellularInput = cleanCellular(),
+            timeDiagInput = timeDiag,
+            ctx = SecurityContextSnapshot(
+                gnssBearingDelta4sDeg = 40.0f,
+                gyroYawDelta4sDeg = 40.0f,
+                magneticFieldUt = 48.0f
+            )
+        )
+        assertFalse(sameRes.gnssMetrics.gyroTurnMismatch)
+        assertEquals(ThreatSeverity.OK, sameRes.checks.first { it.id == "gnss_gyro_heading" }.severity)
+
+        // +40 deg GNSS vs -40 deg Gyro -> mismatch (80 deg diff -> CRITICAL)
+        val oppRes = SecurityAnalyzer.evaluate(
+            gnssInput = movingGnss,
+            cellularInput = cleanCellular(),
+            timeDiagInput = timeDiag,
+            ctx = SecurityContextSnapshot(
+                gnssBearingDelta4sDeg = 40.0f,
+                gyroYawDelta4sDeg = -40.0f,
+                magneticFieldUt = 48.0f
+            )
+        )
+        assertTrue(oppRes.gnssMetrics.gyroTurnMismatch)
+        assertEquals(ThreatSeverity.CRITICAL, oppRes.checks.first { it.id == "gnss_gyro_heading" }.severity)
     }
 }

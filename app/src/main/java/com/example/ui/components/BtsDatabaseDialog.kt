@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -23,19 +24,25 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.SignalLoggerApp
 import com.example.bts.BtsGeoUtils
 import com.example.bts.BtsImportResult
 import com.example.bts.BtsRepository
 import com.example.data.db.BtsTowerEntity
 import com.example.data.db.OperatorBtsStats
 import com.example.ui.theme.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -50,7 +57,9 @@ fun BtsDatabaseDialog(
 ) {
     val isCs = lang != "EN"
     val context = LocalContext.current
+    val app = context.applicationContext as? SignalLoggerApp
     val scope = rememberCoroutineScope()
+    val opScope = app?.applicationScope ?: scope
 
     val statsList by btsRepository.operatorStats.collectAsStateWithLifecycle(initialValue = emptyList())
     val districts by btsRepository.districtCodes.collectAsStateWithLifecycle(initialValue = emptyList())
@@ -65,6 +74,7 @@ fun BtsDatabaseDialog(
     var searchQuery by remember { mutableStateOf(initialQuery) }
     var filterOperatorPlmn by remember { mutableStateOf<String?>(null) }
     var searchResults by remember { mutableStateOf<List<BtsTowerEntity>>(emptyList()) }
+    var searchRefreshTick by remember { mutableStateOf(0) }
     var selectedDistrict by remember { mutableStateOf<String?>(null) } // null = All districts
     var districtAutoPicked by remember { mutableStateOf(false) }
     var includeCoarseUpgrade by remember { mutableStateOf(false) }
@@ -72,11 +82,10 @@ fun BtsDatabaseDialog(
 
     var editingTower by remember { mutableStateOf<BtsTowerEntity?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var pendingDeleteOperator by remember { mutableStateOf<Triple<String, String, Int>?>(null) }
 
     fun refreshSearch() {
-        scope.launch {
-            searchResults = btsRepository.searchTowers(searchQuery, filterOperatorPlmn, limit = 100)
-        }
+        searchRefreshTick++
     }
 
     LaunchedEffect(districts, referenceLocation) {
@@ -89,7 +98,8 @@ fun BtsDatabaseDialog(
         }
     }
 
-    LaunchedEffect(searchQuery, filterOperatorPlmn, statsList) {
+    LaunchedEffect(searchQuery, filterOperatorPlmn, searchRefreshTick) {
+        delay(250)
         searchResults = btsRepository.searchTowers(searchQuery, filterOperatorPlmn, limit = 100)
     }
 
@@ -97,32 +107,41 @@ fun BtsDatabaseDialog(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris: List<Uri> ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        scope.launch {
+        opScope.launch {
             var totalImported = 0
             var totalCoords = 0
             var totalSkipped = 0
             var totalMs = 0L
             val formats = mutableSetOf<String>()
+            val clearedOperators = mutableSetOf<String>()
+            val nrLenMap = app?.settings?.value?.nrGnbIdLenByPlmn ?: emptyMap()
             for (uri in uris) {
-                runCatching {
+                try {
                     val res: BtsImportResult = btsRepository.importFromUri(
                         uri = uri,
                         operatorPlmnOverride = selectedImportOperator,
-                        replaceOperator = replaceOperatorOnImport
+                        replaceOperator = replaceOperatorOnImport,
+                        clearedOperators = clearedOperators,
+                        nrGnbIdLenByPlmn = nrLenMap
                     )
                     totalImported += res.importedCount
                     totalCoords += res.withCoordsCount
                     totalSkipped += res.skippedCount
                     totalMs += res.durationMs
                     formats.add(res.detectedFormat)
-                }.onFailure { err ->
-                    Toast.makeText(
-                        context,
-                        (if (isCs) "Chyba importu: " else "Import error: ") + (err.localizedMessage ?: "CSV"),
-                        Toast.LENGTH_LONG
-                    ).show()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (err: Exception) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            (if (isCs) "Chyba importu: " else "Import error: ") + (err.localizedMessage ?: "CSV"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
+            app?.clearBtsDensityCache()
             if (totalImported > 0) {
                 lastImportSummary = if (isCs) {
                     "Importováno $totalImported vysílačů ($totalCoords s GPS, přeskočeno $totalSkipped prázdných) za ${totalMs} ms • ${formats.joinToString()}"
@@ -130,6 +149,7 @@ fun BtsDatabaseDialog(
                     "Imported $totalImported cells ($totalCoords with GPS, $totalSkipped empty skipped) in ${totalMs} ms • ${formats.joinToString()}"
                 }
             }
+            refreshSearch()
         }
     }
 
@@ -222,7 +242,7 @@ fun BtsDatabaseDialog(
                                 isCs = isCs,
                                 modifier = Modifier.weight(1f),
                                 onDelete = {
-                                    scope.launch { btsRepository.deleteOperator("23001") }
+                                    pendingDeleteOperator = Triple("23001", "T-Mobile", statsByPlmn["23001"]?.totalCount ?: 0)
                                 }
                             )
                             OperatorStatsTile(
@@ -233,7 +253,7 @@ fun BtsDatabaseDialog(
                                 isCs = isCs,
                                 modifier = Modifier.weight(1f),
                                 onDelete = {
-                                    scope.launch { btsRepository.deleteOperator("23002") }
+                                    pendingDeleteOperator = Triple("23002", "O2 CZ", statsByPlmn["23002"]?.totalCount ?: 0)
                                 }
                             )
                             OperatorStatsTile(
@@ -244,7 +264,7 @@ fun BtsDatabaseDialog(
                                 isCs = isCs,
                                 modifier = Modifier.weight(1f),
                                 onDelete = {
-                                    scope.launch { btsRepository.deleteOperator("23003") }
+                                    pendingDeleteOperator = Triple("23003", "Vodafone", statsByPlmn["23003"]?.totalCount ?: 0)
                                 }
                             )
                         }
@@ -259,7 +279,7 @@ fun BtsDatabaseDialog(
                         ) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(
-                                    text = if (isCs) "IMPORT BTS (.CSV / .CLF / .NTM / .KML / .GPX / .GEOJSON / .ZIP)" else "IMPORT BTS (.CSV / .CLF / .NTM / .KML / .GPX / .GEOJSON / .ZIP)",
+                                    text = "IMPORT BTS (.CSV / .CLF / .NTM / .KML / .GPX / .GEOJSON / .ZIP)",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = CyanTertiary
@@ -517,12 +537,26 @@ fun BtsDatabaseDialog(
 
                                     OutlinedButton(
                                         onClick = {
-                                            scope.launch {
-                                                val res = btsRepository.importBundledSamples()
-                                                lastImportSummary = if (isCs) {
-                                                    "Načten vestavěný vzorek: ${res.importedCount} buněk (T-Mobile + O2)"
-                                                } else {
-                                                    "Bundled sample loaded: ${res.importedCount} cells (T-Mobile + O2)"
+                                            opScope.launch {
+                                                try {
+                                                    val res = btsRepository.importBundledSamples()
+                                                    app?.clearBtsDensityCache()
+                                                    lastImportSummary = if (isCs) {
+                                                        "Načten vestavěný vzorek: ${res.importedCount} buněk (T-Mobile + O2)"
+                                                    } else {
+                                                        "Bundled sample loaded: ${res.importedCount} cells (T-Mobile + O2)"
+                                                    }
+                                                    refreshSearch()
+                                                } catch (e: CancellationException) {
+                                                    throw e
+                                                } catch (err: Exception) {
+                                                    withContext(Dispatchers.Main) {
+                                                        Toast.makeText(
+                                                            context,
+                                                            (if (isCs) "Chyba importu vzorku: " else "Sample import error: ") + (err.localizedMessage ?: "CSV"),
+                                                            Toast.LENGTH_LONG
+                                                        ).show()
+                                                    }
                                                 }
                                             }
                                         },
@@ -641,24 +675,39 @@ fun BtsDatabaseDialog(
                                         val districtBtnLabel = selectedDistrict ?: if (isCs) "všechny okresy" else "All Sites"
                                         Button(
                                             onClick = {
-                                                scope.launch {
-                                                    val summary = btsRepository.batchGeocodeSites(
-                                                        districtCode = selectedDistrict,
-                                                        plmnFilter = filterOperatorPlmn,
-                                                        limit = 120,
-                                                        includeCoarseUpgrade = includeCoarseUpgrade,
-                                                        searchCenterHint = referenceLocation
-                                                    )
-                                                    val propSuffixCs = if (summary.propagatedCount > 0) " (+${summary.propagatedCount} dokopírováno lokálně)" else ""
-                                                    val propSuffixEn = if (summary.propagatedCount > 0) " (+${summary.propagatedCount} propagated locally)" else ""
-                                                    val msg = if (isCs) {
-                                                        "Nalezeno ${summary.resolved}/${summary.attempted} stožárů$propSuffixCs • RÚIAN: ${summary.ruianCount} • OSM: ${summary.osmMastCount} • BeaconDB: ${summary.beaconDbCount} • Ostatní: ${summary.fallbackCount}"
-                                                    } else {
-                                                        "Resolved ${summary.resolved}/${summary.attempted} masts$propSuffixEn • RUIAN: ${summary.ruianCount} • OSM: ${summary.osmMastCount} • BeaconDB: ${summary.beaconDbCount} • Other: ${summary.fallbackCount}"
+                                                opScope.launch {
+                                                    try {
+                                                        val summary = btsRepository.batchGeocodeSites(
+                                                            districtCode = selectedDistrict,
+                                                            plmnFilter = filterOperatorPlmn,
+                                                            limit = 120,
+                                                            includeCoarseUpgrade = includeCoarseUpgrade,
+                                                            searchCenterHint = referenceLocation
+                                                        )
+                                                        app?.clearBtsDensityCache()
+                                                        val propSuffixCs = if (summary.propagatedCount > 0) " (+${summary.propagatedCount} dokopírováno lokálně)" else ""
+                                                        val propSuffixEn = if (summary.propagatedCount > 0) " (+${summary.propagatedCount} propagated locally)" else ""
+                                                        val msg = if (isCs) {
+                                                            "Nalezeno ${summary.resolved}/${summary.attempted} stožárů$propSuffixCs • RÚIAN: ${summary.ruianCount} • OSM: ${summary.osmMastCount} • BeaconDB: ${summary.beaconDbCount} • Ostatní: ${summary.fallbackCount}"
+                                                        } else {
+                                                            "Resolved ${summary.resolved}/${summary.attempted} masts$propSuffixEn • RUIAN: ${summary.ruianCount} • OSM: ${summary.osmMastCount} • BeaconDB: ${summary.beaconDbCount} • Other: ${summary.fallbackCount}"
+                                                        }
+                                                        lastBatchGeocodeSummary = msg
+                                                        withContext(Dispatchers.Main) {
+                                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                                        }
+                                                        refreshSearch()
+                                                    } catch (e: CancellationException) {
+                                                        throw e
+                                                    } catch (err: Exception) {
+                                                        withContext(Dispatchers.Main) {
+                                                            Toast.makeText(
+                                                                context,
+                                                                (if (isCs) "Chyba dohledání GPS: " else "Geocode error: ") + (err.localizedMessage ?: "Net"),
+                                                                Toast.LENGTH_LONG
+                                                            ).show()
+                                                        }
                                                     }
-                                                    lastBatchGeocodeSummary = msg
-                                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                                    refreshSearch()
                                                 }
                                             },
                                             modifier = Modifier
@@ -763,31 +812,46 @@ fun BtsDatabaseDialog(
                                 tower = tower,
                                 isCs = isCs,
                                 onGeocode = {
-                                    scope.launch {
-                                        val res = btsRepository.geocodeAndSaveSiteDetailed(
-                                            plmn = tower.operatorPlmn,
-                                            cellId = tower.cellId,
-                                            enodebId = tower.enodebId,
-                                            locationName = tower.locationName,
-                                            tac = tower.tac,
-                                            band = tower.band,
-                                            searchCenterHint = referenceLocation
-                                        )
-                                        if (res != null) {
-                                            Toast.makeText(
-                                                context,
-                                                if (isCs) "GPS nalezena (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}"
-                                                else "GPS resolved (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        } else {
-                                            Toast.makeText(
-                                                context,
-                                                if (isCs) "GPS se nepodařilo dohledat ani přes RÚIAN/BeaconDB (zkuste zadat ručně)" else "Could not resolve GPS via RUIAN/BeaconDB (try manual entry)",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
+                                    opScope.launch {
+                                        try {
+                                            val res = btsRepository.geocodeAndSaveSiteDetailed(
+                                                plmn = tower.operatorPlmn,
+                                                cellId = tower.cellId,
+                                                enodebId = tower.enodebId,
+                                                locationName = tower.locationName,
+                                                tac = tower.tac,
+                                                band = tower.band,
+                                                searchCenterHint = referenceLocation
+                                            )
+                                            app?.clearBtsDensityCache()
+                                            withContext(Dispatchers.Main) {
+                                                if (res != null) {
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (isCs) "GPS nalezena (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}"
+                                                        else "GPS resolved (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                } else {
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (isCs) "GPS se nepodařilo dohledat ani přes RÚIAN/BeaconDB (zkuste zadat ručně)" else "Could not resolve GPS via RUIAN/BeaconDB (try manual entry)",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                            }
+                                            refreshSearch()
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (err: Exception) {
+                                            withContext(Dispatchers.Main) {
+                                                Toast.makeText(
+                                                    context,
+                                                    (if (isCs) "Chyba dohledání GPS: " else "Geocode error: ") + (err.localizedMessage ?: "Net"),
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
                                         }
-                                        refreshSearch()
                                     }
                                 },
                                 onEditCoords = { editingTower = tower },
@@ -885,6 +949,7 @@ fun BtsDatabaseDialog(
                         onValueChange = { latText = it },
                         label = { Text(if (isCs) "Zeměpisná šířka (Latitude, např. 49.22695)" else "Latitude (e.g. 49.22695)") },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -893,6 +958,7 @@ fun BtsDatabaseDialog(
                         onValueChange = { lonText = it },
                         label = { Text(if (isCs) "Zeměpisná délka (Longitude, např. 16.57545)" else "Longitude (e.g. 16.57545)") },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(modifier = Modifier.height(8.dp))
@@ -919,20 +985,33 @@ fun BtsDatabaseDialog(
                     val lat = latText.trim().replace(',', '.').toDoubleOrNull()
                     val lon = lonText.trim().replace(',', '.').toDoubleOrNull()
                     if (BtsGeoUtils.isValidCzechCoord(lat, lon)) {
-                        scope.launch {
-                            btsRepository.saveSiteCoordinates(
-                                plmn = tower.operatorPlmn,
-                                cellId = tower.cellId,
-                                enodebId = tower.enodebId,
-                                locationName = tower.locationName,
-                                lat = lat!!,
-                                lon = lon!!,
-                                source = "MANUAL",
-                                applyToEntireSite = applyToSite,
-                                shareWithMocnPartner = hasMocnPartner && shareWithMocn
-                            )
-                            editingTower = null
-                            refreshSearch()
+                        opScope.launch {
+                            try {
+                                btsRepository.saveSiteCoordinates(
+                                    plmn = tower.operatorPlmn,
+                                    cellId = tower.cellId,
+                                    enodebId = tower.enodebId,
+                                    locationName = tower.locationName,
+                                    lat = lat!!,
+                                    lon = lon!!,
+                                    source = "MANUAL",
+                                    applyToEntireSite = applyToSite,
+                                    shareWithMocnPartner = hasMocnPartner && shareWithMocn
+                                )
+                                app?.clearBtsDensityCache()
+                                editingTower = null
+                                refreshSearch()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (err: Exception) {
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        context,
+                                        (if (isCs) "Chyba uložení: " else "Save error: ") + (err.localizedMessage ?: "DB"),
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
                         }
                     } else {
                         Toast.makeText(
@@ -968,7 +1047,16 @@ fun BtsDatabaseDialog(
                 Button(
                     onClick = {
                         showClearConfirm = false
-                        scope.launch { btsRepository.clearAll() }
+                        opScope.launch {
+                            try {
+                                btsRepository.clearAll()
+                                app?.clearBtsDensityCache()
+                                refreshSearch()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                            }
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = RoseCritical)
                 ) {
@@ -977,6 +1065,49 @@ fun BtsDatabaseDialog(
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirm = false }) {
+                    Text(if (isCs) "Zrušit" else "Cancel")
+                }
+            }
+        )
+    }
+
+    pendingDeleteOperator?.let { (plmn, opName, count) ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteOperator = null },
+            containerColor = DarkSlate800,
+            title = { Text(if (isCs) "Smazat operátora $opName?" else "Delete $opName BTS?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = if (isCs) {
+                        "Opravdu chcete odstranit $count záznamů BTS pro $opName (PLMN $plmn)?"
+                    } else {
+                        "Delete all $count BTS tower records for $opName (PLMN $plmn)?"
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteOperator = null
+                        opScope.launch {
+                            try {
+                                btsRepository.deleteOperator(plmn)
+                                app?.clearBtsDensityCache()
+                                refreshSearch()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RoseCritical)
+                ) {
+                    Text(if (isCs) "Smazat" else "Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteOperator = null }) {
                     Text(if (isCs) "Zrušit" else "Cancel")
                 }
             }
@@ -1019,13 +1150,13 @@ private fun OperatorStatsTile(
                 if (total > 0) {
                     IconButton(
                         onClick = onDelete,
-                        modifier = Modifier.size(22.dp)
+                        modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.DeleteOutline,
                             contentDescription = if (isCs) "Smazat $title" else "Delete $title",
                             tint = TextSecondaryDark,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
@@ -1044,7 +1175,7 @@ private fun OperatorStatsTile(
                 color = TextPrimaryDark
             )
             Text(
-                text = if (isCs) "GPS: $located" else "GPS: $located",
+                text = "GPS: $located",
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
                 color = if (located > 0) EmeraldSignal else TextSecondaryDark
             )
@@ -1103,7 +1234,7 @@ private fun BtsTowerRowCard(
                 }
                 Text(
                     text = listOfNotNull(
-                        tower.band.takeIf { it.isNotBlank() }?.let { "${it}M" },
+                        tower.band.takeIf { it.isNotBlank() }?.let { b -> if (b.all { it.isDigit() }) "${b}M" else b },
                         tower.pci.takeIf { it >= 0 }?.let { "PCI $it" },
                         tower.tac.takeIf { it > 0 }?.let { "TAC $it" }
                     ).joinToString(" • "),

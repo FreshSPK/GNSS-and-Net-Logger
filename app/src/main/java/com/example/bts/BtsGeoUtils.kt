@@ -14,7 +14,7 @@ object BtsGeoUtils {
         val dLon = Math.toRadians(lon2 - lon1)
         val rLat1 = Math.toRadians(lat1)
         val rLat2 = Math.toRadians(lat2)
-        val a = sin(dLat / 2).pow(2.0) + cos(rLat1) * cos(rLat2) * sin(dLon / 2).pow(2.0)
+        val a = (sin(dLat / 2).pow(2.0) + cos(rLat1) * cos(rLat2) * sin(dLon / 2).pow(2.0)).coerceIn(0.0, 1.0)
         val c = 2 * atan2(sqrt(a), sqrt(1 - a))
         return EARTH_RADIUS_M * c
     }
@@ -35,7 +35,8 @@ object BtsGeoUtils {
     fun bearingToCardinal(deg: Float, isCs: Boolean): String {
         val dirsCs = arrayOf("S", "SV", "V", "JV", "J", "JZ", "Z", "SZ")
         val dirsEn = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
-        val idx = (((deg + 22.5f) % 360f) / 45f).toInt().coerceIn(0, 7)
+        val normDeg = ((deg % 360f) + 360f) % 360f
+        val idx = (((normDeg + 22.5f) % 360f) / 45f).toInt().coerceIn(0, 7)
         return if (isCs) dirsCs[idx] else dirsEn[idx]
     }
 
@@ -131,9 +132,33 @@ object BtsGeoUtils {
      */
     fun isExactMastCoordSource(source: String): Boolean = when (source.uppercase(Locale.ROOT)) {
         "MANUAL", "CLF", "NTM", "KML", "GPX", "GEOJSON", "IMPORT", "DEMO_FEKT",
-        "RUIAN", "OSM_MAST", "CELLMAPPER" -> true
+        "RUIAN", "OSM_MAST" -> true
         else -> false
     }
+
+    private val PARENS_REGEX = Regex("\\([^)]*\\)")
+    private val STREET_PREFIX_REGEX = Regex("\\b(ul\\.|ulice|tř\\.|třída|nám\\.|náměstí)\\s*", RegexOption.IGNORE_CASE)
+    private val HOUSE_PREFIX_REGEX = Regex("\\b(č\\.\\s*p\\.|č\\.\\s*o\\.|č\\.\\s*ev\\.)\\s*", RegexOption.IGNORE_CASE)
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
+    private val SLASH_ADDR_REGEX = Regex("^(.+?\\s+\\d+)/\\d+$")
+    private val DMS_REGEX = Regex(
+        """([NS])?\s*(\d{1,2})\s*[°]\s*(\d{1,2})\s*[']\s*(\d{1,2}(?:[.,]\d+)?)\s*["]?\s*([NS])?""" +
+            """[\s,;/]+""" +
+            """([EW])?\s*(\d{1,2})\s*[°]\s*(\d{1,2})\s*[']\s*(\d{1,2}(?:[.,]\d+)?)\s*["]?\s*([EW])?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val DM_REGEX = Regex(
+        """([NS])?\s*(\d{1,2})\s*[°]\s*(\d{1,2}(?:[.,]\d+)?)\s*[']?\s*([NS])?""" +
+            """[\s,;/]+""" +
+            """([EW])?\s*(\d{1,2})\s*[°]\s*(\d{1,2}(?:[.,]\d+)?)\s*[']?\s*([EW])?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val DEC_REGEX = Regex(
+        """(\d{2}[.,]\d{3,8})\s*[°]?\s*[NS]?[\s,;/]+(\d{2}[.,]\d{3,8})\s*[°]?\s*[EW]?""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BAND_FREQ_REGEX = Regex("""\b(700|800|900|1500|1800|2100|2600|3500|3700)\b""")
+    private val BAND_NUM_REGEX = Regex("""[BbNn](\d{1,2})\b""")
 
     private val MAST_JARGON_KEYWORDS = listOf(
         "stožár", "stozar", "stož.", "příhrad", "prihrad", "betonov", "kotven",
@@ -153,10 +178,10 @@ object BtsGeoUtils {
 
     private fun stripNotesAndPrefixes(part: String): String {
         return part
-            .replace(Regex("\\([^)]*\\)"), " ")
-            .replace(Regex("\\b(ul\\.|ulice|tř\\.|třída|nám\\.|náměstí)\\s*", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\b(č\\.\\s*p\\.|č\\.\\s*o\\.|č\\.\\s*ev\\.)\\s*", RegexOption.IGNORE_CASE), "")
-            .replace(Regex("\\s+"), " ")
+            .replace(PARENS_REGEX, " ")
+            .replace(STREET_PREFIX_REGEX, "")
+            .replace(HOUSE_PREFIX_REGEX, "")
+            .replace(MULTI_SPACE_REGEX, " ")
             .trim()
     }
 
@@ -217,7 +242,7 @@ object BtsGeoUtils {
         results.add("$streetPart, $baseCity")
         results.add("$cityFull, $streetPart")
         // Also try without orientation number if slash notation (e.g., 3082/12 -> 3082)
-        val slashMatch = Regex("^(.+?\\s+\\d+)/\\d+$").find(streetPart)
+        val slashMatch = SLASH_ADDR_REGEX.find(streetPart)
         if (slashMatch != null) {
             results.add("${slashMatch.groupValues[1]}, $baseCity")
         }
@@ -269,13 +294,7 @@ object BtsGeoUtils {
         if (normalized.isBlank()) return null
 
         // 1. DMS: 49°20'36.18"N 16°24'34.73"E (also allows N/E before or after, decimal comma or dot)
-        val dmsRegex = Regex(
-            """([NS])?\s*(\d{1,2})\s*[°]\s*(\d{1,2})\s*[']\s*(\d{1,2}(?:[.,]\d+)?)\s*["]?\s*([NS])?""" +
-                """[\s,;/]+""" +
-                """([EW])?\s*(\d{1,2})\s*[°]\s*(\d{1,2})\s*[']\s*(\d{1,2}(?:[.,]\d+)?)\s*["]?\s*([EW])?""",
-            RegexOption.IGNORE_CASE
-        )
-        dmsRegex.find(normalized)?.let { m ->
+        DMS_REGEX.find(normalized)?.let { m ->
             val nsHem = (m.groupValues[1].ifBlank { m.groupValues[5] }).uppercase(Locale.ROOT)
             val ewHem = (m.groupValues[6].ifBlank { m.groupValues[10] }).uppercase(Locale.ROOT)
             val latDeg = m.groupValues[2].toDoubleOrNull() ?: return null
@@ -293,13 +312,7 @@ object BtsGeoUtils {
         }
 
         // 2. DM: 49°20.603'N 16°24.579'E
-        val dmRegex = Regex(
-            """([NS])?\s*(\d{1,2})\s*[°]\s*(\d{1,2}(?:[.,]\d+)?)\s*[']?\s*([NS])?""" +
-                """[\s,;/]+""" +
-                """([EW])?\s*(\d{1,2})\s*[°]\s*(\d{1,2}(?:[.,]\d+)?)\s*[']?\s*([EW])?""",
-            RegexOption.IGNORE_CASE
-        )
-        dmRegex.find(normalized)?.let { m ->
+        DM_REGEX.find(normalized)?.let { m ->
             val nsHem = (m.groupValues[1].ifBlank { m.groupValues[4] }).uppercase(Locale.ROOT)
             val ewHem = (m.groupValues[5].ifBlank { m.groupValues[8] }).uppercase(Locale.ROOT)
             val latDeg = m.groupValues[2].toDoubleOrNull() ?: return null
@@ -315,8 +328,7 @@ object BtsGeoUtils {
         }
 
         // 3. Decimal: "49.34338, 16.40965" or "49.34338N 16.40965E"
-        val decRegex = Regex("""(\d{2}[.,]\d{3,8})\s*[°]?\s*[NS]?[\s,;/]+(\d{2}[.,]\d{3,8})\s*[°]?\s*[EW]?""", RegexOption.IGNORE_CASE)
-        decRegex.find(normalized)?.let { m ->
+        DEC_REGEX.find(normalized)?.let { m ->
             val lat = m.groupValues[1].replace(',', '.').toDoubleOrNull()
             val lon = m.groupValues[2].replace(',', '.').toDoubleOrNull()
             if (isValidCzechCoord(lat, lon)) return lat!! to lon!!
@@ -326,8 +338,10 @@ object BtsGeoUtils {
     }
 
     fun bandToApproxFreqMhz(bandRaw: String): Double? {
-        val digits = bandRaw.filter { it.isDigit() }
-        return when (digits) {
+        val freqMatch = BAND_FREQ_REGEX.find(bandRaw)?.groupValues?.get(1)
+        val bandMatch = BAND_NUM_REGEX.find(bandRaw)?.groupValues?.get(1)
+        val key = freqMatch ?: bandMatch ?: bandRaw.filter { it.isDigit() }
+        return when (key) {
             "700", "28" -> 768.0
             "800", "20" -> 806.0
             "900", "8" -> 945.0
@@ -337,7 +351,7 @@ object BtsGeoUtils {
             "2600", "7", "38" -> 2655.0
             "3500", "78", "42" -> 3550.0
             "3700", "77", "43" -> 3700.0
-            else -> digits.toDoubleOrNull()?.takeIf { it in 400.0..6000.0 }
+            else -> key.toDoubleOrNull()?.takeIf { it in 400.0..6000.0 }
         }
     }
 }

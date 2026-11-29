@@ -11,7 +11,7 @@ class DemoSimulationEngine {
     private var centerLat = 49.2266
     private var centerLon = 16.5746
 
-    fun nextSimulationStep(taMultiplierMode: Int = 2): Triple<GnssState, CellularState, EnvironmentState> {
+    fun nextSimulationStep(taMultiplierMode: Int = 1): Triple<GnssState, CellularState, EnvironmentState> {
         tick++
         val angle = (tick * 2.5) * (Math.PI / 180.0)
         val radius = 0.0035 + 0.001 * sin(tick * 0.05)

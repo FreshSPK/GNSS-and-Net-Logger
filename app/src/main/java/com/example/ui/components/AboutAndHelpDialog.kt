@@ -99,7 +99,7 @@ fun AboutAndHelpDialog(
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = "Release v1.8",
+                                    text = "Release v1.9",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = EmeraldSignal
@@ -355,7 +355,7 @@ fun AboutAndHelpDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Release v1.8 New Features Box
+                // Release v1.9 New Features Box
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
@@ -364,7 +364,7 @@ fun AboutAndHelpDialog(
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(
-                            text = if (isCs) "✨ Novinky verze 1.8 (Release v1.8)" else "✨ What's New in Release v1.8",
+                            text = if (isCs) "✨ Novinky verze 1.9 (Release v1.9)" else "✨ What's New in Release v1.9",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = CyanTertiary
@@ -372,15 +372,13 @@ fun AboutAndHelpDialog(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isCs) {
-                                "• Přesná lokalizace BTS (ČÚZK RÚIAN + OSM Overpass + BeaconDB): adresy s ulicí překládá ČÚZK RÚIAN (~2–10 m); mimoměstské stožáry (TV převaděč, rozhledna, vodojem) nově hledá fyzicky přes OSM Overpass (OSM_MAST) bez falešného ukládání středu obce. Hrubé centroidy (OpenCelliD/BeaconDB) automaticky rozšiřují toleranci TA na ±4 500 m.\n" +
-                                "• Rozšířený import & nástroje BTS: podpora .ntm (vč. čárkových NetMonster exportů), .clf, .kml, .gpx, .geojson, CellMapper a .zip, rychlé vkládání DMS souřadnic z GSMweb Mapy (Loc: ...) a sdílení polohy s MOCN partnerem (TM ↔ O2).\n" +
-                                "• Nová mapová vrstva „Přesnost“ (L1+L5): vykresluje horizontální přesnost GNSS (≤ 2 m zeleně až > 25 m červeně) včetně živé kružnice nejistoty CEP68 a opticky rozprostře překryté MOCN stožáry.\n" +
-                                "• Základ z v1.7 & v1.6: komplexní štít Podvody (fúze gyro/mag/krokoměru, ΔNMEA, ADR, 3× čas UTC, FSPL strop, Dual-SIM, Simulátor útoků) a vektorový PDF manuál"
+                                "• Přesnější RF/GNSS fyzika a detekce spoofingu (S1–S21): skórování 2G IMSI Catcherů proti husté DB BTS, fyzikální strop TA vs. RSRP (výchozí 1× = 78,12 m) a FSPL pro přesné stožáry, 3D projekce gyra vs. GNSS kurz, opravená výška MSL (N odečteno), NMEA vs. Location v jedné epoše (≤ 150 ms), medián 3 SNTP serverů, dynamický práh rušení podle šířky pásma i ochrana soukromí (online dotazy BTS volitelné).\n" +
+                                "• Stabilita, Dual-SIM & výdrž baterie (T1–T16): Room DB v8 se zálohou před migrací a dávkovým zápisem, přesná Dual-SIM registrace bez falešného obsazování sousedem, konfigurovatelná délka NR gNB ID per PLMN, streamovaný export bez OOM i s CSV ochranou, úsporný ping po mobilní síti.\n" +
+                                "• Terénní UI/UX & Režim „Jízda“ (U1–U12): 6 velkých dlaždic (≥ 28 sp) s rychlými značkami, vysoký kontrast a škálování písma 100–150 %, zjednodušení trasy na mapě a shlukování BTS pod zoom 12, stav „Nelze vyhodnotit“ (NOT_EVALUATED) a potvrzení mazání s Undo."
                             } else {
-                                "• Precision BTS Geolocation (CUZK RUIAN + OSM Overpass + BeaconDB): resolves Czech street addresses via CUZK RUIAN (~2–10 m) and rural masts physically via OSM Overpass (OSM_MAST) without storing misleading town-center pins. Coarse centroids widen TA tolerance to ±4,500 m to prevent false alarms.\n" +
-                                "• Expanded BTS Importer & Editor: supports NetMonster .ntm (including comma exports), .clf, .kml, .gpx, .geojson, CellMapper & .zip, smart DMS coordinate pasting (Loc: ...), GSMweb Map shortcut, and MOCN partner sharing (TM ↔ O2).\n" +
-                                "• New Map 'Accuracy' Layer (L1+L5): visualizes GNSS horizontal accuracy (≤ 2 m green to > 25 m red) with live CEP68 circle and fans overlapping MOCN pins.\n" +
-                                "• Full v1.7 / v1.6 Foundation: Spoofing & Jamming Shield (Gyro/Mag/Step sensor fusion, ΔNMEA, ADR phase, 3-clock UTC audit, FSPL ceiling, Dual-SIM check) and vector PDF manual"
+                                "• Upgraded RF/GNSS Physics & Anti-Spoofing (S1–S21): dense-DB scoring for 2G IMSI catchers, physical TA vs. RSRP ceiling (1× = 78.12 m default) & exact-pin FSPL validation, 3D gravity-projected yaw vs. GNSS course, corrected MSL altitude (minus geoid), epoch-aligned NMEA checks (≤ 150 ms), 3-server median SNTP validation, bandwidth-aware jamming threshold, and opt-in online BTS lookups.\n" +
+                                "• Stability, Dual-SIM & Battery Life (T1–T16): Room v8 with pre-migration backup & batched writes, strict Dual-SIM registration checks, per-PLMN NR gNB ID bit lengths, streaming exports with CSV-injection guard, and cellular-bound configurable ping.\n" +
+                                "• Field UX & Driving Mode (U1–U12): 6 large tiles (≥ 28 sp) + quick waypoint chips, High Contrast & 100–150% font scale, Douglas-Peucker route simplification & zoom < 12 BTS clustering, NOT_EVALUATED security checks, and delete confirmation with Undo."
                             },
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextPrimaryDark
@@ -447,9 +445,9 @@ fun AboutAndHelpDialog(
                 HelpSection(
                     title = if (isCs) "6. Podvody (Detekce spoofingu, rušení & času)" else "6. Spoofing (Anti-Spoofing, Jamming & Clocks)",
                     body = if (isCs) {
-                        "Bezpečnostní štít pro GNSS a mobilní sítě: porovnává čas GNSS/NITZ/NTP, hlídá fyziku TA vs. RSRP a polohu BTS, odhaluje širokopásmové rušení (RSSI−RSRP, AGC), inverzi elevace C/N0, kolaps Dopplera, fúzi s IMU/barometrem i 2G IMSI Catchery."
+                        "Bezpečnostní štít pro GNSS a mobilní sítě: porovnává čas GNSS/OS/NITZ/NTP, hlídá fyziku TA vs. RSRP a polohu BTS, odhaluje širokopásmové rušení (RSSI−RSRP, AGC), inverzi elevace C/N0, kolaps Dopplera, fúzi s IMU/barometrem i 2G IMSI Catchery."
                     } else {
-                        "GNSS & cellular security shield: audits GNSS/NITZ/NTP clocks, validates TA vs. RSRP path-loss and BTS location, detects wideband RF/AGC jamming, C/N0 elevation inversion, Doppler collapse, IMU/barometer mismatches, and 2G IMSI Catchers."
+                        "GNSS & cellular security shield: audits GNSS/OS/NITZ/NTP clocks, validates TA vs. RSRP path-loss and BTS location, detects wideband RF/AGC jamming, C/N0 elevation inversion, Doppler collapse, IMU/barometer mismatches, and 2G IMSI Catchers."
                     }
                 )
 

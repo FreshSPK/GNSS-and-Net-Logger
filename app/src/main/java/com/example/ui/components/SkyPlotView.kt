@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -62,13 +63,13 @@ fun SkyPlotView(
         satellites
             .groupBy { "${it.constellationType}_${it.svid}" }
             .map { (key, group) ->
-                val first = group.first()
+                val ref = group.firstOrNull { it.elevationDegrees > 0f } ?: group.first()
                 GroupedSkySat(
                     key = key,
-                    svid = first.svid,
-                    constellationName = first.constellationName,
-                    elevationDegrees = first.elevationDegrees,
-                    azimuthDegrees = first.azimuthDegrees,
+                    svid = ref.svid,
+                    constellationName = ref.constellationName,
+                    elevationDegrees = ref.elevationDegrees,
+                    azimuthDegrees = ref.azimuthDegrees,
                     cn0DbHz = group.maxOf { it.cn0DbHz },
                     usedInFix = group.any { it.usedInFix },
                     isDualFreq = group.any {
@@ -181,17 +182,19 @@ fun SkyPlotView(
                     .background(DarkSlate700.copy(alpha = 0.35f), RoundedCornerShape(118.dp)),
                 contentAlignment = Alignment.Center
             ) {
+                val currentGrouped by rememberUpdatedState(groupedSatellites)
+                val hitRadiusPx = with(LocalDensity.current) { 24.dp.toPx() }
                 Canvas(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(groupedSatellites) {
+                        .pointerInput(Unit) {
                             detectTapGestures { tapOffset ->
                                 val cx = size.width / 2f
                                 val cy = size.height / 2f
                                 val r = (size.width / 2f) * 0.9f
                                 var nearest: GroupedSkySat? = null
-                                var nearestDist = 42f
-                                groupedSatellites.forEach { sat ->
+                                var nearestDist = hitRadiusPx
+                                currentGrouped.forEach { sat ->
                                     val elRad = (90f - sat.elevationDegrees.coerceIn(0f, 90f)) / 90f
                                     val satDist = r * elRad
                                     val azRad = Math.toRadians((sat.azimuthDegrees - 90.0)).toFloat()

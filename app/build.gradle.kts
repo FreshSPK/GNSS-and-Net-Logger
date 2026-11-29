@@ -12,8 +12,8 @@ android {
     applicationId = "com.aistudio.signallogger.jkfekt"
     minSdk = 26
     targetSdk = 35
-    versionCode = 15
-    versionName = "1.8"
+    versionCode = 16
+    versionName = "1.9"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -101,4 +101,8 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
+}
+
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
 }

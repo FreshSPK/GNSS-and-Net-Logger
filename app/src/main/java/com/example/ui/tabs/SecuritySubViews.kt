@@ -1,5 +1,6 @@
 package com.example.ui.tabs
 
+import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -22,6 +23,9 @@ import com.example.bts.BtsGeoUtils
 import com.example.model.*
 import com.example.ui.theme.*
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
@@ -32,9 +36,9 @@ fun TimeForensicsSubView(
     isCs: Boolean,
     onSyncNtpNow: () -> Unit
 ) {
-    val timeFmt = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
+    val utcFmt = remember { DateTimeFormatter.ofPattern("HH:mm:ss.SSS").withZone(ZoneOffset.UTC) }
     val formatMs: (Long?) -> String = { ms ->
-        if (ms != null && ms > 0L) timeFmt.format(Date(ms)) else "—"
+        if (ms != null && ms > 0L) utcFmt.format(Instant.ofEpochMilli(ms)) else "—"
     }
 
     Card(
@@ -68,7 +72,7 @@ fun TimeForensicsSubView(
                             color = CyanTertiary
                         )
                         Text(
-                            text = if (isCs) "GNSS satelity vs. Mobilní síť (NITZ) vs. Internet NTP" else "GNSS satellites vs. Cellular NITZ vs. Internet NTP",
+                            text = if (isCs) "GNSS satelity vs. OS/NITZ vs. Internet NTP" else "GNSS satellites vs. OS/NITZ vs. Internet NTP",
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
                             color = TextSecondaryDark
                         )
@@ -100,7 +104,7 @@ fun TimeForensicsSubView(
                     }
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (isCs) "Sync NTP" else "Sync NTP",
+                        text = "Sync NTP",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = DarkSlate900
@@ -110,15 +114,20 @@ fun TimeForensicsSubView(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            val ntpAgeSec = timeDiag.lastNtpSyncEpochMs?.let { syncMs ->
+            val ntpAgeSec = timeDiag.lastNtpSyncElapsedMs?.let { syncEl ->
+                ((SystemClock.elapsedRealtime() - syncEl) / 1000L).coerceAtLeast(0L)
+            } ?: timeDiag.lastNtpSyncEpochMs?.let { syncMs ->
                 ((timeDiag.systemTimeMs - syncMs) / 1000L).coerceAtLeast(0L)
             }
             ClockSourceRow(
-                label = if (isCs) "1. Internet NTP (${timeDiag.ntpServer})" else "1. Internet NTP (${timeDiag.ntpServer})",
+                label = "1. Internet NTP (${timeDiag.ntpServer})",
                 timeText = formatMs(timeDiag.ntpTimeMs),
                 subText = when {
                     timeDiag.ntpRttMs != null -> buildString {
                         append("Stratum ${timeDiag.ntpStratum ?: "?"} • RTT ${timeDiag.ntpRttMs} ms")
+                        if (timeDiag.ntpValidServersCount > 0) {
+                            append(" (${timeDiag.ntpValidServersCount}/3)")
+                        }
                         if (ntpAgeSec != null) {
                             append(if (isCs) " • dotaz před ${ntpAgeSec}s (auto 60s)" else " • polled ${ntpAgeSec}s ago (auto 60s)")
                         }
@@ -132,7 +141,7 @@ fun TimeForensicsSubView(
             Spacer(modifier = Modifier.height(8.dp))
 
             ClockSourceRow(
-                label = if (isCs) "2. Mobilní síť / Systém (NITZ)" else "2. Mobile Network / System (NITZ)",
+                label = if (isCs) "2. Mobilní síť / Systém (OS/NITZ)" else "2. Mobile Network / System (OS/NITZ)",
                 timeText = formatMs(timeDiag.systemTimeMs),
                 subText = if (isCs) {
                     "OS / NITZ ze sítě (operátor posílá při Attach / změně TA)"
@@ -182,14 +191,14 @@ fun TimeForensicsSubView(
                 )
                 DeltaTile(
                     modifier = Modifier.weight(1f),
-                    title = "NITZ − NTP",
+                    title = "OS/NITZ − NTP",
                     deltaMs = timeDiag.systemMinusNtpMs,
                     warnThresholdMs = 3500L,
                     critThresholdMs = 8000L
                 )
                 DeltaTile(
                     modifier = Modifier.weight(1f),
-                    title = "GNSS − NITZ",
+                    title = "GNSS − OS/NITZ",
                     deltaMs = timeDiag.gnssMinusSystemMs,
                     warnThresholdMs = 2500L,
                     critThresholdMs = 6000L
@@ -198,9 +207,9 @@ fun TimeForensicsSubView(
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = if (isCs) {
-                    "Limity (zelená): GNSS−NTP ≤ 2 000 ms • NITZ−NTP ≤ 3 500 ms (krok NITZ) • GNSS−NITZ ≤ 2 500 ms"
+                    "Limity (zelená): GNSS−NTP ≤ 2 000 ms • OS/NITZ−NTP ≤ 3 500 ms • GNSS−OS/NITZ ≤ 2 500 ms"
                 } else {
-                    "Green limits: GNSS−NTP ≤ 2,000 ms • NITZ−NTP ≤ 3,500 ms (NITZ step) • GNSS−NITZ ≤ 2,500 ms"
+                    "Green limits: GNSS−NTP ≤ 2,000 ms • OS/NITZ−NTP ≤ 3,500 ms • GNSS−OS/NITZ ≤ 2,500 ms"
                 },
                 fontSize = 9.sp,
                 color = TextSecondaryDark
@@ -208,9 +217,9 @@ fun TimeForensicsSubView(
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = if (isCs) {
-                    "NTP se dotazuje přes UDP:123 (auto každých 60 s) a mezi dotazy běží nad elapsedRealtime() bez změny hodin OS. NITZ síť vysílá jen při událostech (Attach/TA/změna 4G↔5G) s krokem 1 s."
+                    "NTP se dotazuje přes UDP:123 (auto každých 60 s) a mezi dotazy běží nad elapsedRealtime() bez změny hodin OS. OS/NITZ síť vysílá při Attach/TA/změně 4G↔5G s krokem 1 s."
                 } else {
-                    "NTP queries UDP:123 every 60s and propagates via monotonic elapsedRealtime() without altering OS time. Carrier NITZ updates on Attach/TA/RAT events at 1s steps."
+                    "NTP queries UDP:123 every 60s and propagates via monotonic elapsedRealtime() without altering OS time. Carrier OS/NITZ updates on Attach/TA/RAT events at 1s steps."
                 },
                 fontSize = 9.sp,
                 lineHeight = 12.sp,
@@ -375,7 +384,7 @@ private fun SimPhysicsCard(
     val hasIssue = sim.taAnomaly || sim.powerVsTaAnomalyType != null || sim.widebandJammingDetected ||
         sim.is2gDowngrade || sim.isIsolatedNoNeighbors || sim.dbMismatch || sim.pingLossWithStrongRf ||
         sim.suspiciousCellOrBwIssue != null || sim.cqiPoorWithStrongRf || sim.stationaryTaDrop ||
-        ((sim.fsplExcessDb ?: -99) > 12)
+        sim.tacChangesCount >= 3 || ((sim.fsplExcessDb ?: -99) > 12)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
@@ -456,11 +465,13 @@ private fun SimPhysicsCard(
             // 3. Wideband Jamming (RSSI - RSRP)
             PhysicsMetricRow(
                 label = if (isCs) "Širokopásmový rozdíl (RSSI − RSRP)" else "Wideband Noise Gap (RSSI − RSRP)",
-                value = sim.rssiMinusRsrpGapDb?.let { "$it dB (práh 38 dB)" } ?: "—",
+                value = sim.rssiMinusRsrpGapDb?.let {
+                    if (isCs) "$it dB (práh dle RB)" else "$it dB (RB limit)"
+                } ?: "—",
                 valueColor = if (sim.widebandJammingDetected) RoseCritical else EmeraldSignal
             )
             PhysicsMetricRow(
-                label = "SINR / TAC změny (2 min)",
+                label = if (isCs) "SINR / TAC změny (2 min)" else "SINR / TAC shifts (2 min)",
                 value = "${sim.sinrDb?.let { String.format(Locale.US, "%.1f dB", it) } ?: "—"} / ${sim.tacChangesCount}×",
                 valueColor = if ((sim.sinrDb ?: 10f) < -3f || sim.tacChangesCount >= 3) AmberWarning else TextPrimaryDark
             )
@@ -472,8 +483,12 @@ private fun SimPhysicsCard(
                 valueColor = if ((sim.fsplExcessDb ?: -99) > 12) RoseCritical else EmeraldSignal
             )
             PhysicsMetricRow(
-                label = if (isCs) "Test ID / SDR BW / CQI" else "Test ID / SDR BW / CQI",
-                value = sim.suspiciousCellOrBwIssue ?: (if (sim.cqiPoorWithStrongRf) "Low CQI @ Strong RSRP" else "OK"),
+                label = "Test ID / SDR BW / CQI",
+                value = sim.suspiciousCellOrBwIssue ?: (
+                    if (sim.cqiPoorWithStrongRf) {
+                        if (isCs) "Nízké CQI @ silný RSRP" else "Low CQI @ Strong RSRP"
+                    } else "OK"
+                    ),
                 valueColor = if (sim.suspiciousCellOrBwIssue != null || sim.cqiPoorWithStrongRf) RoseCritical else EmeraldSignal
             )
             PhysicsMetricRow(
@@ -543,7 +558,7 @@ private fun GnssPhysicsCard(m: GnssSecurityMetrics, isCs: Boolean) {
             )
             PhysicsMetricRow(
                 label = if (isCs) "Nosná ADR / Opačný Doppler" else "Carrier ADR / Opp. Doppler",
-                value = "${m.adrValidRatioPct?.let { "${it.toInt()}%" } ?: "—"} / ${m.dopplerElevMismatchCount}×${if (m.frozenConstellation) " FROZEN" else ""}",
+                value = "${m.adrValidRatioPct?.let { "${it.toInt()}%" } ?: "—"} / ${m.dopplerElevMismatchCount}×${if (m.frozenConstellation) (if (isCs) " ZAMRZLÉ" else " FROZEN") else ""}",
                 valueColor = if (m.frozenConstellation || m.dopplerElevMismatchCount >= 3 || (m.cn0TakeoverJumpDb ?: 0f) >= 9f) RoseCritical else CyanTertiary
             )
             PhysicsMetricRow(
@@ -663,7 +678,13 @@ fun IncidentTimelineSubView(
             }
         } else {
             incidents.forEach { inc ->
-                val sevColor = if (inc.severity == ThreatSeverity.CRITICAL) RoseCritical else AmberWarning
+                val sevColor = when (inc.severity) {
+                    ThreatSeverity.CRITICAL -> RoseCritical
+                    ThreatSeverity.WARNING -> AmberWarning
+                    ThreatSeverity.INFO -> CyanTertiary
+                    ThreatSeverity.OK -> EmeraldSignal
+                    ThreatSeverity.NOT_EVALUATED -> TextSecondaryDark
+                }
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),

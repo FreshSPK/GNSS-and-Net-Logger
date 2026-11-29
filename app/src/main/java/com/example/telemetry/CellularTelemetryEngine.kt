@@ -2,6 +2,9 @@ package com.example.telemetry
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
 import android.telephony.*
@@ -14,9 +17,9 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
 class CellularTelemetryEngine(
@@ -25,6 +28,7 @@ class CellularTelemetryEngine(
 ) {
     private val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
     private val subscriptionManager = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as? SubscriptionManager
+    private val connectivityManager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
 
     private val _cellularState = MutableStateFlow(CellularState())
     val cellularState: StateFlow<CellularState> = _cellularState.asStateFlow()
@@ -36,12 +40,23 @@ class CellularTelemetryEngine(
     @Volatile
     private var pingEnabled = true
     @Volatile
-    private var taMultiplierMode = 2
+    private var pingIntervalMs = 10_000L
+    @Volatile
+    private var uiInForeground = true
+    @Volatile
+    private var isLoggingActive = false
+    @Volatile
+    private var taMultiplierMode = 1
+    @Volatile
+    private var nrGnbIdLenByPlmn: Map<String, Int> = emptyMap()
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val rfDispatcher = Dispatchers.IO.limitedParallelism(1)
     @Volatile
     private var lastReadMs = 0L
+    private val lastCellUpdateReqMsBySubKey = ConcurrentHashMap<Int, Long>()
+    private val latestProvidedCellsBySubKey = ConcurrentHashMap<Int, Pair<Long, List<CellInfo>>>()
+    private var subsChangedListener: SubscriptionManager.OnSubscriptionsChangedListener? = null
 
     private data class ActiveCarrierChannel(
         val networkType: Int,
@@ -67,12 +82,34 @@ class CellularTelemetryEngine(
     fun setPingEnabled(enabled: Boolean) {
         if (pingEnabled == enabled) return
         pingEnabled = enabled
-        if (enabled && isRunning && pingJob?.isActive != true) {
+        reconcilePingJob()
+    }
+
+    fun setPingIntervalMs(intervalMs: Long) {
+        val clamped = intervalMs.coerceIn(2500L, 60_000L)
+        if (pingIntervalMs == clamped) return
+        pingIntervalMs = clamped
+        if (pingJob?.isActive == true) {
             startPingMonitor()
-        } else if (!enabled) {
+        }
+    }
+
+    fun setActivityContext(isUiForeground: Boolean, isLogging: Boolean) {
+        uiInForeground = isUiForeground
+        isLoggingActive = isLogging
+        reconcilePingJob()
+    }
+
+    private fun reconcilePingJob() {
+        val shouldPing = isRunning && pingEnabled && (uiInForeground || isLoggingActive)
+        if (shouldPing && pingJob?.isActive != true) {
+            startPingMonitor()
+        } else if (!shouldPing) {
             pingJob?.cancel()
             pingJob = null
-            _cellularState.value = _cellularState.value.copy(pingRttMs = null, pingPacketLoss = false)
+            if (!pingEnabled) {
+                _cellularState.update { it.copy(pingRttMs = null, pingPacketLoss = false) }
+            }
         }
     }
 
@@ -80,13 +117,16 @@ class CellularTelemetryEngine(
         taMultiplierMode = mode
     }
 
+    fun setNrGnbIdLenByPlmn(lengths: Map<String, Int>) {
+        nrGnbIdLenByPlmn = lengths
+    }
+
     fun start() {
         if (isRunning) return
         isRunning = true
-        if (pingEnabled) {
-            startPingMonitor()
-        }
+        reconcilePingJob()
         registerTelephonyListeners()
+        registerSubscriptionsListener()
         startCellScanning()
     }
 
@@ -96,33 +136,97 @@ class CellularTelemetryEngine(
         pingJob = null
         scanJob?.cancel()
         scanJob = null
+        unregisterSubscriptionsListener()
         unregisterTelephonyListeners()
+    }
+
+    private fun registerSubscriptionsListener() {
+        if (subsChangedListener != null) return
+        val listener = object : SubscriptionManager.OnSubscriptionsChangedListener() {
+            override fun onSubscriptionsChanged() {
+                if (isRunning) {
+                    registerTelephonyListeners()
+                    scheduleRead(providedCells = null, force = true)
+                }
+            }
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                subscriptionManager?.addOnSubscriptionsChangedListener(context.mainExecutor, listener)
+            } else {
+                @Suppress("DEPRECATION")
+                subscriptionManager?.addOnSubscriptionsChangedListener(listener)
+            }
+            subsChangedListener = listener
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterSubscriptionsListener() {
+        val listener = subsChangedListener ?: return
+        subsChangedListener = null
+        try {
+            subscriptionManager?.removeOnSubscriptionsChangedListener(listener)
+        } catch (_: Exception) {}
     }
 
     private fun startPingMonitor() {
         pingJob?.cancel()
         pingJob = scope.launch(Dispatchers.IO) {
-            while (isActive && isRunning && pingEnabled) {
+            while (isActive && isRunning && pingEnabled && (uiInForeground || isLoggingActive)) {
                 val pingResult = measureSocketPing(byteArrayOf(8, 8, 8, 8), 53, 2000)
-                _cellularState.value = _cellularState.value.copy(
-                    pingRttMs = pingResult.first,
-                    pingPacketLoss = pingResult.second
-                )
-                delay(2500)
+                _cellularState.update {
+                    it.copy(
+                        pingRttMs = pingResult.first,
+                        pingPacketLoss = pingResult.second
+                    )
+                }
+                delay(pingIntervalMs.coerceIn(2500L, 60_000L))
             }
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun findCellularNetwork(): Network? {
+        val cm = connectivityManager ?: return null
+        return try {
+            val active = cm.activeNetwork
+            val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+            if (active != null && activeCaps != null &&
+                activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                return active
+            }
+            val nets = cm.allNetworks
+            var fallback: Network? = null
+            for (net in nets) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                ) {
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                        return net
+                    }
+                    if (fallback == null) fallback = net
+                }
+            }
+            fallback
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun measureSocketPing(ipBytes: ByteArray, port: Int, timeoutMs: Int): Pair<Long?, Boolean> {
+        val cellNet = findCellularNetwork() ?: return Pair(null, false)
         return try {
             val addr = InetAddress.getByAddress(ipBytes)
             val startTime = SystemClock.elapsedRealtime()
-            Socket().use { socket ->
+            cellNet.socketFactory.createSocket().use { socket ->
                 socket.connect(InetSocketAddress(addr, port), timeoutMs)
             }
             val rtt = SystemClock.elapsedRealtime() - startTime
             Pair(rtt, false)
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             Pair(null, true)
         }
     }
@@ -169,7 +273,9 @@ class CellularTelemetryEngine(
                     TelephonyCallback.CellInfoListener,
                     TelephonyCallback.SignalStrengthsListener {
                     override fun onCellInfoChanged(cellInfo: MutableList<CellInfo>) {
-                        scheduleRead(cellInfo, force = false)
+                        val snap = cellInfo.toList()
+                        latestProvidedCellsBySubKey[subKey] = SystemClock.elapsedRealtime() to snap
+                        scheduleRead(snap, force = false)
                     }
 
                     override fun onSignalStrengthsChanged(signalStrength: SignalStrength) {
@@ -236,7 +342,11 @@ class CellularTelemetryEngine(
                 val listener = object : PhoneStateListener() {
                     @Deprecated("Deprecated in Java")
                     override fun onCellInfoChanged(cellInfo: MutableList<CellInfo>?) {
-                        scheduleRead(cellInfo, force = false)
+                        val snap = cellInfo?.toList()
+                        if (snap != null) {
+                            latestProvidedCellsBySubKey[subKey] = SystemClock.elapsedRealtime() to snap
+                        }
+                        scheduleRead(snap, force = false)
                     }
 
                     @Deprecated("Deprecated in Java")
@@ -272,46 +382,92 @@ class CellularTelemetryEngine(
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun unregisterTelephonyListeners() {
-        for ((_, entry) in callbacksBySubId) {
-            val targetTm = entry.first
-            for (cb in entry.second) {
+        for ((_, pair) in callbacksBySubId) {
+            val (targetTm, list) = pair
+            for (cb in list) {
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cb is TelephonyCallback) {
                         targetTm.unregisterTelephonyCallback(cb)
                     } else if (cb is PhoneStateListener) {
-                        @Suppress("DEPRECATION")
                         targetTm.listen(cb, PhoneStateListener.LISTEN_NONE)
                     }
                 } catch (_: Exception) {
-                    // Safe catch
+                    // Safe unregister
                 }
             }
         }
         callbacksBySubId.clear()
-        overrideNetworkTypeBySubId.clear()
-        activeCarrierChannelsBySubId.clear()
-        lastMultiCarrierCacheBySubId.clear()
+        latestProvidedCellsBySubKey.clear()
+        lastCellUpdateReqMsBySubKey.clear()
     }
 
     private fun startCellScanning() {
         scanJob?.cancel()
         scanJob = scope.launch(rfDispatcher) {
             while (isActive && isRunning) {
-                registerTelephonyListeners()
                 triggerFreshCellUpdate()
                 readCellularTelemetry(providedCells = null, force = true)
-                delay(1000)
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun triggerFreshCellUpdate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val tm = telephonyManager ?: return
+        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        val hasPhoneState = ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.READ_PHONE_STATE
+        ) == PackageManager.PERMISSION_GRANTED
+
+        val targets = mutableListOf<Pair<Int, TelephonyManager>>(-1 to tm)
+        if (hasPhoneState) {
+            val subInfos = try {
+                subscriptionManager?.activeSubscriptionInfoList ?: emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
+            for (sub in subInfos) {
+                try {
+                    targets.add(sub.subscriptionId to tm.createForSubscriptionId(sub.subscriptionId))
+                } catch (_: Exception) {
+                    // Safe sub manager lookup
+                }
+            }
+        }
+
+        for ((subKey, targetTm) in targets) {
+            val lastReq = lastCellUpdateReqMsBySubKey[subKey] ?: 0L
+            if (now - lastReq < 3000L) continue
+            lastCellUpdateReqMsBySubKey[subKey] = now
+            try {
+                targetTm.requestCellInfoUpdate(context.mainExecutor, object : TelephonyManager.CellInfoCallback() {
+                    override fun onCellInfo(cellInfo: MutableList<CellInfo>) {
+                        val snap = cellInfo.toList()
+                        latestProvidedCellsBySubKey[subKey] = SystemClock.elapsedRealtime() to snap
+                        scheduleRead(providedCells = if (subKey == -1) snap else null, force = false)
+                    }
+
+                    override fun onError(errorCode: Int, detail: Throwable?) {
+                        // Fallback handled by regular scan
+                    }
+                })
+            } catch (_: Exception) {
+                // Safe catch
             }
         }
     }
 
     private fun scheduleRead(providedCells: List<CellInfo>? = null, force: Boolean = false) {
         if (!isRunning) return
-        val nowMs = SystemClock.elapsedRealtime()
-        if (!force && nowMs - lastReadMs < 450L) return
         scope.launch(rfDispatcher) {
-            readCellularTelemetry(providedCells, force)
+            readCellularTelemetry(providedCells = providedCells, force = force)
         }
     }
 
@@ -321,57 +477,25 @@ class CellularTelemetryEngine(
         scheduleRead(providedCells = null, force = true)
     }
 
-    private fun triggerFreshCellUpdate() {
-        val tm = telephonyManager ?: return
-        if (ContextCompat.checkSelfPermission(context, android.Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            return
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val hasPhoneState = ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
-            val subInfos = if (hasPhoneState) {
-                try {
-                    subscriptionManager?.activeSubscriptionInfoList ?: emptyList()
-                } catch (e: Exception) {
-                    emptyList()
-                }
-            } else emptyList()
-
-            val managersToPoll = mutableListOf(tm)
-            for (sub in subInfos) {
-                try {
-                    val subTm = tm.createForSubscriptionId(sub.subscriptionId)
-                    managersToPoll.add(subTm)
-                } catch (e: Exception) {
-                    // Safe catch
-                }
-            }
-
-            for (mgr in managersToPoll) {
-                try {
-                    mgr.requestCellInfoUpdate(context.mainExecutor, object : TelephonyManager.CellInfoCallback() {
-                        override fun onCellInfo(cellInfo: MutableList<CellInfo>) {
-                            scheduleRead(cellInfo, force = false)
-                        }
-                    })
-                } catch (e: Exception) {
-                    // Device driver may throttle requestCellInfoUpdate
-                }
-            }
-        }
-    }
-
     fun resetState() {
+        latestProvidedCellsBySubKey.clear()
+        lastCellUpdateReqMsBySubKey.clear()
+        overrideNetworkTypeBySubId.clear()
+        activeCarrierChannelsBySubId.clear()
+        lastMultiCarrierCacheBySubId.clear()
         _cellularState.value = CellularState()
     }
 
-    fun updateDemoData(sim1: SimCellInfo, sim2: SimCellInfo, pingMs: Long?) {
-        _cellularState.value = _cellularState.value.copy(
-            sim1 = sim1,
-            sim2 = sim2,
-            pingRttMs = pingMs,
-            pingPacketLoss = pingMs == null
-        )
+    fun updateDemoData(sim1: SimCellInfo, sim2: SimCellInfo, pingRttMs: Long?) {
+        _cellularState.update {
+            it.copy(
+                sim1 = sim1,
+                sim2 = sim2,
+                pingRttMs = pingRttMs,
+                pingPacketLoss = false,
+                lastUpdateEpochMs = System.currentTimeMillis()
+            )
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -388,28 +512,31 @@ class CellularTelemetryEngine(
         lastReadMs = nowMs
 
         try {
-            val allCellInfo = providedCells ?: tm.allCellInfo ?: emptyList()
+            val nowRead = SystemClock.elapsedRealtime()
+            val freshDefaultCells = providedCells
+                ?: latestProvidedCellsBySubKey[-1]?.takeIf { nowRead - it.first <= 2500L }?.second
+            val allCellInfo = freshDefaultCells ?: tm.allCellInfo ?: emptyList()
 
             // Subscriptions detection
             val hasPhoneState = ContextCompat.checkSelfPermission(context, android.Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
             val subInfos = if (hasPhoneState) {
                 try {
                     subscriptionManager?.activeSubscriptionInfoList ?: emptyList()
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     emptyList()
                 }
             } else emptyList()
 
             val defaultDataSubId = try {
                 SubscriptionManager.getDefaultDataSubscriptionId()
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 -1
             }
 
             val activeDataSubId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 try {
                     SubscriptionManager.getActiveDataSubscriptionId()
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     -1
                 }
             } else -1
@@ -424,33 +551,45 @@ class CellularTelemetryEngine(
                 val sub1Tm = sub1?.let { tm.createForSubscriptionId(it.subscriptionId) }
                 val sub2Tm = sub2?.let { tm.createForSubscriptionId(it.subscriptionId) }
 
-                val sub1Connected = try { sub1Tm?.dataState == TelephonyManager.DATA_CONNECTED } catch (e: Exception) { false }
-                val sub2Connected = try { sub2Tm?.dataState == TelephonyManager.DATA_CONNECTED } catch (e: Exception) { false }
+                val sub1Connected = try { sub1Tm?.dataState == TelephonyManager.DATA_CONNECTED } catch (_: Exception) { false }
+                val sub2Connected = try { sub2Tm?.dataState == TelephonyManager.DATA_CONNECTED } catch (_: Exception) { false }
 
-                // Check which SIM carries active data
-                val isSim2Data = sub2Connected || (activeDataSubId != -1 && sub2?.subscriptionId == activeDataSubId) ||
-                    (!sub1Connected && defaultDataSubId != -1 && sub2?.subscriptionId == defaultDataSubId)
-                val isSim1Data = !isSim2Data && (sub1Connected || (activeDataSubId != -1 && sub1?.subscriptionId == activeDataSubId) ||
-                    (defaultDataSubId != -1 && sub1?.subscriptionId == defaultDataSubId) || sub2 == null)
+                // Check which SIM carries active data (priority: activeDataSubId > defaultDataSubId > DATA_CONNECTED)
+                val activeDataSlotSubId = when {
+                    activeDataSubId != -1 -> activeDataSubId
+                    defaultDataSubId != -1 -> defaultDataSubId
+                    sub2Connected -> sub2?.subscriptionId ?: -1
+                    sub1Connected -> sub1?.subscriptionId ?: -1
+                    else -> -1
+                }
+                val isSim2Data = sub2 != null && (sub2.subscriptionId == activeDataSlotSubId || (activeDataSlotSubId == -1 && sub2Connected))
+                val isSim1Data = sub1 != null && !isSim2Data && (sub1.subscriptionId == activeDataSlotSubId || sub1Connected || sub2 == null)
 
-                val assignedCells = mutableSetOf<CellInfo>()
+                val sharedAssignedCells = mutableSetOf<CellInfo>()
                 val isSingleSim = subInfos.size <= 1
 
-                // Process SIM 1 and SIM 2 with strict PLMN & operator isolation
                 if (sub1 != null && sub1Tm != null) {
                     val carrier1 = sub1.displayName?.toString()?.ifEmpty { null }
                         ?: sub1.carrierName?.toString()?.ifEmpty { null }
                         ?: sub1Tm.networkOperatorName.ifEmpty { "SIM 1" }
-                    val cells1 = sub1Tm.allCellInfo ?: allCellInfo
-                    sim1Info = parseCellInfoForSubscription(cells1, sub1Tm, 0, sub1.subscriptionId, carrier1, isSim1Data, sub1, assignedCells, isSingleSim)
+                    val ownCells1 = latestProvidedCellsBySubKey[sub1.subscriptionId]
+                        ?.takeIf { nowRead - it.first <= 2500L }?.second
+                        ?: sub1Tm.allCellInfo
+                    val cells1 = ownCells1 ?: allCellInfo
+                    val assigned1 = if (ownCells1 != null) mutableSetOf() else sharedAssignedCells
+                    sim1Info = parseCellInfoForSubscription(cells1, sub1Tm, 0, sub1.subscriptionId, carrier1, isSim1Data, sub1, assigned1, isSingleSim)
                 }
 
                 if (sub2 != null && sub2Tm != null) {
                     val carrier2 = sub2.displayName?.toString()?.ifEmpty { null }
                         ?: sub2.carrierName?.toString()?.ifEmpty { null }
                         ?: sub2Tm.networkOperatorName.ifEmpty { "SIM 2" }
-                    val cells2 = sub2Tm.allCellInfo ?: allCellInfo
-                    sim2Info = parseCellInfoForSubscription(cells2, sub2Tm, 1, sub2.subscriptionId, carrier2, isSim2Data, sub2, assignedCells, isSingleSim)
+                    val ownCells2 = latestProvidedCellsBySubKey[sub2.subscriptionId]
+                        ?.takeIf { nowRead - it.first <= 2500L }?.second
+                        ?: sub2Tm.allCellInfo
+                    val cells2 = ownCells2 ?: allCellInfo
+                    val assigned2 = if (ownCells2 != null) mutableSetOf() else sharedAssignedCells
+                    sim2Info = parseCellInfoForSubscription(cells2, sub2Tm, 1, sub2.subscriptionId, carrier2, isSim2Data, sub2, assigned2, isSingleSim)
                 }
             } else {
                 // Single SIM fallback
@@ -465,11 +604,15 @@ class CellularTelemetryEngine(
                 sim2Info = enricher(sim2Info)
             }
 
-            _cellularState.value = _cellularState.value.copy(
-                sim1 = sim1Info,
-                sim2 = sim2Info,
-                lastUpdateEpochMs = System.currentTimeMillis()
-            )
+            _cellularState.update {
+                it.copy(
+                    sim1 = sim1Info,
+                    sim2 = sim2Info,
+                    lastUpdateEpochMs = System.currentTimeMillis()
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: SecurityException) {
             // Permission missing
         } catch (e: Exception) {
@@ -487,27 +630,12 @@ class CellularTelemetryEngine(
     private fun isCellCompatible(cell: CellInfo, targetPlmn: String, knownMnc: String?, targetCarrier: String): Boolean {
         val cellPlmn = getCellPlmn(cell)
         if (cellPlmn.isEmpty()) return false
-        val cellMnc = if (cellPlmn.length >= 5) cellPlmn.substring(3) else ""
-
-        // Strict Czech operator network isolation
-        if (targetCarrier.contains("vodafone")) {
-            // Vodafone CZ operates on MNC 03 (PLMN 23003) exclusively
-            return cellMnc == "03" || cellPlmn == "23003"
+        if (targetPlmn.isEmpty()) return true
+        if (cellPlmn == targetPlmn) return true
+        // MOCN exception strictly for Czech sharing 23001 <-> 23002
+        if ((targetPlmn == "23001" && cellPlmn == "23002") || (targetPlmn == "23002" && cellPlmn == "23001")) {
+            return true
         }
-        if (targetCarrier.contains("t-mobile") || targetCarrier.contains("tmobile")) {
-            // T-Mobile CZ operates on MNC 01 (PLMN 23001) and MOCN network sharing with CETIN/O2 (MNC 02)
-            // It MUST NOT match Vodafone (03)
-            return (cellMnc == "01" || cellMnc == "02" || cellPlmn == "23001" || cellPlmn == "23002") && cellMnc != "03"
-        }
-        if (targetCarrier.contains("o2")) {
-            // O2 CZ operates on MNC 02 (PLMN 23002) and MOCN network sharing with T-Mobile (MNC 01)
-            // It MUST NOT match Vodafone (03)
-            return (cellMnc == "02" || cellMnc == "01" || cellPlmn == "23002" || cellPlmn == "23001") && cellMnc != "03"
-        }
-
-        // Generic global fallback
-        if (targetPlmn.isNotEmpty() && cellPlmn == targetPlmn) return true
-        if (knownMnc != null && cellMnc == knownMnc) return true
         return false
     }
 
@@ -522,7 +650,6 @@ class CellularTelemetryEngine(
         assignedCells: MutableSet<CellInfo>,
         isSingleSim: Boolean = false
     ): SimCellInfo {
-        // PLMN matching for dual SIM
         val subMcc = subInfo?.let {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) it.mccString else it.mcc.toString()
         }
@@ -534,16 +661,8 @@ class CellularTelemetryEngine(
         val targetPlmn = if (netOperator.isNotBlank()) netOperator else subPlmn
 
         val targetCarrier = (subInfo?.displayName?.toString() ?: displayName).lowercase(java.util.Locale.ROOT)
-        val knownTargetMnc = when {
-            targetCarrier.contains("t-mobile") || targetCarrier.contains("tmobile") -> "01"
-            targetCarrier.contains("o2") -> "02"
-            targetCarrier.contains("vodafone") -> "03"
-            else -> subMnc?.padStart(2, '0')
-        }
+        val knownTargetMnc = subMnc?.padStart(2, '0')
 
-        // Search for a serving cell from cellList that hasn't been assigned yet.
-        // In 5G NSA (EN-DC), both an LTE anchor (PCell) and an NR cell (SCG) can report isRegistered=true.
-        // Prefer CellInfoLte as the PCell when both exist; only pick CellInfoNr as servingCell in 5G SA!
         val unassignedCells = cellList.filter { it !in assignedCells }
 
         fun findBestServing(preferLte: Boolean): CellInfo? {
@@ -559,13 +678,10 @@ class CellularTelemetryEngine(
             return null
         }
 
+        // Only registered cells may serve as serving cell (no non-registered fallback)
         var servingCell: CellInfo? = findBestServing(preferLte = true)
             ?: findBestServing(preferLte = false)
-            ?: unassignedCells.firstOrNull { cell ->
-                isCellCompatible(cell, targetPlmn, knownTargetMnc, targetCarrier)
-            }
 
-        // Mark cell as assigned if found
         if (servingCell != null) {
             assignedCells.add(servingCell)
         }
@@ -685,7 +801,8 @@ class CellularTelemetryEngine(
                             }
 
                             if (id.nci > 0L && id.nci != Long.MAX_VALUE) {
-                                val decoded = BandMapper.decodeNrCellId(id.nci)
+                                val gnbLen = nrGnbIdLenByPlmn[plmn] ?: 24
+                                val decoded = BandMapper.decodeNrCellId(id.nci, gnbLen)
                                 enbOrGnb = decoded.first.toString()
                                 sector = decoded.second.toString()
                             }
@@ -748,6 +865,7 @@ class CellularTelemetryEngine(
                     val sState = tm.serviceState
                     val regList = sState?.networkRegistrationInfoList ?: emptyList()
                     for (nri in regList) {
+                        if (nri.transportType != AccessNetworkConstants.TRANSPORT_TYPE_WWAN || !nri.isRegistered) continue
                         val cid = nri.cellIdentity ?: continue
                         if (cid is CellIdentityLte) {
                             val ciVal = if (cid.ci != Int.MAX_VALUE && cid.ci > 0) cid.ci else 0
@@ -755,10 +873,10 @@ class CellularTelemetryEngine(
                                 ci = ciVal.toString()
                                 val decoded = BandMapper.decodeLteCellId(ciVal.toLong())
                                 if (decoded.first > 0) enbOrGnb = decoded.first.toString()
-                                if (decoded.second > 0) sector = decoded.second.toString()
+                                if (decoded.second >= 0) sector = decoded.second.toString()
                             }
                             if (cid.tac != Int.MAX_VALUE && cid.tac > 0) tac = cid.tac.toString()
-                            if (cid.pci != Int.MAX_VALUE && cid.pci > 0) pci = cid.pci
+                            if (cid.pci != Int.MAX_VALUE && cid.pci >= 0) pci = cid.pci
                             if (cid.earfcn != Int.MAX_VALUE && cid.earfcn > 0) {
                                 arfcn = cid.earfcn
                                 band = BandMapper.lteEarfcnToBand(arfcn)
@@ -774,15 +892,19 @@ class CellularTelemetryEngine(
                             tech = "4G LTE"
                             break
                         } else if (cid is CellIdentityNr) {
+                            val mcc = cid.mccString
+                            val mnc = cid.mncString
+                            if (!mcc.isNullOrEmpty() && !mnc.isNullOrEmpty()) plmn = "$mcc$mnc"
                             val nciVal = if (cid.nci != Long.MAX_VALUE && cid.nci > 0L) cid.nci else 0L
                             if (nciVal > 0L) {
                                 ci = nciVal.toString()
-                                val decoded = BandMapper.decodeNrCellId(nciVal)
+                                val gnbLen = nrGnbIdLenByPlmn[plmn] ?: 24
+                                val decoded = BandMapper.decodeNrCellId(nciVal, gnbLen)
                                 if (decoded.first > 0) enbOrGnb = decoded.first.toString()
-                                if (decoded.second > 0) sector = decoded.second.toString()
+                                if (decoded.second >= 0) sector = decoded.second.toString()
                             }
                             if (cid.tac != Int.MAX_VALUE && cid.tac > 0) tac = cid.tac.toString()
-                            if (cid.pci != Int.MAX_VALUE && cid.pci > 0) pci = cid.pci
+                            if (cid.pci != Int.MAX_VALUE && cid.pci >= 0) pci = cid.pci
                             val nrBandRaw = if (cid.nrarfcn != Int.MAX_VALUE && cid.nrarfcn > 0) {
                                 arfcn = cid.nrarfcn
                                 BandMapper.nrArfcnToBand(arfcn)
@@ -797,9 +919,6 @@ class CellularTelemetryEngine(
                                     ulFreq = freqs.second
                                 }
                             }
-                            val mcc = cid.mccString
-                            val mnc = cid.mncString
-                            if (!mcc.isNullOrEmpty() && !mnc.isNullOrEmpty()) plmn = "$mcc$mnc"
                             tech = "5G SA"
                             break
                         }
@@ -866,11 +985,7 @@ class CellularTelemetryEngine(
                     plmn = when {
                         targetPlmn.isNotBlank() -> targetPlmn
                         subPlmn.isNotBlank() -> subPlmn
-                        knownTargetMnc != null -> "230$knownTargetMnc"
-                        targetCarrier.contains("t-mobile") || targetCarrier.contains("tmobile") -> "23001"
-                        targetCarrier.contains("vodafone") -> "23003"
-                        targetCarrier.contains("o2") -> "23002"
-                        else -> "23001"
+                        else -> ""
                     }
                 }
             } catch (e: Exception) {
@@ -1326,6 +1441,7 @@ class CellularTelemetryEngine(
         }
 
         // Anomaly & Rogue BTS detector
+        val isCellServing = servingCell != null
         val detectedAnomalies = BandMapper.detectCellularAnomalies(
             networkGen = tech,
             tac = tac,
@@ -1334,7 +1450,7 @@ class CellularTelemetryEngine(
             rsrp = rsrp,
             sinr = sinr,
             neighborsCount = neighbors.size,
-            isServing = servingCell != null || (rsrp != null && rsrp > -140)
+            isServing = isCellServing
         )
 
         val operatorName = if (displayName.isNotBlank()) displayName else tm.networkOperatorName.ifEmpty { "Cellular" }
@@ -1353,7 +1469,7 @@ class CellularTelemetryEngine(
             nrArfcn = nrArfcn,
             nrPci = nrPci,
             nrDlFreqMhz = nrDlFreq,
-            isServing = servingCell != null || (rsrp != null && rsrp > -140),
+            isServing = isCellServing,
             isDataActive = isDataActive,
             plmn = plmn,
             tac = tac,
@@ -1418,7 +1534,7 @@ class CellularTelemetryEngine(
             TelephonyManager.NETWORK_TYPE_LTE -> "4G LTE"
             TelephonyManager.NETWORK_TYPE_HSPAP, TelephonyManager.NETWORK_TYPE_HSPA, TelephonyManager.NETWORK_TYPE_UMTS -> "3G UMTS"
             TelephonyManager.NETWORK_TYPE_EDGE, TelephonyManager.NETWORK_TYPE_GPRS, TelephonyManager.NETWORK_TYPE_GSM -> "2G GSM"
-            else -> "4G LTE"
+            else -> "Unknown"
         }
     }
 

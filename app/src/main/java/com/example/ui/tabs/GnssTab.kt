@@ -382,7 +382,11 @@ fun GnssTab(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = if (gnss.hasFix) "MSL: ${String.format(Locale.US, "%.1f m", gnss.altitudeMsl)}" else "MSL: —",
+                        text = if (gnss.hasFix && gnss.altitudeMsl != null) {
+                            "MSL: ${String.format(Locale.US, "%.1f m", gnss.altitudeMsl)}"
+                        } else {
+                            "MSL: —"
+                        },
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                         fontFamily = FontFamily.Monospace,
                         color = TextPrimaryDark

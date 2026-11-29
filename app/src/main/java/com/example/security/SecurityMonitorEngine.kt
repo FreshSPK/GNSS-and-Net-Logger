@@ -7,19 +7,31 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.provider.Settings
+import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
+import com.example.bts.BtsGeoUtils
 import com.example.model.*
+import com.example.telemetry.GnssTelemetryEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.sqrt
+
+data class BtsDensityResult(
+    val unknownInDenseDb: Boolean = false,
+    val denseCellCount2km: Int = 0,
+    val tacNotInDbNear5km: Boolean = false
+)
 
 class SecurityMonitorEngine(
     private val context: Context,
@@ -28,8 +40,13 @@ class SecurityMonitorEngine(
     private val _securityState = MutableStateFlow(SecurityAnalysisState())
     val securityState: StateFlow<SecurityAnalysisState> = _securityState.asStateFlow()
 
+    private val evalLock = Any()
+
     @Volatile
     private var simulatedAttack: SimulatedAttackType = SimulatedAttackType.NONE
+
+    @Volatile
+    private var btsDensityLookup: ((plmn: String, tac: String, ci: String, hasMatch: Boolean, lat: Double, lon: Double) -> BtsDensityResult)? = null
 
     // Rolling NTP state anchored to SystemClock.elapsedRealtime()
     @Volatile
@@ -41,9 +58,13 @@ class SecurityMonitorEngine(
     @Volatile
     private var ntpStratum: Int? = null
     @Volatile
+    private var ntpValidServersCount: Int = 0
+    @Volatile
     private var ntpError: String? = null
     @Volatile
     private var lastNtpSyncEpochMs: Long? = null
+    @Volatile
+    private var lastNtpSyncElapsedMs: Long? = null
     @Volatile
     private var lastNtpAttemptElapsedMs: Long = 0L
     @Volatile
@@ -53,8 +74,10 @@ class SecurityMonitorEngine(
     @Volatile
     private var lastDeepScanTimeMs: Long? = null
 
-    // Rolling kinematics & TAC windows
-    private var imuStationaryStreakSec: Int = 0
+    // Monotonic kinematics, GNSS speed, DNS & TAC windows (S2, S6, S17)
+    private var imuStationarySinceElapsedMs: Long? = null
+    private val accelMagWindow = ArrayDeque<Pair<Long, Float>>() // elapsedMs, accelMag
+    private val gnssSpeedWindow = ArrayDeque<Pair<Long, Float>>() // elapsedMs, speedMps
     private val altWindow = ArrayDeque<Triple<Long, Double, Float?>>() // elapsedMs, gnssAlt, baroAlt
     private val sim1TacHistory = ArrayDeque<Pair<Long, String>>() // elapsedMs, tac
     private val sim2TacHistory = ArrayDeque<Pair<Long, String>>()
@@ -64,25 +87,44 @@ class SecurityMonitorEngine(
     private var initialClockDiscontinuity: Int? = null
     private var prevClockDiscontinuity: Int? = null
     private var inFixClockJumps: Int = 0
+    private val firstDnsByPlmn = HashMap<String, List<String>>()
 
-    // v1.7 rolling windows for gyro-bearing, stationary TA drop, sky freeze, Doppler-elev, C/N0 step & accuracy freeze
+    // Rolling windows for heading, sky freeze, Doppler-elev, C/N0 step, accuracy freeze, and sustained timers
     private data class HeadingSample(val elapsedMs: Long, val bearingDeg: Float, val yawRateRadPerSec: Float)
     private data class SatTrackSample(val elapsedMs: Long, val azDeg: Float, val elDeg: Float)
-    private data class TaBaseline(val ta: Int, val ci: String, val pci: Int)
+    private class TaTrackerState {
+        val taSamples = ArrayDeque<Pair<Long, Int>>() // elapsedMs, ta
+        var lastCi: String = ""
+        var lastPci: Int = -1
+        var baselineMedianTa: Int? = null
+        var movingSinceElapsedMs: Long? = null
+        var heldUntilElapsedMs: Long = 0L
+        var heldDetail: String? = null
+    }
 
     private val headingWindow = ArrayDeque<HeadingSample>()
     private var gyroMismatchStreak: Int = 0
-    private val satBaselineMap = HashMap<Pair<Int, Int>, SatTrackSample>()
+    private var nmeaMismatchStreak: Int = 0
+    private val freezeBaselineMap = HashMap<Pair<Int, Int>, SatTrackSample>()
+    private val elevRingBySat = HashMap<Pair<Int, Int>, ArrayDeque<Pair<Long, Float>>>()
     private val cn0History = ArrayDeque<Triple<Long, Float, Int>>() // elapsedMs, avgCn0, satCount
-    private val accFreezeHistory = ArrayDeque<Float>()
-    private var sim1TaBaseline: TaBaseline? = null
-    private var sim2TaBaseline: TaBaseline? = null
-    private var sim1TaDropUntilElapsedMs: Long = 0L
-    private var sim2TaDropUntilElapsedMs: Long = 0L
-    private var sim1TaDropDetail: String? = null
-    private var sim2TaDropDetail: String? = null
+    private val accFreezeHistory = ArrayDeque<Pair<Long, Float>>() // elapsedMs, hAcc
 
-    // Forensic incident log (deduplicated with 30s cooldown per check ID)
+    private var l1OnlySinceElapsedMs: Long? = null
+    private var constellationDropSinceElapsedMs: Long? = null
+    private var adrMissingSinceElapsedMs: Long? = null
+    private var sim1FsplOverTaStartMs: Long? = null
+    private var sim1FsplOverTaLastTa: Int? = null
+    private var sim2FsplOverTaStartMs: Long? = null
+    private var sim2FsplOverTaLastTa: Int? = null
+    private var sim1RfJamCritSinceMs: Long? = null
+    private var sim2RfJamCritSinceMs: Long? = null
+    private var dualSimJamSinceMs: Long? = null
+
+    private val sim1TaTracker = TaTrackerState()
+    private val sim2TaTracker = TaTrackerState()
+
+    // Forensic incident log (deduplicated with 30s monotonic cooldown per check ID)
     private val incidents = mutableListOf<SecurityIncident>()
     private val lastIncidentByCheckId = mutableMapOf<String, Long>()
     private val incidentIdCounter = AtomicLong(1L)
@@ -91,46 +133,76 @@ class SecurityMonitorEngine(
         simulatedAttack = attack
     }
 
+    fun setBtsDensityLookup(
+        lookup: ((plmn: String, tac: String, ci: String, hasMatch: Boolean, lat: Double, lon: Double) -> BtsDensityResult)?
+    ) {
+        btsDensityLookup = lookup
+    }
+
     fun clearIncidents() {
         synchronized(incidents) {
             incidents.clear()
             lastIncidentByCheckId.clear()
         }
-        _securityState.value = _securityState.value.copy(recentIncidents = emptyList())
+        _securityState.update { it.copy(recentIncidents = emptyList()) }
     }
 
     fun resetSessionBaselines(preserveNtp: Boolean = false) {
-        imuStationaryStreakSec = 0
-        altWindow.clear()
-        sim1TacHistory.clear()
-        sim2TacHistory.clear()
-        lastSim1Tac = ""
-        lastSim2Tac = ""
-        sustainedPingLossCount = 0
-        initialClockDiscontinuity = null
-        prevClockDiscontinuity = null
-        inFixClockJumps = 0
-        headingWindow.clear()
-        gyroMismatchStreak = 0
-        satBaselineMap.clear()
-        cn0History.clear()
-        accFreezeHistory.clear()
-        sim1TaBaseline = null
-        sim2TaBaseline = null
-        sim1TaDropUntilElapsedMs = 0L
-        sim2TaDropUntilElapsedMs = 0L
-        sim1TaDropDetail = null
-        sim2TaDropDetail = null
-        simulatedAttack = SimulatedAttackType.NONE
-        if (!preserveNtp) {
-            ntpOffsetFromElapsedMs = null
-            ntpServerName = "—"
-            ntpRttMs = null
-            ntpStratum = null
-            ntpError = null
-            lastNtpSyncEpochMs = null
-            lastNtpAttemptElapsedMs = 0L
+        synchronized(evalLock) {
+            imuStationarySinceElapsedMs = null
+            accelMagWindow.clear()
+            gnssSpeedWindow.clear()
+            altWindow.clear()
+            sim1TacHistory.clear()
+            sim2TacHistory.clear()
+            lastSim1Tac = ""
+            lastSim2Tac = ""
+            sustainedPingLossCount = 0
+            initialClockDiscontinuity = null
+            prevClockDiscontinuity = null
+            inFixClockJumps = 0
+            firstDnsByPlmn.clear()
+            headingWindow.clear()
+            gyroMismatchStreak = 0
+            nmeaMismatchStreak = 0
+            freezeBaselineMap.clear()
+            elevRingBySat.clear()
+            cn0History.clear()
+            accFreezeHistory.clear()
+            l1OnlySinceElapsedMs = null
+            constellationDropSinceElapsedMs = null
+            adrMissingSinceElapsedMs = null
+            sim1FsplOverTaStartMs = null
+            sim1FsplOverTaLastTa = null
+            sim2FsplOverTaStartMs = null
+            sim2FsplOverTaLastTa = null
+            sim1RfJamCritSinceMs = null
+            sim2RfJamCritSinceMs = null
+            dualSimJamSinceMs = null
+            resetTaTracker(sim1TaTracker)
+            resetTaTracker(sim2TaTracker)
+            simulatedAttack = SimulatedAttackType.NONE
+            if (!preserveNtp) {
+                ntpOffsetFromElapsedMs = null
+                ntpServerName = "—"
+                ntpRttMs = null
+                ntpStratum = null
+                ntpValidServersCount = 0
+                ntpError = null
+                lastNtpSyncEpochMs = null
+                lastNtpAttemptElapsedMs = 0L
+            }
         }
+    }
+
+    private fun resetTaTracker(t: TaTrackerState) {
+        t.taSamples.clear()
+        t.lastCi = ""
+        t.lastPci = -1
+        t.baselineMedianTa = null
+        t.movingSinceElapsedMs = null
+        t.heldUntilElapsedMs = 0L
+        t.heldDetail = null
     }
 
     fun setDeepScanActive(active: Boolean, completedEpochMs: Long? = null) {
@@ -138,10 +210,12 @@ class SecurityMonitorEngine(
         if (completedEpochMs != null) {
             lastDeepScanTimeMs = completedEpochMs
         }
-        _securityState.value = _securityState.value.copy(
-            isDeepScanning = isDeepScanning,
-            lastDeepScanTimeMs = lastDeepScanTimeMs
-        )
+        _securityState.update {
+            it.copy(
+                isDeepScanning = isDeepScanning,
+                lastDeepScanTimeMs = lastDeepScanTimeMs
+            )
+        }
     }
 
     fun syncNtpNow(force: Boolean = true) {
@@ -151,9 +225,9 @@ class SecurityMonitorEngine(
 
         isNtpSyncing = true
         lastNtpAttemptElapsedMs = nowElapsed
-        _securityState.value = _securityState.value.copy(
-            timeDiagnostics = _securityState.value.timeDiagnostics.copy(isNtpSyncing = true)
-        )
+        _securityState.update {
+            it.copy(timeDiagnostics = it.timeDiagnostics.copy(isNtpSyncing = true))
+        }
         scope.launch(Dispatchers.IO) {
             val result = SntpTimeClient.syncTime()
             isNtpSyncing = false
@@ -162,24 +236,29 @@ class SecurityMonitorEngine(
                 ntpServerName = res.server
                 ntpRttMs = res.rttMs
                 ntpStratum = res.stratum
+                ntpValidServersCount = res.validServersCount
                 ntpError = null
                 lastNtpSyncEpochMs = res.syncedAtEpochMs
+                lastNtpSyncElapsedMs = SystemClock.elapsedRealtime()
             }.onFailure { err ->
                 ntpError = err.message ?: "NTP sync failed"
             }
             val nowE = SystemClock.elapsedRealtime()
-            val cur = _securityState.value
-            _securityState.value = cur.copy(
-                timeDiagnostics = cur.timeDiagnostics.copy(
-                    ntpTimeMs = ntpOffsetFromElapsedMs?.let { nowE + it },
-                    ntpServer = ntpServerName,
-                    ntpRttMs = ntpRttMs,
-                    ntpStratum = ntpStratum,
-                    ntpError = ntpError,
-                    lastNtpSyncEpochMs = lastNtpSyncEpochMs,
-                    isNtpSyncing = false
+            _securityState.update { cur ->
+                cur.copy(
+                    timeDiagnostics = cur.timeDiagnostics.copy(
+                        ntpTimeMs = ntpOffsetFromElapsedMs?.let { nowE + it },
+                        ntpServer = ntpServerName,
+                        ntpRttMs = ntpRttMs,
+                        ntpStratum = ntpStratum,
+                        ntpValidServersCount = ntpValidServersCount,
+                        ntpError = ntpError,
+                        lastNtpSyncEpochMs = lastNtpSyncEpochMs,
+                        lastNtpSyncElapsedMs = lastNtpSyncElapsedMs,
+                        isNtpSyncing = false
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -188,7 +267,7 @@ class SecurityMonitorEngine(
         cellular: CellularState,
         env: EnvironmentState,
         isDemoMode: Boolean
-    ) {
+    ) = synchronized(evalLock) {
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowEpoch = System.currentTimeMillis()
 
@@ -199,21 +278,49 @@ class SecurityMonitorEngine(
             }
         }
 
-        // 1. Update IMU stationary streak (when |accelMag - 9.81| < 0.45 m/s² and |gyroZ| < 0.08 rad/s)
+        // 1. Update IMU stationary state (S6 & S17: 2s accel stdDev < 0.05 & max |gyro| < 0.03, monotonic elapsed)
         val motion = env.motion
-        val isStationaryImu = abs(motion.accelMagnitude - 9.81f) < 0.45f &&
-            abs(motion.gyroX) < 0.08f &&
-            abs(motion.gyroY) < 0.08f &&
-            abs(motion.gyroZ) < 0.08f
-        if (isStationaryImu) {
-            imuStationaryStreakSec = (imuStationaryStreakSec + 1).coerceAtMost(3600)
-        } else {
-            imuStationaryStreakSec = 0
+        accelMagWindow.addLast(nowElapsed to motion.accelMagnitude)
+        while (accelMagWindow.isNotEmpty() && nowElapsed - accelMagWindow.first().first > 2000L) {
+            accelMagWindow.removeFirst()
         }
+        val accelStdDev = if (accelMagWindow.size >= 2) {
+            val mean = accelMagWindow.sumOf { it.second.toDouble() } / accelMagWindow.size
+            sqrt(accelMagWindow.sumOf { (it.second - mean) * (it.second - mean) } / accelMagWindow.size).toFloat()
+        } else {
+            abs(motion.accelMagnitude - 9.81f)
+        }
+        val maxGyro = maxOf(abs(motion.gyroX), abs(motion.gyroY), abs(motion.gyroZ))
+        val isStationaryImu = accelStdDev < 0.05f && maxGyro < 0.03f
+        if (isStationaryImu) {
+            if (imuStationarySinceElapsedMs == null) {
+                imuStationarySinceElapsedMs = nowElapsed
+            }
+        } else {
+            imuStationarySinceElapsedMs = null
+        }
+        val imuStationarySec = imuStationarySinceElapsedMs?.let { ((nowElapsed - it) / 1000L).toInt().coerceIn(0, 3600) } ?: 0
+
+        // Track GNSS speed Δv over the same 2s window (S6)
+        if (!isDemoMode && gnss.hasFix) {
+            val speedMps = (gnss.speedKmh / 3.6f).coerceAtLeast(0f)
+            gnssSpeedWindow.addLast(nowElapsed to speedMps)
+            while (gnssSpeedWindow.isNotEmpty() && nowElapsed - gnssSpeedWindow.first().first > 2200L) {
+                gnssSpeedWindow.removeFirst()
+            }
+        } else {
+            gnssSpeedWindow.clear()
+        }
+        val gnssSpeedDeltaWindowMps = if (gnssSpeedWindow.size >= 2) {
+            val minV = gnssSpeedWindow.minOf { it.second }
+            val maxV = gnssSpeedWindow.maxOf { it.second }
+            maxV - minV
+        } else 0f
 
         // 2. Update 5-second altitude delta window (GNSS vs Baro)
-        if (gnss.hasFix) {
-            altWindow.addLast(Triple(nowElapsed, gnss.altitudeMsl, env.relativeAltitudeM))
+        val gnssAltForBaro = gnss.altitudeMsl ?: if (gnss.altitudeWgs84 != 0.0) gnss.altitudeWgs84 else null
+        if (gnss.hasFix && gnssAltForBaro != null) {
+            altWindow.addLast(Triple(nowElapsed, gnssAltForBaro, env.relativeAltitudeM))
             while (altWindow.isNotEmpty() && nowElapsed - altWindow.first().first > 6500L) {
                 altWindow.removeFirst()
             }
@@ -221,8 +328,8 @@ class SecurityMonitorEngine(
             altWindow.clear()
         }
         val oldestAlt = altWindow.firstOrNull()
-        val gnssAltDelta = if (gnss.hasFix && oldestAlt != null && nowElapsed - oldestAlt.first >= 2500L) {
-            (gnss.altitudeMsl - oldestAlt.second).toFloat()
+        val gnssAltDelta = if (gnss.hasFix && gnssAltForBaro != null && oldestAlt != null && nowElapsed - oldestAlt.first >= 2500L) {
+            (gnssAltForBaro - oldestAlt.second).toFloat()
         } else null
         val baroAltDelta = if (env.relativeAltitudeM != null && oldestAlt?.third != null && nowElapsed - oldestAlt.first >= 2500L) {
             env.relativeAltitudeM - oldestAlt.third!!
@@ -253,11 +360,11 @@ class SecurityMonitorEngine(
             }
         }
 
-        // 5. v1.7 Heading Fusion (Gyroscope vs GNSS Bearing)
+        // 5. Heading Fusion (Gyroscope vs GNSS Bearing, S9: gated by hAcc <= 15m & speed > 14 km/h, signed modulo diff)
         var gnssBearingDelta4s: Float? = null
         var gyroYawDelta4s: Float? = null
         var gyroMismatchNow = false
-        if (!isDemoMode && gnss.hasFix && gnss.speedKmh > 14f) {
+        if (!isDemoMode && gnss.hasFix && gnss.horizontalAccuracyM <= 15f && gnss.speedKmh > 14f) {
             headingWindow.addLast(HeadingSample(nowElapsed, gnss.bearingDeg, motion.verticalYawRadPerSec))
             while (headingWindow.isNotEmpty() && nowElapsed - headingWindow.first().elapsedMs > 4500L) {
                 headingWindow.removeFirst()
@@ -265,9 +372,7 @@ class SecurityMonitorEngine(
             if (headingWindow.size >= 3 && nowElapsed - headingWindow.first().elapsedMs >= 2500L) {
                 val oldest = headingWindow.first()
                 val newest = headingWindow.last()
-                var bDiff = newest.bearingDeg - oldest.bearingDeg
-                if (bDiff > 180f) bDiff -= 360f
-                if (bDiff < -180f) bDiff += 360f
+                val bDiff = ((newest.bearingDeg - oldest.bearingDeg + 540f) % 360f) - 180f
                 gnssBearingDelta4s = bDiff
 
                 var yawDegSum = 0.0
@@ -280,7 +385,7 @@ class SecurityMonitorEngine(
                 }
                 gyroYawDelta4s = yawDegSum.toFloat()
 
-                val turnDiff = abs(abs(bDiff) - abs(gyroYawDelta4s))
+                val turnDiff = abs(((bDiff - gyroYawDelta4s + 540f) % 360f) - 180f)
                 val maxTurn = maxOf(abs(bDiff), abs(gyroYawDelta4s))
                 if (turnDiff > 28f && maxTurn > 25f) {
                     gyroMismatchStreak++
@@ -294,84 +399,130 @@ class SecurityMonitorEngine(
             gyroMismatchStreak = 0
         }
 
-        // 6. v1.7 Stationary IMU vs Timing Advance Drop
+        // Track consecutive NMEA mismatch epochs (S8)
+        if (!isDemoMode && gnss.hasFix && gnss.nmeaVsLocationDistM != null) {
+            val nmeaThresh = max(35.0, 3.0 * gnss.horizontalAccuracyM.toDouble())
+            if (gnss.nmeaVsLocationDistM > nmeaThresh) {
+                nmeaMismatchStreak++
+            } else {
+                nmeaMismatchStreak = 0
+            }
+        } else {
+            nmeaMismatchStreak = 0
+        }
+
+        // 6. Stationary IMU vs Timing Advance Drop (S18: 15s median baseline & 3s move hysteresis)
         val (taDrop1, taDropDetail1) = trackStationaryTaDrop(
             sim = cellular.sim1,
             isStationary = isStationaryImu && !isDemoMode,
-            stationarySec = imuStationaryStreakSec,
+            stationarySec = imuStationarySec,
             nowElapsed = nowElapsed,
-            baseline = sim1TaBaseline,
-            updateBaseline = { sim1TaBaseline = it },
-            heldUntil = sim1TaDropUntilElapsedMs,
-            updateHeldUntil = { sim1TaDropUntilElapsedMs = it },
-            heldDetail = sim1TaDropDetail,
-            updateHeldDetail = { sim1TaDropDetail = it }
+            tracker = sim1TaTracker
         )
         val (taDrop2, taDropDetail2) = trackStationaryTaDrop(
             sim = cellular.sim2,
             isStationary = isStationaryImu && !isDemoMode,
-            stationarySec = imuStationaryStreakSec,
+            stationarySec = imuStationarySec,
             nowElapsed = nowElapsed,
-            baseline = sim2TaBaseline,
-            updateBaseline = { sim2TaBaseline = it },
-            heldUntil = sim2TaDropUntilElapsedMs,
-            updateHeldUntil = { sim2TaDropUntilElapsedMs = it },
-            heldDetail = sim2TaDropDetail,
-            updateHeldDetail = { sim2TaDropDetail = it }
+            tracker = sim2TaTracker
         )
 
-        // 7. v1.7 GNSS Sky Freeze, Doppler Sign vs Elevation Rate, C/N0 Takeover Step, Frozen Accuracy
+        // Track S3 FSPL-over-TA 5s sustained timers & S14 RF jamming sustained timers
+        val sim1Fspl5s = updateFsplOverTaTimer(cellular.sim1, nowElapsed, sim1FsplOverTaStartMs, sim1FsplOverTaLastTa) { s, t ->
+            sim1FsplOverTaStartMs = s
+            sim1FsplOverTaLastTa = t
+        }
+        val sim2Fspl5s = updateFsplOverTaTimer(cellular.sim2, nowElapsed, sim2FsplOverTaStartMs, sim2FsplOverTaLastTa) { s, t ->
+            sim2FsplOverTaStartMs = s
+            sim2FsplOverTaLastTa = t
+        }
+
+        val sim1Jam5s = updateRfJamCritTimer(cellular.sim1, nowElapsed, sim1RfJamCritSinceMs) { sim1RfJamCritSinceMs = it }
+        val sim2Jam5s = updateRfJamCritTimer(cellular.sim2, nowElapsed, sim2RfJamCritSinceMs) { sim2RfJamCritSinceMs = it }
+        val dualJamRaw = cellular.sim1.isServing && cellular.sim2.isServing &&
+            (cellular.sim1.sinr ?: 10f) < -1f && (cellular.sim2.sinr ?: 10f) < -1f &&
+            (cellular.sim1.rsrp ?: -140) > -95 && (cellular.sim2.rsrp ?: -140) > -95
+        val dualJam10s = if (!isDemoMode && dualJamRaw) {
+            if (dualSimJamSinceMs == null) dualSimJamSinceMs = nowElapsed
+            nowElapsed - dualSimJamSinceMs!! >= 10_000L
+        } else {
+            dualSimJamSinceMs = null
+            isDemoMode && dualJamRaw
+        }
+
+        // 7. GNSS Sky Freeze (>=60s) & Doppler vs Elevation Rate (>=60s sliding ring + median prRate) (S11, S12)
+        val uniqueSats = GnssTelemetryEngine.deduplicateSatellites(gnss.satellites)
         var frozenConstellation = false
         var dopplerElevMismatches = 0
-        if (!isDemoMode && gnss.satellites.isNotEmpty()) {
+        if (!isDemoMode && uniqueSats.isNotEmpty()) {
             var matchedFreezeSats = 0
             var maxDeltaAzEl = 0f
             var longestSpanMs = 0L
             val activeKeys = HashSet<Pair<Int, Int>>()
-            for (s in gnss.satellites) {
+
+            val prRateValues = uniqueSats.mapNotNull { it.pseudorangeRateMps }.sorted()
+            val medianPrRate = if (prRateValues.isNotEmpty()) prRateValues[prRateValues.size / 2] else null
+
+            for (s in uniqueSats) {
                 val key = s.constellationType to s.svid
                 activeKeys.add(key)
-                val base = satBaselineMap[key]
+
+                // A. Dedicated sky freeze baseline (>= 60s, never reset prematurely)
+                val base = freezeBaselineMap[key]
                 if (base == null) {
-                    satBaselineMap[key] = SatTrackSample(nowElapsed, s.azimuthDegrees, s.elevationDegrees)
+                    freezeBaselineMap[key] = SatTrackSample(nowElapsed, s.azimuthDegrees, s.elevationDegrees)
                 } else {
                     val span = nowElapsed - base.elapsedMs
                     if (span > longestSpanMs) longestSpanMs = span
-                    val dEl = s.elevationDegrees - base.elDeg
-                    var dAz = abs(s.azimuthDegrees - base.azDeg)
-                    if (dAz > 180f) dAz = 360f - dAz
-                    val combined = dAz + abs(dEl)
+                    val dElFreeze = s.elevationDegrees - base.elDeg
+                    var dAzFreeze = abs(s.azimuthDegrees - base.azDeg)
+                    if (dAzFreeze > 180f) dAzFreeze = 360f - dAzFreeze
+                    val combined = dAzFreeze + abs(dElFreeze)
                     if (span >= 55_000L) {
                         matchedFreezeSats++
                         if (combined > maxDeltaAzEl) maxDeltaAzEl = combined
                     }
-                    val prRate = s.pseudorangeRateMps
-                    if (span >= 12_000L && prRate != null && abs(prRate) > 25f && abs(dEl) >= 0.35f) {
-                        if ((dEl > 0.35f && prRate > 25f) || (dEl < -0.35f && prRate < -25f)) {
-                            dopplerElevMismatches++
-                        }
-                        if (span > 45_000L && matchedFreezeSats == 0) {
-                            satBaselineMap[key] = SatTrackSample(nowElapsed, s.azimuthDegrees, s.elevationDegrees)
-                        }
+                }
+
+                // B. Sliding >= 60s elevation ring buffer + median-adjusted prRate (S11)
+                val ring = elevRingBySat.getOrPut(key) { ArrayDeque() }
+                ring.addLast(nowElapsed to s.elevationDegrees)
+                while (ring.isNotEmpty() && nowElapsed - ring.first().first > 75_000L) {
+                    ring.removeFirst()
+                }
+                val windowBase = ring.firstOrNull()
+                val prRate = s.pseudorangeRateMps
+                if (windowBase != null &&
+                    nowElapsed - windowBase.first >= 55_000L &&
+                    s.elevationDegrees in 10f..80f &&
+                    prRate != null &&
+                    medianPrRate != null
+                ) {
+                    val dEl = s.elevationDegrees - windowBase.second
+                    val prResid = prRate - medianPrRate
+                    if ((dEl > 0.25f && prResid > 50f) || (dEl < -0.25f && prResid < -50f)) {
+                        dopplerElevMismatches++
                     }
                 }
             }
-            satBaselineMap.keys.retainAll(activeKeys)
+            freezeBaselineMap.keys.retainAll(activeKeys)
+            elevRingBySat.keys.retainAll(activeKeys)
             if (matchedFreezeSats >= 6 && longestSpanMs >= 60_000L && maxDeltaAzEl < 0.05f) {
                 frozenConstellation = true
             }
-        } else if (isDemoMode) {
-            satBaselineMap.clear()
+        } else if (isDemoMode || uniqueSats.isEmpty()) {
+            freezeBaselineMap.clear()
+            elevRingBySat.clear()
         }
 
-        val liveAvgCn0 = gnss.satellites.map { it.cn0DbHz }.filter { it > 0f }.takeIf { it.isNotEmpty() }?.average()?.toFloat()
+        val liveAvgCn0 = uniqueSats.map { it.cn0DbHz }.filter { it > 0f }.takeIf { it.isNotEmpty() }?.average()?.toFloat()
         var takeoverJumpDb: Float? = null
         if (!isDemoMode && liveAvgCn0 != null) {
-            cn0History.addLast(Triple(nowElapsed, liveAvgCn0, gnss.satellitesInView))
+            cn0History.addLast(Triple(nowElapsed, liveAvgCn0, uniqueSats.size))
             while (cn0History.isNotEmpty() && nowElapsed - cn0History.first().first > 4500L) {
                 cn0History.removeFirst()
             }
-            if (isStationaryImu && imuStationaryStreakSec >= 5 && gnss.satellitesInView >= 6 && cn0History.size >= 2) {
+            if (isStationaryImu && imuStationarySec >= 5 && uniqueSats.size >= 6 && cn0History.size >= 2) {
                 val old = cn0History.first()
                 if (nowElapsed - old.first >= 1500L && old.third >= 6) {
                     val jump = liveAvgCn0 - old.second
@@ -382,13 +533,50 @@ class SecurityMonitorEngine(
             cn0History.clear()
         }
 
+        // Sustained timers for L1-only (>=10s), constellation drop (>=10s), ADR missing (>=15s) (S12, S19)
+        val l1OnlyCond = gnss.hasEverSeenDualFreq && uniqueSats.size >= 8 && (liveAvgCn0 ?: 0f) > 32f && gnss.l5InViewCount == 0
+        val l1Only10s = if (!isDemoMode && l1OnlyCond) {
+            if (l1OnlySinceElapsedMs == null) l1OnlySinceElapsedMs = nowElapsed
+            nowElapsed - l1OnlySinceElapsedMs!! >= 10_000L
+        } else {
+            l1OnlySinceElapsedMs = null
+            isDemoMode && l1OnlyCond
+        }
+
+        val gpsSatsCount = uniqueSats.count { it.constellationType == 1 }
+        val nonGpsSatsCount = uniqueSats.count { it.constellationType != 1 }
+        val constDropCond = gnss.hasEverSeenMultiConstellation && gpsSatsCount >= 7 && (liveAvgCn0 ?: 0f) > 33f && nonGpsSatsCount == 0
+        val constDrop10s = if (!isDemoMode && constDropCond) {
+            if (constellationDropSinceElapsedMs == null) constellationDropSinceElapsedMs = nowElapsed
+            nowElapsed - constellationDropSinceElapsedMs!! >= 10_000L
+        } else {
+            constellationDropSinceElapsedMs = null
+            isDemoMode && constDropCond
+        }
+
+        val adrMissingCond = gnss.hasEverSeenValidAdr && gnss.satellitesUsedInFix >= 6 && (liveAvgCn0 ?: 0f) > 38f && gnss.adrValidCount == 0
+        val adrMissing15s = if (!isDemoMode && adrMissingCond) {
+            if (adrMissingSinceElapsedMs == null) adrMissingSinceElapsedMs = nowElapsed
+            nowElapsed - adrMissingSinceElapsedMs!! >= 15_000L
+        } else {
+            adrMissingSinceElapsedMs = null
+            isDemoMode && adrMissingCond
+        }
+
+        // S17: Frozen accuracy history over >= 15s time span
         var frozenAccWithHighHdop = false
         if (!isDemoMode && gnss.hasFix && gnss.horizontalAccuracyM > 0f) {
-            accFreezeHistory.addLast(gnss.horizontalAccuracyM)
-            while (accFreezeHistory.size > 15) accFreezeHistory.removeFirst()
-            if (accFreezeHistory.size == 15 && gnss.hdop >= 3.0f && gnss.horizontalAccuracyM <= 1.5f) {
-                val minAcc = accFreezeHistory.minOrNull() ?: 0f
-                val maxAcc = accFreezeHistory.maxOrNull() ?: 0f
+            accFreezeHistory.addLast(nowElapsed to gnss.horizontalAccuracyM)
+            while (accFreezeHistory.isNotEmpty() && nowElapsed - accFreezeHistory.first().first > 18_000L) {
+                accFreezeHistory.removeFirst()
+            }
+            if (accFreezeHistory.size >= 5 &&
+                nowElapsed - accFreezeHistory.first().first >= 15_000L &&
+                gnss.hdop >= 3.0f &&
+                gnss.horizontalAccuracyM <= 1.5f
+            ) {
+                val minAcc = accFreezeHistory.minOf { it.second }
+                val maxAcc = accFreezeHistory.maxOf { it.second }
                 if (maxAcc - minAcc < 0.01f) {
                     frozenAccWithHighHdop = true
                 }
@@ -397,14 +585,33 @@ class SecurityMonitorEngine(
             accFreezeHistory.clear()
         }
 
-        // 8. Network / Device integrity flags & LinkProperties DNS inspection
+        // 8. Network / Device integrity flags & LinkProperties DNS inspection (S2, S7)
         val netFlags = readNetworkFlags()
+        val activeDataPlmn = when {
+            cellular.sim2.isDataActive && cellular.sim2.plmn.isNotBlank() -> cellular.sim2.plmn
+            cellular.sim1.isDataActive && cellular.sim1.plmn.isNotBlank() -> cellular.sim1.plmn
+            cellular.sim1.plmn.isNotBlank() -> cellular.sim1.plmn
+            else -> ""
+        }
+        var dnsChangedWithinPlmn = false
+        if (!isDemoMode && activeDataPlmn.isNotBlank() && netFlags.dnsServers.isNotEmpty()) {
+            val initialDns = firstDnsByPlmn[activeDataPlmn]
+            if (initialDns == null) {
+                firstDnsByPlmn[activeDataPlmn] = netFlags.dnsServers
+            } else if (initialDns != netFlags.dnsServers) {
+                dnsChangedWithinPlmn = true
+            }
+        }
+
         val devOpts = try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
         } catch (_: Exception) { false }
         val adbOn = try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.ADB_ENABLED, 0) == 1
         } catch (_: Exception) { false }
+        val autoTimeEnabled = try {
+            Settings.Global.getInt(context.contentResolver, Settings.Global.AUTO_TIME, 1) == 1
+        } catch (_: Exception) { true }
 
         val effectiveNtpMs = if (isDemoMode) {
             nowEpoch
@@ -412,6 +619,7 @@ class SecurityMonitorEngine(
             ntpOffsetFromElapsedMs?.let { nowElapsed + it }
         }
 
+        // S7: Return null if GNSS fix or hardware UTC is older than 3000ms
         val alignedFixTimeMs = if (isDemoMode) {
             nowEpoch
         } else {
@@ -419,8 +627,8 @@ class SecurityMonitorEngine(
             val capElapsed = gnss.fixElapsedMs
             if (raw != null && capElapsed != null) {
                 val age = nowElapsed - capElapsed
-                if (age in 0L..8000L) raw + age else raw
-            } else raw
+                if (age in 0L..3000L) raw + age else null
+            } else null
         }
         val alignedHwUtcMs = if (isDemoMode) {
             nowEpoch
@@ -429,17 +637,42 @@ class SecurityMonitorEngine(
             val capElapsed = gnss.gnssHardwareUtcElapsedMs
             if (raw != null && capElapsed != null) {
                 val age = nowElapsed - capElapsed
-                if (age in 0L..8000L) raw + age else raw
-            } else raw
+                if (age in 0L..3000L) raw + age else null
+            } else null
         }
+
+        // S1: Query cached BTS density / TAC proximity if GNSS fix is available
+        val density1 = if (!isDemoMode && gnss.hasFix && cellular.sim1.isServing) {
+            btsDensityLookup?.invoke(
+                cellular.sim1.plmn,
+                cellular.sim1.tac,
+                cellular.sim1.ci,
+                cellular.sim1.btsMatch != null,
+                gnss.latitude,
+                gnss.longitude
+            ) ?: BtsDensityResult()
+        } else BtsDensityResult()
+
+        val density2 = if (!isDemoMode && gnss.hasFix && cellular.sim2.isServing) {
+            btsDensityLookup?.invoke(
+                cellular.sim2.plmn,
+                cellular.sim2.tac,
+                cellular.sim2.ci,
+                cellular.sim2.btsMatch != null,
+                gnss.latitude,
+                gnss.longitude
+            ) ?: BtsDensityResult()
+        } else BtsDensityResult()
 
         val timeDiag = TimeSyncDiagnostics(
             ntpTimeMs = effectiveNtpMs,
             ntpServer = if (isDemoMode) "demo.ntp.vut.cz" else ntpServerName,
             ntpRttMs = if (isDemoMode) 12L else ntpRttMs,
             ntpStratum = if (isDemoMode) 2 else ntpStratum,
+            ntpValidServersCount = if (isDemoMode) 3 else ntpValidServersCount,
             ntpError = if (isDemoMode) null else ntpError,
             lastNtpSyncEpochMs = if (isDemoMode) nowEpoch else lastNtpSyncEpochMs,
+            lastNtpSyncElapsedMs = if (isDemoMode) nowElapsed else lastNtpSyncElapsedMs,
             isNtpSyncing = !isDemoMode && isNtpSyncing,
             systemTimeMs = nowEpoch,
             gnssFixTimeMs = alignedFixTimeMs,
@@ -450,7 +683,7 @@ class SecurityMonitorEngine(
         )
 
         val ctxSnap = SecurityContextSnapshot(
-            imuStationarySeconds = imuStationaryStreakSec,
+            imuStationarySeconds = imuStationarySec,
             isImuStationaryNow = isStationaryImu && !isDemoMode,
             baroAltDelta5sM = baroAltDelta,
             gnssAltDelta5sM = gnssAltDelta,
@@ -480,7 +713,23 @@ class SecurityMonitorEngine(
             dnsServers = netFlags.dnsServers,
             hasPrivateCellularDns = netFlags.hasPrivateCellularDns,
             hasCaptivePortal = netFlags.hasCaptivePortal,
-            isCellularDataSuspended = netFlags.isCellularDataSuspended
+            isCellularDataSuspended = netFlags.isCellularDataSuspended,
+            gnssSpeedDeltaWindowMps = gnssSpeedDeltaWindowMps,
+            isAutoTimeEnabled = autoTimeEnabled,
+            nmeaMismatchConsecutiveEpochs = if (isDemoMode) 3 else nmeaMismatchStreak,
+            l1OnlySustained10s = l1Only10s,
+            constellationDropSustained10s = constDrop10s,
+            adrMissingSustained15s = adrMissing15s,
+            sim1PowerVsTaFsplSustained5s = if (isDemoMode) false else sim1Fspl5s,
+            sim2PowerVsTaFsplSustained5s = if (isDemoMode) false else sim2Fspl5s,
+            sim1RfJamCriticalSustained5s = if (isDemoMode) true else sim1Jam5s,
+            sim2RfJamCriticalSustained5s = if (isDemoMode) true else sim2Jam5s,
+            dualSimJamSustained10s = dualJam10s,
+            sim1UnknownInDenseDb = density1.unknownInDenseDb,
+            sim2UnknownInDenseDb = density2.unknownInDenseDb,
+            sim1TacNotInDbNear5km = density1.tacNotInDbNear5km,
+            sim2TacNotInDbNear5km = density2.tacNotInDbNear5km,
+            dnsChangedWithinPlmn = dnsChangedWithinPlmn
         )
 
         val evaluated = SecurityAnalyzer.evaluate(
@@ -491,15 +740,80 @@ class SecurityMonitorEngine(
             simulatedAttack = if (isDemoMode) simulatedAttack else SimulatedAttackType.NONE
         )
 
-        // Record new WARNING / CRITICAL incidents into timeline
-        recordIncidents(evaluated.checks, nowEpoch)
+        // Record new WARNING / CRITICAL incidents into timeline (using monotonic cooldown)
+        recordIncidents(evaluated.checks, nowEpoch, nowElapsed)
 
         val currentIncidents = synchronized(incidents) { incidents.toList() }
-        _securityState.value = evaluated.copy(
-            recentIncidents = currentIncidents,
-            isDeepScanning = isDeepScanning,
-            lastDeepScanTimeMs = lastDeepScanTimeMs
-        )
+        _securityState.update {
+            evaluated.copy(
+                recentIncidents = currentIncidents,
+                isDeepScanning = isDeepScanning,
+                lastDeepScanTimeMs = lastDeepScanTimeMs
+            )
+        }
+    }
+
+    private fun updateFsplOverTaTimer(
+        sim: SimCellInfo,
+        nowElapsed: Long,
+        startMs: Long?,
+        lastTa: Int?,
+        update: (Long?, Int?) -> Unit
+    ): Boolean {
+        val ta = sim.timingAdvance
+        val rsrp = sim.rsrp
+        if (!sim.isServing || ta == null || rsrp == null) {
+            update(null, null)
+            return false
+        }
+        val taStepM = if (ta > 0 && (sim.estimatedDistanceM ?: 0.0) > 0.0) sim.estimatedDistanceM!! / ta else 78.12
+        val dMin = max(50.0, (ta - 1).coerceAtLeast(0) * taStepM)
+        val freq = (sim.dlFreqMhz ?: sim.btsMatch?.let { BtsGeoUtils.bandToApproxFreqMhz(it.dbBand) } ?: 700.0).coerceIn(450.0, 6000.0)
+        val fsplDb = BtsGeoUtils.calculateFsplDb(freq, dMin) ?: run {
+            update(null, ta)
+            return false
+        }
+        val rsrpMax = 40.0 - fsplDb
+        val taStable = lastTa == null || abs(ta - lastTa) <= 1
+        return if (rsrp > rsrpMax + 10.0 && taStable) {
+            val start = startMs ?: nowElapsed
+            update(start, ta)
+            nowElapsed - start >= 5000L
+        } else {
+            update(null, ta)
+            false
+        }
+    }
+
+    private fun updateRfJamCritTimer(
+        sim: SimCellInfo,
+        nowElapsed: Long,
+        sinceMs: Long?,
+        update: (Long?) -> Unit
+    ): Boolean {
+        if (!sim.isServing || sim.rssi == null || sim.rsrp == null) {
+            update(null)
+            return false
+        }
+        val nRb = when (sim.channelBandwidthKhz) {
+            1400 -> 6
+            3000 -> 15
+            5000 -> 25
+            10000 -> 50
+            15000 -> 75
+            20000 -> 100
+            else -> 100
+        }
+        val expGap = 10.0 * kotlin.math.log10(12.0 * nRb.toDouble())
+        val gap = sim.rssi - sim.rsrp
+        return if (gap > expGap + 9.0 && (sim.sinr ?: 10f) < 0f) {
+            val start = sinceMs ?: nowElapsed
+            update(start)
+            nowElapsed - start >= 5000L
+        } else {
+            update(null)
+            false
+        }
     }
 
     private fun trackTacChange(
@@ -528,35 +842,53 @@ class SecurityMonitorEngine(
         isStationary: Boolean,
         stationarySec: Int,
         nowElapsed: Long,
-        baseline: TaBaseline?,
-        updateBaseline: (TaBaseline?) -> Unit,
-        heldUntil: Long,
-        updateHeldUntil: (Long) -> Unit,
-        heldDetail: String?,
-        updateHeldDetail: (String?) -> Unit
+        tracker: TaTrackerState
     ): Pair<Boolean, String?> {
         val currentTa = sim.timingAdvance
-        if (!sim.isServing || currentTa == null || !isStationary) {
-            if (!isStationary) updateBaseline(null)
-            return (nowElapsed < heldUntil) to (if (nowElapsed < heldUntil) heldDetail else null)
-        }
-        if (baseline == null) {
-            if (stationarySec >= 10) {
-                updateBaseline(TaBaseline(currentTa, sim.ci, sim.pci))
+        if (!isStationary) {
+            if (tracker.movingSinceElapsedMs == null) {
+                tracker.movingSinceElapsedMs = nowElapsed
+            } else if (nowElapsed - tracker.movingSinceElapsedMs!! >= 3000L) {
+                tracker.taSamples.clear()
+                tracker.baselineMedianTa = null
+                tracker.lastCi = ""
+                tracker.lastPci = -1
             }
-        } else {
-            val cellSwitched = sim.ci != baseline.ci || sim.pci != baseline.pci
-            if (baseline.ta - currentTa >= 4 && currentTa <= 2 && (cellSwitched || sim.neighbors.isEmpty())) {
-                val detail = "TA ${baseline.ta} → $currentTa (PCI ${baseline.pci}→${sim.pci})"
-                updateHeldDetail(detail)
-                updateHeldUntil(nowElapsed + 90_000L)
-                updateBaseline(TaBaseline(currentTa, sim.ci, sim.pci))
-                return true to detail
-            } else if (!cellSwitched && currentTa > baseline.ta) {
-                updateBaseline(TaBaseline(currentTa, sim.ci, sim.pci))
-            }
+            return (nowElapsed < tracker.heldUntilElapsedMs) to (if (nowElapsed < tracker.heldUntilElapsedMs) tracker.heldDetail else null)
         }
-        return (nowElapsed < heldUntil) to (if (nowElapsed < heldUntil) heldDetail else null)
+        tracker.movingSinceElapsedMs = null
+
+        if (!sim.isServing || currentTa == null) {
+            return (nowElapsed < tracker.heldUntilElapsedMs) to (if (nowElapsed < tracker.heldUntilElapsedMs) tracker.heldDetail else null)
+        }
+
+        // Keep 15s stationary TA history and derive median baseline (S18)
+        tracker.taSamples.addLast(nowElapsed to currentTa)
+        while (tracker.taSamples.isNotEmpty() && nowElapsed - tracker.taSamples.first().first > 15_000L) {
+            tracker.taSamples.removeFirst()
+        }
+        val baseMedian = tracker.baselineMedianTa
+        val cellSwitched = tracker.lastCi.isNotEmpty() && (sim.ci != tracker.lastCi || sim.pci != tracker.lastPci)
+
+        if (baseMedian != null && baseMedian - currentTa >= 4 && currentTa <= 2 && (cellSwitched || sim.neighbors.isEmpty())) {
+            val detail = "TA $baseMedian → $currentTa (PCI ${tracker.lastPci}→${sim.pci})"
+            tracker.heldDetail = detail
+            tracker.heldUntilElapsedMs = nowElapsed + 90_000L
+            tracker.taSamples.clear()
+            tracker.taSamples.addLast(nowElapsed to currentTa)
+            tracker.baselineMedianTa = currentTa
+            tracker.lastCi = sim.ci
+            tracker.lastPci = sim.pci
+            return true to detail
+        }
+
+        if (stationarySec >= 10 && tracker.taSamples.isNotEmpty()) {
+            val sorted = tracker.taSamples.map { it.second }.sorted()
+            tracker.baselineMedianTa = sorted[sorted.size / 2]
+            tracker.lastCi = sim.ci
+            tracker.lastPci = sim.pci
+        }
+        return (nowElapsed < tracker.heldUntilElapsedMs) to (if (nowElapsed < tracker.heldUntilElapsedMs) tracker.heldDetail else null)
     }
 
     private data class NetworkFlags(
@@ -601,8 +933,14 @@ class SecurityMonitorEngine(
             ) {
                 try {
                     val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+                    val activeSubId = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        try { SubscriptionManager.getActiveDataSubscriptionId() } catch (_: Exception) { -1 }
+                    } else {
+                        try { SubscriptionManager.getDefaultDataSubscriptionId() } catch (_: Exception) { -1 }
+                    }
+                    val subTm = if (activeSubId != -1) tm?.createForSubscriptionId(activeSubId) else tm
                     @Suppress("DEPRECATION")
-                    tm?.dataState == TelephonyManager.DATA_SUSPENDED
+                    (subTm ?: tm)?.dataState == TelephonyManager.DATA_SUSPENDED
                 } catch (_: Exception) {
                     false
                 }
@@ -621,13 +959,13 @@ class SecurityMonitorEngine(
         }
     }
 
-    private fun recordIncidents(checks: List<SecurityCheckResult>, nowEpoch: Long) {
+    private fun recordIncidents(checks: List<SecurityCheckResult>, nowEpoch: Long, nowElapsed: Long) {
         synchronized(incidents) {
             for (chk in checks) {
                 if (chk.severity == ThreatSeverity.WARNING || chk.severity == ThreatSeverity.CRITICAL) {
-                    val lastMs = lastIncidentByCheckId[chk.id] ?: 0L
-                    if (nowEpoch - lastMs >= 30_000L) {
-                        lastIncidentByCheckId[chk.id] = nowEpoch
+                    val lastMs = lastIncidentByCheckId[chk.id] ?: -60_000L
+                    if (nowElapsed - lastMs >= 30_000L) {
+                        lastIncidentByCheckId[chk.id] = nowElapsed
                         incidents.add(
                             0,
                             SecurityIncident(

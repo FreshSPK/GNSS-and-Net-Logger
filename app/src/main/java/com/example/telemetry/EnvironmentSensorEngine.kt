@@ -19,6 +19,7 @@ import com.example.model.MotionSensorState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.sqrt
@@ -109,6 +110,7 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val pressureSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_PRESSURE)
     private val accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    private val gravitySensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
     private val gyroSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
     private val magSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
     private val stepDetectorSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
@@ -122,9 +124,14 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
     private val inclinationMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
     private var hasGravity = false
+    private var hasHardwareGravity = false
     private var hasGeomagnetic = false
     @Volatile
     private var isStarted = false
+    @Volatile
+    private var isLowPowerMode = false
+    @Volatile
+    private var hwStepDetectorRegistered = false
     private var lastEmitMs = 0L
     private var sensorThread: android.os.HandlerThread? = null
     private var sensorHandler: android.os.Handler? = null
@@ -136,8 +143,8 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, intent: Intent?) {
             val i = intent ?: return
-            val tempRaw = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
-            val tempC = if (tempRaw > 0) tempRaw / 10.0f else null
+            val tempRaw = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            val tempC = if (tempRaw > -500) tempRaw / 10.0f else null
             val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
             val levelPct = if (level >= 0 && scale > 0) (level * 100 / scale) else null
@@ -145,15 +152,16 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
             val status = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
 
-            val cur = _envState.value
-            _envState.value = cur.copy(
-                battery = BatteryState(
-                    temperatureC = tempC,
-                    levelPct = levelPct,
-                    voltageMv = if (voltage > 0) voltage else null,
-                    isCharging = isCharging
+            _envState.update { cur ->
+                cur.copy(
+                    battery = BatteryState(
+                        temperatureC = tempC,
+                        levelPct = levelPct,
+                        voltageMv = if (voltage > 0) voltage else null,
+                        isCharging = isCharging
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -166,21 +174,7 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
         val handler = android.os.Handler(thread.looper)
         sensorThread = thread
         sensorHandler = handler
-
-        pressureSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, handler) }
-        accelSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, handler) }
-        gyroSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, handler) }
-        magSensor?.let { sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, handler) }
-
-        val canUseHwSteps = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
-        if (canUseHwSteps) {
-            try {
-                stepDetectorSensor?.let {
-                    sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI, handler)
-                }
-            } catch (_: SecurityException) {}
-        }
+        registerSensorsOnHandler(handler)
 
         try {
             if (!isBatteryRegistered) {
@@ -190,9 +184,47 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
         } catch (_: Exception) {}
     }
 
+    fun setLowPowerMode(lowPower: Boolean) {
+        if (isLowPowerMode == lowPower) return
+        isLowPowerMode = lowPower
+        val handler = sensorHandler ?: return
+        if (!isStarted) return
+        handler.post {
+            sensorManager?.unregisterListener(this)
+            hwStepDetectorRegistered = false
+            registerSensorsOnHandler(handler)
+        }
+    }
+
+    private fun registerSensorsOnHandler(handler: android.os.Handler) {
+        val delayUs = if (isLowPowerMode) SensorManager.SENSOR_DELAY_NORMAL else SensorManager.SENSOR_DELAY_UI
+        val maxLatencyUs = if (isLowPowerMode) 2_000_000 else 0
+        pressureSensor?.let { sensorManager?.registerListener(this, it, delayUs, maxLatencyUs, handler) }
+        accelSensor?.let { sensorManager?.registerListener(this, it, delayUs, maxLatencyUs, handler) }
+        gravitySensor?.let { sensorManager?.registerListener(this, it, delayUs, maxLatencyUs, handler) }
+        gyroSensor?.let { sensorManager?.registerListener(this, it, delayUs, maxLatencyUs, handler) }
+        magSensor?.let { sensorManager?.registerListener(this, it, delayUs, maxLatencyUs, handler) }
+
+        val canUseHwSteps = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACTIVITY_RECOGNITION) == PackageManager.PERMISSION_GRANTED
+        if (canUseHwSteps) {
+            try {
+                stepDetectorSensor?.let {
+                    hwStepDetectorRegistered = sensorManager?.registerListener(this, it, delayUs, maxLatencyUs, handler) == true
+                }
+            } catch (_: SecurityException) {
+                hwStepDetectorRegistered = false
+            }
+        } else {
+            hwStepDetectorRegistered = false
+        }
+    }
+
     fun stop() {
         if (!isStarted) return
         isStarted = false
+        hwStepDetectorRegistered = false
+        hasHardwareGravity = false
         sensorManager?.unregisterListener(this)
         try {
             sensorThread?.quitSafely()
@@ -212,39 +244,49 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
     }
 
     fun setQnh(qnhHpa: Float) {
-        val current = _envState.value
-        val alt = current.pressureHpa?.let { calculateBarometricAltitude(it, qnhHpa) }
-        _envState.value = current.copy(baseQnhHpa = qnhHpa, relativeAltitudeM = alt)
+        _envState.update { current ->
+            val alt = current.pressureHpa?.let { calculateBarometricAltitude(it, qnhHpa) }
+            current.copy(baseQnhHpa = qnhHpa, relativeAltitudeM = alt)
+        }
     }
 
     fun resetToLiveDefaults() {
-        val qnh = _envState.value.baseQnhHpa
-        stationaryTracker.reset()
-        hasAccelSample = false
-        hasGyroSample = false
-        hasMagSample = false
-        hasGravity = false
-        hasGeomagnetic = false
-        stepPeakTimestampsMs.clear()
-        lastStepRecordedMs = 0L
-        _envState.value = EnvironmentState(baseQnhHpa = qnh)
+        val handler = sensorHandler
+        val resetBlock = Runnable {
+            stationaryTracker.reset()
+            hasAccelSample = false
+            hasGyroSample = false
+            hasMagSample = false
+            hasGravity = false
+            hasHardwareGravity = false
+            hasGeomagnetic = false
+            stepPeakTimestampsMs.clear()
+            lastStepRecordedMs = 0L
+            _envState.update { EnvironmentState(baseQnhHpa = it.baseQnhHpa) }
+        }
+        if (handler != null) {
+            handler.post(resetBlock)
+        } else {
+            resetBlock.run()
+        }
     }
 
     fun updateDemoPressure(pressureHpa: Float, qnhHpa: Float) {
         val alt = calculateBarometricAltitude(pressureHpa, qnhHpa)
-        val curBattery = _envState.value.battery
-        _envState.value = _envState.value.copy(
-            pressureHpa = pressureHpa,
-            baseQnhHpa = qnhHpa,
-            relativeAltitudeM = alt,
-            seaLevelPressureHpa = pressureHpa + 32.5f,
-            battery = curBattery.copy(
-                temperatureC = 30.2f,
-                levelPct = 85,
-                voltageMv = 4050,
-                isCharging = false
+        _envState.update { cur ->
+            cur.copy(
+                pressureHpa = pressureHpa,
+                baseQnhHpa = qnhHpa,
+                relativeAltitudeM = alt,
+                seaLevelPressureHpa = pressureHpa + 32.5f,
+                battery = cur.battery.copy(
+                    temperatureC = 30.2f,
+                    levelPct = 85,
+                    voltageMv = 4050,
+                    isCharging = false
+                )
             )
-        )
+        }
     }
 
     fun updateDemoMotion(
@@ -262,24 +304,26 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
         stationaryDurationSec: Int = 0
     ) {
         val mag = sqrt(ax * ax + ay * ay + az * az)
-        _envState.value = _envState.value.copy(
-            motion = MotionSensorState(
-                accelX = ax,
-                accelY = ay,
-                accelZ = az,
-                accelMagnitude = mag,
-                gyroX = gx,
-                gyroY = gy,
-                gyroZ = gz,
-                compassAzimuthDeg = azimuth,
-                verticalYawRadPerSec = verticalYawRadPerSec,
-                magneticFieldUt = magneticFieldUt,
-                stepsLast6s = stepsLast6s,
-                isWalkingDetected = stepsLast6s >= 4,
-                isStationary = isStationary,
-                stationaryDurationSec = stationaryDurationSec
+        _envState.update {
+            it.copy(
+                motion = MotionSensorState(
+                    accelX = ax,
+                    accelY = ay,
+                    accelZ = az,
+                    accelMagnitude = mag,
+                    gyroX = gx,
+                    gyroY = gy,
+                    gyroZ = gz,
+                    compassAzimuthDeg = azimuth,
+                    verticalYawRadPerSec = verticalYawRadPerSec,
+                    magneticFieldUt = magneticFieldUt,
+                    stepsLast6s = stepsLast6s,
+                    isWalkingDetected = stepsLast6s >= 4,
+                    isStationary = isStationary,
+                    stationaryDurationSec = stationaryDurationSec
+                )
             )
-        )
+        }
     }
 
     private var latestAx = 0f
@@ -302,23 +346,41 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
             Sensor.TYPE_PRESSURE -> {
                 if (e.values.isEmpty()) return
                 val pressure = e.values[0]
-                val qnh = _envState.value.baseQnhHpa
-                val relativeAlt = calculateBarometricAltitude(pressure, qnh)
-                _envState.value = _envState.value.copy(
-                    pressureHpa = pressure,
-                    relativeAltitudeM = relativeAlt
-                )
+                _envState.update { cur ->
+                    val relativeAlt = calculateBarometricAltitude(pressure, cur.baseQnhHpa)
+                    cur.copy(
+                        pressureHpa = pressure,
+                        relativeAltitudeM = relativeAlt
+                    )
+                }
+            }
+            Sensor.TYPE_GRAVITY -> {
+                if (e.values.size < 3) return
+                System.arraycopy(e.values, 0, gravityValues, 0, 3)
+                hasHardwareGravity = true
+                hasGravity = true
+                computeOrientationInternal()
             }
             Sensor.TYPE_ACCELEROMETER -> {
                 if (e.values.size < 3) return
-                System.arraycopy(e.values, 0, gravityValues, 0, 3)
-                hasGravity = true
+                if (!hasHardwareGravity) {
+                    if (!hasGravity) {
+                        System.arraycopy(e.values, 0, gravityValues, 0, 3)
+                    } else {
+                        for (idx in 0..2) {
+                            gravityValues[idx] = 0.9f * gravityValues[idx] + 0.1f * e.values[idx]
+                        }
+                    }
+                    hasGravity = true
+                }
                 hasAccelSample = true
                 latestAx = e.values[0]
                 latestAy = e.values[1]
                 latestAz = e.values[2]
                 latestMag = sqrt(latestAx * latestAx + latestAy * latestAy + latestAz * latestAz)
-                updateAccelStepCadence(latestMag)
+                if (!hwStepDetectorRegistered) {
+                    updateAccelStepCadence(latestMag)
+                }
                 computeOrientationInternal()
                 maybeEmitMotionState()
             }
@@ -335,9 +397,9 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
                             gravityValues[2] * gravityValues[2]
                     )
                     if (gNorm > 2f) {
-                        (latestGx * gravityValues[0] + latestGy * gravityValues[1] + latestGz * gravityValues[2]) / gNorm
-                    } else latestGz
-                } else latestGz
+                        -(latestGx * gravityValues[0] + latestGy * gravityValues[1] + latestGz * gravityValues[2]) / gNorm
+                    } else -latestGz
+                } else -latestGz
                 maybeEmitMotionState()
             }
             Sensor.TYPE_MAGNETIC_FIELD -> {
@@ -425,25 +487,26 @@ class EnvironmentSensorEngine(private val context: Context) : SensorEventListene
         }
         lastEmitMs = now
 
-        val cur = _envState.value
-        _envState.value = cur.copy(
-            motion = cur.motion.copy(
-                accelX = latestAx,
-                accelY = latestAy,
-                accelZ = latestAz,
-                accelMagnitude = latestMag,
-                gyroX = latestGx,
-                gyroY = latestGy,
-                gyroZ = latestGz,
-                compassAzimuthDeg = latestAzimuth,
-                verticalYawRadPerSec = latestVerticalYaw,
-                magneticFieldUt = latestMagFieldUt,
-                stepsLast6s = stepsCount,
-                isWalkingDetected = stepsCount >= 4,
-                isStationary = isStationary,
-                stationaryDurationSec = stationarySec
+        _envState.update { cur ->
+            cur.copy(
+                motion = cur.motion.copy(
+                    accelX = latestAx,
+                    accelY = latestAy,
+                    accelZ = latestAz,
+                    accelMagnitude = latestMag,
+                    gyroX = latestGx,
+                    gyroY = latestGy,
+                    gyroZ = latestGz,
+                    compassAzimuthDeg = latestAzimuth,
+                    verticalYawRadPerSec = latestVerticalYaw,
+                    magneticFieldUt = latestMagFieldUt,
+                    stepsLast6s = stepsCount,
+                    isWalkingDetected = stepsCount >= 4,
+                    isStationary = isStationary,
+                    stationaryDurationSec = stationarySec
+                )
             )
-        )
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}

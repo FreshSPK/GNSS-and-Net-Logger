@@ -18,6 +18,7 @@ import androidx.room.PrimaryKey
     indices = [
         Index("sessionId"),
         Index("timestampMs"),
+        Index(value = ["sessionId", "timestampMs"]),
         Index("latitude", "longitude")
     ]
 )

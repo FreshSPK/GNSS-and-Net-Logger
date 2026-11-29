@@ -1,5 +1,6 @@
 package com.example.ui.tabs
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -25,6 +26,24 @@ import com.example.ui.components.RealtimeSparklineChart
 import com.example.ui.theme.*
 import java.util.Locale
 
+private data class ChartSeriesBundle(
+    val timestamps: List<Long>,
+    val rsrpSim1: List<Float?>,
+    val rsrpSim2: List<Float?>,
+    val sinrSim1: List<Float?>,
+    val sinrSim2: List<Float?>,
+    val speed: List<Float>,
+    val satsUsed: List<Float>,
+    val satsInView: List<Float>,
+    val pdop: List<Float?>,
+    val agc: List<Float>,
+    val ping: List<Float?>,
+    val accel: List<Float>,
+    val gyro: List<Float>,
+    val compass: List<Float>,
+    val batteryTemp: List<Float?>
+)
+
 @Composable
 fun ChartsTab(
     chartPoints: List<ChartPoint>,
@@ -35,53 +54,79 @@ fun ChartsTab(
 ) {
     val isCs = lang != "EN"
 
+    BackHandler(enabled = historicalRecords != null) {
+        onClearHistorical()
+    }
+
     // Convert historical records if viewing from History tab; otherwise use live ring buffer
     val effectivePoints = remember(chartPoints, historicalRecords) {
-        if (historicalRecords != null && historicalRecords.isNotEmpty()) {
-            // Downsample gracefully if > 240 points for crisp sparkline rendering
-            val step = (historicalRecords.size / 240).coerceAtLeast(1)
-            historicalRecords.filterIndexed { idx, _ -> idx % step == 0 || idx == historicalRecords.lastIndex }
-                .map { r ->
-                    ChartPoint(
-                        timestampMs = r.timestampMs,
-                        rsrp = r.sim1Rsrp?.toFloat(),
-                        rsrpSim2 = r.sim2Rsrp?.toFloat(),
-                        sinrSim1 = r.sim1Sinr,
-                        sinrSim2 = r.sim2Sinr,
-                        speedKmh = r.speedKmh,
-                        satCount = r.satellitesUsedInFix,
-                        satInViewCount = r.satellitesInView,
-                        pdop = if (r.satellitesUsedInFix >= 4 && r.pdop > 0f && r.pdop < 9.0f) r.pdop else null,
-                        agcScore = r.agcInterferenceScore,
-                        pingMs = r.pingRttMs?.toFloat(),
-                        accelMagnitude = 9.81f,
-                        gyroZ = 0f,
-                        compassAzimuth = r.bearingDeg,
-                        batteryTempC = r.batteryTempC,
-                        sim1Operator = r.sim1Operator.ifBlank { "SIM 1" },
-                        sim2Operator = r.sim2Operator.ifBlank { "SIM 2" }
-                    )
-                }
+        if (historicalRecords != null) {
+            if (historicalRecords.isEmpty()) {
+                emptyList()
+            } else {
+                val step = (historicalRecords.size / 240).coerceAtLeast(1)
+                historicalRecords.filterIndexed { idx, _ -> idx % step == 0 || idx == historicalRecords.lastIndex }
+                    .map { r ->
+                        ChartPoint(
+                            timestampMs = r.timestampMs,
+                            rsrp = r.sim1Rsrp?.toFloat(),
+                            rsrpSim2 = r.sim2Rsrp?.toFloat(),
+                            sinrSim1 = r.sim1Sinr,
+                            sinrSim2 = r.sim2Sinr,
+                            speedKmh = r.speedKmh,
+                            satCount = r.satellitesUsedInFix,
+                            satInViewCount = r.satellitesInView,
+                            pdop = if (r.satellitesUsedInFix >= 4 && r.pdop > 0f && r.pdop < 9.0f) r.pdop else null,
+                            agcScore = r.agcInterferenceScore,
+                            pingMs = r.pingRttMs?.toFloat(),
+                            accelMagnitude = 9.81f,
+                            gyroZ = 0f,
+                            compassAzimuth = r.bearingDeg,
+                            batteryTempC = r.batteryTempC,
+                            sim1Operator = r.sim1Operator.ifBlank { "SIM 1" },
+                            sim2Operator = r.sim2Operator.ifBlank { "SIM 2" }
+                        )
+                    }
+            }
         } else {
             chartPoints
         }
     }
 
-    val timestamps = effectivePoints.map { it.timestampMs }
-    val rsrpSim1Values = effectivePoints.map { it.rsrp }
-    val rsrpSim2Values = effectivePoints.map { it.rsrpSim2 }
-    val sinrSim1Values = effectivePoints.map { it.sinrSim1 }
-    val sinrSim2Values = effectivePoints.map { it.sinrSim2 }
-    val speedValues = effectivePoints.map { it.speedKmh }
-    val satValues = effectivePoints.map { it.satCount.toFloat() }
-    val satInViewValues = effectivePoints.map { it.satInViewCount.toFloat() }
-    val pdopValues = effectivePoints.map { it.pdop }
-    val agcValues = effectivePoints.map { it.agcScore }
-    val pingValues = effectivePoints.map { it.pingMs }
-    val accelValues = effectivePoints.map { it.accelMagnitude }
-    val gyroValues = effectivePoints.map { it.gyroZ }
-    val compassValues = effectivePoints.map { it.compassAzimuth }
-    val batteryTempValues = effectivePoints.map { it.batteryTempC }
+    val series = remember(effectivePoints) {
+        ChartSeriesBundle(
+            timestamps = effectivePoints.map { it.timestampMs },
+            rsrpSim1 = effectivePoints.map { it.rsrp },
+            rsrpSim2 = effectivePoints.map { it.rsrpSim2 },
+            sinrSim1 = effectivePoints.map { it.sinrSim1 },
+            sinrSim2 = effectivePoints.map { it.sinrSim2 },
+            speed = effectivePoints.map { it.speedKmh },
+            satsUsed = effectivePoints.map { it.satCount.toFloat() },
+            satsInView = effectivePoints.map { it.satInViewCount.toFloat() },
+            pdop = effectivePoints.map { it.pdop },
+            agc = effectivePoints.map { it.agcScore },
+            ping = effectivePoints.map { it.pingMs },
+            accel = effectivePoints.map { it.accelMagnitude },
+            gyro = effectivePoints.map { it.gyroZ },
+            compass = effectivePoints.map { it.compassAzimuth },
+            batteryTemp = effectivePoints.map { it.batteryTempC }
+        )
+    }
+    val timestamps = series.timestamps
+    val rsrpSim1Values = series.rsrpSim1
+    val rsrpSim2Values = series.rsrpSim2
+    val sinrSim1Values = series.sinrSim1
+    val sinrSim2Values = series.sinrSim2
+    val speedValues = series.speed
+    val satValues = series.satsUsed
+    val satInViewValues = series.satsInView
+    val pdopValues = series.pdop
+    val agcValues = series.agc
+    val pingValues = series.ping
+    val accelValues = series.accel
+    val gyroValues = series.gyro
+    val compassValues = series.compass
+    val batteryTempValues = series.batteryTemp
 
     val lastPoint = effectivePoints.lastOrNull()
     val lastRsrp1 = lastPoint?.rsrp?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
@@ -99,7 +144,7 @@ fun ChartsTab(
     val lastPing = lastPoint?.pingMs?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
     val lastAccel = lastPoint?.let { String.format(Locale.US, "%.2f", it.accelMagnitude) } ?: "—"
     val lastGyro = lastPoint?.let { String.format(Locale.US, "%.2f", it.gyroZ) } ?: "—"
-    val lastCompass = lastPoint?.let { String.format(Locale.US, "%.0f°", it.compassAzimuth) } ?: "—"
+    val lastCompass = lastPoint?.let { String.format(Locale.US, "%.0f", it.compassAzimuth) } ?: "—"
     val lastTemp = lastPoint?.batteryTempC?.let { String.format(Locale.US, "%.1f", it) } ?: "—"
 
     Column(

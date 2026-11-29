@@ -65,9 +65,10 @@ interface BtsDao {
                 existingMap[row.cellId] = row
             }
         }
-        val merged = towers.map { item ->
+        val merged = mutableListOf<BtsTowerEntity>()
+        for (item in towers) {
             val prev = existingMap[item.cellId]
-            if (prev == null) {
+            val mergedItem = if (prev == null) {
                 item
             } else {
                 val itemHasCoords = BtsGeoUtils.isValidCzechCoord(item.latitude, item.longitude)
@@ -103,8 +104,21 @@ interface BtsDao {
                     else -> item.band
                 }
 
+                val isCoarsePciZero = item.pci == 0 && (
+                    item.coordSource.equals("OPENCELLID", ignoreCase = true) ||
+                        item.coordSource.equals("BEACONDB", ignoreCase = true) ||
+                        item.locationName.startsWith("OpenCelliD") ||
+                        item.locationName.startsWith("BeaconDB")
+                    )
+                val mergedPci = when {
+                    item.pci > 0 -> item.pci
+                    item.pci == 0 && !isCoarsePciZero -> 0
+                    item.pci == 0 && prev.pci < 0 -> 0
+                    else -> prev.pci
+                }
+
                 item.copy(
-                    pci = if (item.pci > 0) item.pci else prev.pci,
+                    pci = mergedPci,
                     tac = if (item.tac > 0) item.tac else prev.tac,
                     band = mergedBand,
                     gsmCid = item.gsmCid.ifBlank { prev.gsmCid },
@@ -116,9 +130,27 @@ interface BtsDao {
                     coordSource = coordSrc
                 )
             }
+            existingMap[mergedItem.cellId] = ExistingCoordRow(
+                cellId = mergedItem.cellId,
+                pci = mergedItem.pci,
+                tac = mergedItem.tac,
+                band = mergedItem.band,
+                gsmCid = mergedItem.gsmCid,
+                updatedDate = mergedItem.updatedDate,
+                districtCode = mergedItem.districtCode,
+                locationName = mergedItem.locationName,
+                latitude = mergedItem.latitude,
+                longitude = mergedItem.longitude,
+                coordSource = mergedItem.coordSource
+            )
+            merged.add(mergedItem)
         }
-        upsertBatch(merged)
+        val deduplicated = merged.associateBy { it.cellId }.values.toList()
+        upsertBatch(deduplicated)
     }
+
+    @Query("SELECT * FROM bts_towers WHERE operatorPlmn = :plmn AND enodebId IN (:enodebIds)")
+    suspend fun findCoLocatedByEnodebBatch(plmn: String, enodebIds: List<Long>): List<BtsTowerEntity>
 
     /**
      * Applies eNodeB/gNodeB-level tower coordinates (e.g. from CellMapper eNB CSV exports).
@@ -128,34 +160,39 @@ interface BtsDao {
     @Transaction
     suspend fun applyEnodebTowersPreservingPriority(plmn: String, anchors: List<BtsTowerEntity>) {
         if (anchors.isEmpty()) return
-        val toInsert = mutableListOf<BtsTowerEntity>()
-        for (anchor in anchors) {
-            if (anchor.enodebId <= 0L) continue
-            val existing = findCoLocatedByEnodeb(plmn, anchor.enodebId)
-            if (existing.isEmpty()) {
-                toInsert.add(anchor)
+        val validAnchors = anchors.filter { it.enodebId > 0L }
+        if (validAnchors.isEmpty()) return
+        val existingByEnb = mutableMapOf<Long, MutableList<BtsTowerEntity>>()
+        for (chunk in validAnchors.map { it.enodebId }.distinct().chunked(450)) {
+            findCoLocatedByEnodebBatch(plmn, chunk).forEach { row ->
+                existingByEnb.getOrPut(row.enodebId) { mutableListOf() }.add(row)
+            }
+        }
+        val toInsert = LinkedHashMap<Long, BtsTowerEntity>()
+        for (anchor in validAnchors) {
+            val existing = existingByEnb[anchor.enodebId]
+            if (existing.isNullOrEmpty()) {
+                toInsert[anchor.cellId] = anchor
             } else {
                 val newPrio = BtsGeoUtils.coordSourcePriority(anchor.coordSource)
                 for (row in existing) {
                     val prevHas = BtsGeoUtils.isValidCzechCoord(row.latitude, row.longitude)
                     val prevPrio = BtsGeoUtils.coordSourcePriority(row.coordSource)
                     if (!prevHas || newPrio >= prevPrio) {
-                        toInsert.add(
-                            row.copy(
-                                latitude = anchor.latitude,
-                                longitude = anchor.longitude,
-                                coordSource = anchor.coordSource,
-                                locationName = if (row.locationName.isBlank()) anchor.locationName else row.locationName,
-                                band = if (row.band.isBlank()) anchor.band else row.band,
-                                tac = if (row.tac <= 0 && anchor.tac > 0) anchor.tac else row.tac
-                            )
+                        toInsert[row.cellId] = row.copy(
+                            latitude = anchor.latitude,
+                            longitude = anchor.longitude,
+                            coordSource = anchor.coordSource,
+                            locationName = if (row.locationName.isBlank()) anchor.locationName else row.locationName,
+                            band = if (row.band.isBlank()) anchor.band else row.band,
+                            tac = if (row.tac <= 0 && anchor.tac > 0) anchor.tac else row.tac
                         )
                     }
                 }
             }
         }
         if (toInsert.isNotEmpty()) {
-            upsertBatch(toInsert)
+            upsertBatch(toInsert.values.toList())
         }
     }
 
@@ -218,14 +255,71 @@ interface BtsDao {
             "WHERE (:plmn IS NULL OR operatorPlmn = :plmn) " +
             "AND (:query = '' OR locationName LIKE '%' || :query || '%' " +
             "OR districtCode LIKE '%' || :query || '%' " +
-            "OR coordSource LIKE '%' || :query || '%' " +
-            "OR CAST(cellId AS TEXT) LIKE '%' || :query || '%' " +
-            "OR CAST(enodebId AS TEXT) LIKE '%' || :query || '%' " +
-            "OR CAST(pci AS TEXT) = :query) " +
+            "OR coordSource LIKE '%' || :query || '%') " +
             "ORDER BY CASE WHEN latitude IS NOT NULL THEN 0 ELSE 1 END, cellId ASC " +
             "LIMIT :limit"
     )
-    suspend fun searchTowers(query: String, plmn: String?, limit: Int = 120): List<BtsTowerEntity>
+    suspend fun searchTowersText(query: String, plmn: String?, limit: Int = 120): List<BtsTowerEntity>
+
+    @Query(
+        "SELECT * FROM bts_towers " +
+            "WHERE (:plmn IS NULL OR operatorPlmn = :plmn) " +
+            "AND (cellId = :num OR enodebId = :num OR pci = :num) " +
+            "ORDER BY CASE WHEN latitude IS NOT NULL THEN 0 ELSE 1 END, cellId ASC " +
+            "LIMIT :limit"
+    )
+    suspend fun searchTowersNumeric(num: Long, plmn: String?, limit: Int = 120): List<BtsTowerEntity>
+
+    suspend fun searchTowers(query: String, plmn: String?, limit: Int = 120): List<BtsTowerEntity> {
+        val trimmed = query.trim()
+        val numeric = trimmed.toLongOrNull()
+        return if (numeric != null) {
+            searchTowersNumeric(numeric, plmn, limit)
+        } else {
+            searchTowersText(trimmed, plmn, limit)
+        }
+    }
+
+    @Query(
+        "SELECT COUNT(*) FROM bts_towers " +
+            "WHERE operatorPlmn = :plmn " +
+            "AND UPPER(coordSource) != 'BEACONDB' " +
+            "AND latitude IS NOT NULL AND longitude IS NOT NULL " +
+            "AND latitude BETWEEN :minLat AND :maxLat " +
+            "AND longitude BETWEEN :minLon AND :maxLon"
+    )
+    suspend fun countDensePlmnCellsInBbox(
+        plmn: String,
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double
+    ): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM bts_towers " +
+            "WHERE operatorPlmn = :plmn AND tac = :tac " +
+            "AND UPPER(coordSource) != 'BEACONDB' " +
+            "AND latitude IS NOT NULL AND longitude IS NOT NULL " +
+            "AND latitude BETWEEN :minLat AND :maxLat " +
+            "AND longitude BETWEEN :minLon AND :maxLon"
+    )
+    suspend fun countTacInBbox(
+        plmn: String,
+        tac: Int,
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double
+    ): Int
+
+    @Query(
+        "SELECT COUNT(*) FROM bts_towers " +
+            "WHERE operatorPlmn = :plmn " +
+            "AND UPPER(coordSource) != 'BEACONDB' " +
+            "AND latitude IS NOT NULL AND longitude IS NOT NULL"
+    )
+    suspend fun countLocatedNonBeaconByPlmn(plmn: String): Int
 
     @Query(
         "SELECT * FROM bts_towers " +
@@ -312,34 +406,68 @@ interface BtsDao {
     suspend fun findFirstLocatedByLocation(locationName: String): BtsTowerEntity?
 
     @Query(
-        "SELECT operatorPlmn, enodebId, latitude, longitude, coordSource " +
-            "FROM bts_towers " +
-            "WHERE enodebId > 0 AND latitude IS NOT NULL AND longitude IS NOT NULL " +
+        "SELECT t.operatorPlmn, t.enodebId, t.latitude, t.longitude, t.coordSource " +
+            "FROM bts_towers t " +
+            "WHERE t.enodebId > 0 AND t.latitude IS NOT NULL AND t.longitude IS NOT NULL " +
+            "AND t.cellId = (" +
+            "SELECT t2.cellId FROM bts_towers t2 " +
+            "WHERE t2.operatorPlmn = t.operatorPlmn " +
+            "AND t2.enodebId = t.enodebId " +
+            "AND t2.latitude IS NOT NULL AND t2.longitude IS NOT NULL " +
+            "ORDER BY CASE UPPER(t2.coordSource) " +
+            "WHEN 'MANUAL' THEN 100 " +
+            "WHEN 'CLF' THEN 85 WHEN 'NTM' THEN 85 WHEN 'KML' THEN 85 WHEN 'GPX' THEN 85 WHEN 'GEOJSON' THEN 85 WHEN 'IMPORT' THEN 85 WHEN 'DEMO_FEKT' THEN 85 " +
+            "WHEN 'RUIAN' THEN 80 " +
+            "WHEN 'OSM_MAST' THEN 75 " +
+            "WHEN 'CELLMAPPER' THEN 70 " +
+            "WHEN 'GEOCODER' THEN 55 WHEN 'NOMINATIM' THEN 55 " +
+            "WHEN 'BEACONDB' THEN 45 " +
+            "WHEN 'OPENCELLID' THEN 40 " +
+            "WHEN 'CELLMAPPER_LOG' THEN 25 " +
+            "ELSE 0 END DESC, t2.cellId ASC " +
+            "LIMIT 1" +
+            ") " +
             "AND EXISTS (" +
             "SELECT 1 FROM bts_towers missing " +
-            "WHERE missing.operatorPlmn = bts_towers.operatorPlmn " +
-            "AND missing.enodebId = bts_towers.enodebId " +
+            "WHERE missing.operatorPlmn = t.operatorPlmn " +
+            "AND missing.enodebId = t.enodebId " +
             "AND (missing.latitude IS NULL OR missing.longitude IS NULL)" +
-            ") " +
-            "GROUP BY operatorPlmn, enodebId"
+            ")"
     )
     suspend fun findEnodebPropagationCandidates(): List<EnodebCoordCandidate>
 
     @Query(
-        "SELECT operatorPlmn, locationName, latitude, longitude, coordSource " +
-            "FROM bts_towers " +
-            "WHERE locationName != '' " +
-            "AND locationName NOT LIKE 'OpenCelliD%' " +
-            "AND locationName NOT LIKE 'CellMapper%' " +
-            "AND locationName NOT LIKE 'BeaconDB%' " +
-            "AND latitude IS NOT NULL AND longitude IS NOT NULL " +
+        "SELECT t.operatorPlmn, t.locationName, t.latitude, t.longitude, t.coordSource " +
+            "FROM bts_towers t " +
+            "WHERE t.locationName != '' " +
+            "AND t.locationName NOT LIKE 'OpenCelliD%' " +
+            "AND t.locationName NOT LIKE 'CellMapper%' " +
+            "AND t.locationName NOT LIKE 'BeaconDB%' " +
+            "AND t.latitude IS NOT NULL AND t.longitude IS NOT NULL " +
+            "AND t.cellId = (" +
+            "SELECT t2.cellId FROM bts_towers t2 " +
+            "WHERE t2.operatorPlmn = t.operatorPlmn " +
+            "AND t2.locationName = t.locationName " +
+            "AND t2.latitude IS NOT NULL AND t2.longitude IS NOT NULL " +
+            "ORDER BY CASE UPPER(t2.coordSource) " +
+            "WHEN 'MANUAL' THEN 100 " +
+            "WHEN 'CLF' THEN 85 WHEN 'NTM' THEN 85 WHEN 'KML' THEN 85 WHEN 'GPX' THEN 85 WHEN 'GEOJSON' THEN 85 WHEN 'IMPORT' THEN 85 WHEN 'DEMO_FEKT' THEN 85 " +
+            "WHEN 'RUIAN' THEN 80 " +
+            "WHEN 'OSM_MAST' THEN 75 " +
+            "WHEN 'CELLMAPPER' THEN 70 " +
+            "WHEN 'GEOCODER' THEN 55 WHEN 'NOMINATIM' THEN 55 " +
+            "WHEN 'BEACONDB' THEN 45 " +
+            "WHEN 'OPENCELLID' THEN 40 " +
+            "WHEN 'CELLMAPPER_LOG' THEN 25 " +
+            "ELSE 0 END DESC, t2.cellId ASC " +
+            "LIMIT 1" +
+            ") " +
             "AND EXISTS (" +
             "SELECT 1 FROM bts_towers missing " +
-            "WHERE missing.operatorPlmn = bts_towers.operatorPlmn " +
-            "AND missing.locationName = bts_towers.locationName " +
+            "WHERE missing.operatorPlmn = t.operatorPlmn " +
+            "AND missing.locationName = t.locationName " +
             "AND (missing.latitude IS NULL OR missing.longitude IS NULL)" +
-            ") " +
-            "GROUP BY operatorPlmn, locationName"
+            ")"
     )
     suspend fun findLocationPropagationCandidates(): List<LocationCoordCandidate>
 
@@ -397,6 +525,91 @@ interface BtsDao {
             )
         }
         return totalUpdated
+    }
+
+    fun shouldUpgradeRow(
+        existing: BtsTowerEntity,
+        incomingSource: String,
+        allowSamePriority: Boolean = false
+    ): Boolean {
+        val prevHas = BtsGeoUtils.isValidCzechCoord(existing.latitude, existing.longitude)
+        val prevSrc = existing.coordSource.uppercase(java.util.Locale.ROOT)
+        val newSrc = incomingSource.uppercase(java.util.Locale.ROOT)
+        if (prevSrc == "MANUAL" && newSrc != "MANUAL") return false
+        if (!prevHas) return true
+        val isLegacyUnstreetedRuian = prevSrc == "RUIAN" && !BtsGeoUtils.hasStreetOrNumberHint(existing.locationName)
+        if (isLegacyUnstreetedRuian && newSrc in setOf("OSM_MAST", "BEACONDB")) return true
+        val prevPrio = BtsGeoUtils.coordSourcePriority(prevSrc)
+        val newPrio = BtsGeoUtils.coordSourcePriority(newSrc)
+        return if (allowSamePriority) newPrio >= prevPrio else newPrio > prevPrio
+    }
+
+    @Transaction
+    suspend fun saveSiteCoordinates(
+        plmn: String,
+        cellId: Long,
+        enodebId: Long,
+        locationName: String,
+        lat: Double,
+        lon: Double,
+        source: String,
+        applyToEntireSite: Boolean = true,
+        mocnPartnerPlmn: String? = null
+    ) {
+        val isManual = source.equals("MANUAL", ignoreCase = true)
+        val updatedRows = LinkedHashMap<Pair<String, Long>, BtsTowerEntity>()
+
+        findByPlmnAndCellId(plmn, cellId)?.let { row ->
+            if (isManual || shouldUpgradeRow(row, source, allowSamePriority = true)) {
+                updatedRows[row.operatorPlmn to row.cellId] = row.copy(latitude = lat, longitude = lon, coordSource = source)
+            }
+        }
+        val hasValidLocName = locationName.isNotBlank() &&
+            !locationName.startsWith("OpenCelliD") &&
+            !locationName.startsWith("CellMapper") &&
+            !locationName.startsWith("BeaconDB")
+
+        if (applyToEntireSite) {
+            if (enodebId > 0L) {
+                findCoLocatedByEnodeb(plmn, enodebId).forEach { row ->
+                    if (isManual || shouldUpgradeRow(row, source, allowSamePriority = true)) {
+                        updatedRows[row.operatorPlmn to row.cellId] = row.copy(latitude = lat, longitude = lon, coordSource = source)
+                    }
+                }
+            }
+            if (hasValidLocName) {
+                findCoLocatedByLocation(plmn, locationName).forEach { row ->
+                    if (isManual || shouldUpgradeRow(row, source, allowSamePriority = true)) {
+                        updatedRows[row.operatorPlmn to row.cellId] = row.copy(latitude = lat, longitude = lon, coordSource = source)
+                    }
+                }
+            }
+        }
+        if (mocnPartnerPlmn != null) {
+            if (enodebId > 0L) {
+                findCoLocatedByEnodeb(mocnPartnerPlmn, enodebId).forEach { partnerRow ->
+                    if (!partnerRow.coordSource.equals("MANUAL", ignoreCase = true) &&
+                        shouldUpgradeRow(partnerRow, source, allowSamePriority = isManual)
+                    ) {
+                        updatedRows[partnerRow.operatorPlmn to partnerRow.cellId] =
+                            partnerRow.copy(latitude = lat, longitude = lon, coordSource = source)
+                    }
+                }
+            }
+            if (hasValidLocName) {
+                findCoLocatedByLocation(mocnPartnerPlmn, locationName).forEach { partnerRow ->
+                    if (!partnerRow.coordSource.equals("MANUAL", ignoreCase = true) &&
+                        shouldUpgradeRow(partnerRow, source, allowSamePriority = isManual)
+                    ) {
+                        updatedRows[partnerRow.operatorPlmn to partnerRow.cellId] =
+                            partnerRow.copy(latitude = lat, longitude = lon, coordSource = source)
+                    }
+                }
+            }
+        }
+        if (updatedRows.isNotEmpty()) {
+            upsertBatch(updatedRows.values.toList())
+        }
     }
 
     @Query("DELETE FROM bts_towers WHERE operatorPlmn = :plmn")

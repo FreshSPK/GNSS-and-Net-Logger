@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -22,14 +23,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -49,7 +53,10 @@ import com.example.ui.theme.DarkSlate800
 import com.example.ui.theme.DarkSlate900
 import com.example.ui.theme.RoseCritical
 import com.example.ui.theme.SignalLoggerTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 enum class AppTab(val title: String, val icon: ImageVector) {
@@ -103,17 +110,35 @@ class MainActivity : ComponentActivity() {
             val sessions by app.database.telemetryDao().getAllSessions().collectAsStateWithLifecycle(initialValue = emptyList())
             val btsStats by app.btsRepository.operatorStats.collectAsStateWithLifecycle(initialValue = emptyList())
 
-            var currentTab by remember { mutableStateOf(AppTab.OVERVIEW) }
-            var showSettingsDialog by remember { mutableStateOf(false) }
-            var showHelpDialog by remember { mutableStateOf(false) }
-            var showBtsDatabaseDialog by remember { mutableStateOf(false) }
-            var btsDialogInitialQuery by remember { mutableStateOf("") }
-            var showExitConfirmDialog by remember { mutableStateOf(false) }
+            var currentTab by rememberSaveable { mutableStateOf(AppTab.OVERVIEW) }
+            var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+            var showHelpDialog by rememberSaveable { mutableStateOf(false) }
+            var showBtsDatabaseDialog by rememberSaveable { mutableStateOf(false) }
+            var btsDialogInitialQuery by rememberSaveable { mutableStateOf("") }
+            var showExitConfirmDialog by rememberSaveable { mutableStateOf(false) }
             var replayRecords by remember { mutableStateOf<List<TelemetryRecord>?>(null) }
             var focusedReplayPoint by remember { mutableStateOf<TelemetryRecord?>(null) }
             var focusedBtsCoord by remember { mutableStateOf<Triple<Double, Double, String>?>(null) }
             var historicalChartTitle by remember { mutableStateOf<String?>(null) }
             var historicalChartRecords by remember { mutableStateOf<List<TelemetryRecord>?>(null) }
+
+            val serviceError by TelemetryLoggingService.serviceError.collectAsStateWithLifecycle()
+            LaunchedEffect(serviceError) {
+                val err = serviceError ?: return@LaunchedEffect
+                Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                TelemetryLoggingService.clearServiceError()
+            }
+
+            DisposableEffect(settings.keepScreenOn) {
+                if (settings.keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                onDispose {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
 
             val coroutineScope = rememberCoroutineScope()
             val lifecycleOwner = LocalLifecycleOwner.current
@@ -133,13 +158,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            val currentLang = remember(settings.language) {
-                if (settings.language == "SYSTEM") {
-                    val defaultLang = java.util.Locale.getDefault().language
-                    if (defaultLang.equals("cs", ignoreCase = true)) "CS" else "EN"
-                } else settings.language
-            }
-            val isCs = currentLang != "EN"
+            val isCs = SignalLoggerApp.resolveIsCs(settings.language)
+            val currentLang = if (isCs) "CS" else "EN"
 
             val permissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -147,16 +167,23 @@ class MainActivity : ComponentActivity() {
                 app.reconcileEngines()
             }
 
-            LaunchedEffect(Unit) {
+            fun requiredRuntimePermissions(): Array<String> {
                 val permissions = mutableListOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
                     Manifest.permission.ACCESS_COARSE_LOCATION,
                     Manifest.permission.READ_PHONE_STATE
                 )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    permissions.add(Manifest.permission.ACTIVITY_RECOGNITION)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     permissions.add(Manifest.permission.POST_NOTIFICATIONS)
                 }
-                val notGranted = permissions.filter {
+                return permissions.toTypedArray()
+            }
+
+            LaunchedEffect(Unit) {
+                val notGranted = requiredRuntimePermissions().filter {
                     ContextCompat.checkSelfPermission(this@MainActivity, it) != PackageManager.PERMISSION_GRANTED
                 }
                 if (notGranted.isNotEmpty()) {
@@ -164,7 +191,14 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            SignalLoggerTheme(darkTheme = true) {
+            val baseDensity = LocalDensity.current
+            val scaledDensity = Density(
+                density = baseDensity.density,
+                fontScale = baseDensity.fontScale * settings.fontScaleMultiplier.coerceIn(1.0f, 1.5f)
+            )
+
+            CompositionLocalProvider(LocalDensity provides scaledDensity) {
+            SignalLoggerTheme(darkTheme = true, highContrast = settings.highContrastMode) {
                 BackHandler(
                     enabled = !showSettingsDialog &&
                         !showHelpDialog &&
@@ -398,13 +432,26 @@ class MainActivity : ComponentActivity() {
                                     fieldsSelection = settings.fieldsSelection,
                                     lang = currentLang,
                                     onStartLogging = {
-                                        val intent = Intent(this@MainActivity, TelemetryLoggingService::class.java).apply {
-                                            action = TelemetryLoggingService.ACTION_START
-                                        }
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                            startForegroundService(intent)
+                                        val hasFineLoc = ContextCompat.checkSelfPermission(
+                                            this@MainActivity,
+                                            Manifest.permission.ACCESS_FINE_LOCATION
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (!hasFineLoc) {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                if (isCs) "Pro spuštění záznamu povolte přesnou polohu." else "Grant fine location permission to start logging.",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            permissionLauncher.launch(requiredRuntimePermissions())
                                         } else {
-                                            startService(intent)
+                                            val intent = Intent(this@MainActivity, TelemetryLoggingService::class.java).apply {
+                                                action = TelemetryLoggingService.ACTION_START
+                                            }
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                                startForegroundService(intent)
+                                            } else {
+                                                startService(intent)
+                                            }
                                         }
                                     },
                                     onPauseLogging = {
@@ -439,6 +486,12 @@ class MainActivity : ComponentActivity() {
                                     onOpenBtsDatabase = {
                                         btsDialogInitialQuery = ""
                                         showBtsDatabaseDialog = true
+                                    },
+                                    drivingMode = settings.drivingMode,
+                                    securityScore = securityState.overallRiskScore,
+                                    securityStatus = securityState.overallStatus,
+                                    onToggleDrivingMode = { enabled ->
+                                        app.updateSettings(settings.copy(drivingMode = enabled))
                                     }
                                 )
                             }
@@ -456,32 +509,38 @@ class MainActivity : ComponentActivity() {
                                         showBtsDatabaseDialog = true
                                     },
                                     onGeocodeBts = { match ->
-                                        coroutineScope.launch {
-                                            val res = app.btsRepository.geocodeAndSaveSiteDetailed(
-                                                plmn = match.operatorPlmn,
-                                                cellId = match.cellId,
-                                                enodebId = match.enodebId,
-                                                locationName = match.locationName,
-                                                tac = match.dbTac,
-                                                band = match.dbBand
-                                            )
-                                            if (res != null) {
-                                                Toast.makeText(
-                                                    this@MainActivity,
-                                                    if (isCs) {
-                                                        "GPS BTS (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}"
+                                        app.applicationScope.launch {
+                                            try {
+                                                val res = app.btsRepository.geocodeAndSaveSiteDetailed(
+                                                    plmn = match.operatorPlmn,
+                                                    cellId = match.cellId,
+                                                    enodebId = match.enodebId,
+                                                    locationName = match.locationName,
+                                                    tac = match.dbTac,
+                                                    band = match.dbBand
+                                                )
+                                                withContext(Dispatchers.Main) {
+                                                    if (res != null) {
+                                                        Toast.makeText(
+                                                            this@MainActivity,
+                                                            if (isCs) {
+                                                                "GPS BTS (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}"
+                                                            } else {
+                                                                "BTS GPS (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}"
+                                                            },
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
                                                     } else {
-                                                        "BTS GPS (${res.source}): ${String.format(Locale.US, "%.5f, %.5f", res.latitude, res.longitude)}"
-                                                    },
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            } else {
-                                                Toast.makeText(
-                                                    this@MainActivity,
-                                                    if (isCs) "Adresu BTS se nepodařilo dohledat – upravte ji v DB BTS" else "Could not geocode BTS address – edit in BTS DB",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            }
+                                                        Toast.makeText(
+                                                            this@MainActivity,
+                                                            if (isCs) "Adresu BTS se nepodařilo dohledat – upravte ji v DB BTS" else "Could not geocode BTS address – edit in BTS DB",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                }
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {}
                                         }
                                     },
                                     onShowBtsOnMap = { match ->
@@ -583,18 +642,30 @@ class MainActivity : ComponentActivity() {
                                         currentTab = AppTab.MAP
                                     },
                                     onRenameSession = { sessionId, newTitle ->
-                                        coroutineScope.launch {
-                                            app.database.telemetryDao().renameSession(sessionId, newTitle)
+                                        app.applicationScope.launch(Dispatchers.IO) {
+                                            try {
+                                                app.database.telemetryDao().renameSession(sessionId, newTitle)
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {}
                                         }
                                     },
                                     onDeleteSession = { session ->
-                                        coroutineScope.launch {
-                                            app.database.telemetryDao().deleteSession(session)
+                                        app.applicationScope.launch(Dispatchers.IO) {
+                                            try {
+                                                app.database.telemetryDao().deleteSession(session)
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {}
                                         }
                                     },
                                     onDeleteRecord = { record ->
-                                        coroutineScope.launch {
-                                            app.database.telemetryDao().deleteRecord(record)
+                                        app.applicationScope.launch(Dispatchers.IO) {
+                                            try {
+                                                app.database.telemetryDao().deleteRecord(record)
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {}
                                         }
                                     },
                                     loadRecords = { sId ->
@@ -672,11 +743,14 @@ class MainActivity : ComponentActivity() {
                             Button(
                                 onClick = {
                                     showExitConfirmDialog = false
-                                    val stopIntent = Intent(this@MainActivity, TelemetryLoggingService::class.java).apply {
-                                        action = TelemetryLoggingService.ACTION_SHUTDOWN
+                                    if (TelemetryLoggingService.isLogging.value) {
+                                        val stopIntent = Intent(this@MainActivity, TelemetryLoggingService::class.java).apply {
+                                            action = TelemetryLoggingService.ACTION_SHUTDOWN
+                                        }
+                                        startService(stopIntent)
+                                    } else {
+                                        app.shutdownApp()
                                     }
-                                    startService(stopIntent)
-                                    app.shutdownApp()
                                     finishAndRemoveTask()
                                 },
                                 colors = ButtonDefaults.buttonColors(containerColor = RoseCritical)
@@ -699,6 +773,7 @@ class MainActivity : ComponentActivity() {
                         }
                     )
                 }
+            }
             }
         }
     }

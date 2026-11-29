@@ -1,8 +1,12 @@
 package com.example.security
 
 import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -14,13 +18,15 @@ data class SntpSyncResult(
     val systemOffsetMs: Long,
     val rttMs: Long,
     val stratum: Int,
-    val syncedAtEpochMs: Long
+    val syncedAtEpochMs: Long,
+    val validServersCount: Int = 1
 )
 
 object SntpTimeClient {
     private const val NTP_PORT = 123
     private const val NTP_PACKET_SIZE = 48
     private const val NTP_MODE_CLIENT = 3
+    private const val NTP_MODE_SERVER = 4
     private const val NTP_VERSION = 4
     private const val OFFSET_1900_TO_1970_SEC = 2208988800L
 
@@ -35,28 +41,69 @@ object SntpTimeClient {
         servers: List<String> = defaultServers,
         timeoutMs: Int = 2500
     ): Result<SntpSyncResult> = withContext(Dispatchers.IO) {
-        var lastError: Throwable? = null
-        for (host in servers) {
-            val res = querySingleServer(host, timeoutMs)
-            if (res.isSuccess) return@withContext res
-            lastError = res.exceptionOrNull()
+        val primaryBatch = servers.take(3)
+        val results = primaryBatch.map { host ->
+            async { queryServerWithDnsTimeout(host, timeoutMs) }
+        }.awaitAll()
+
+        val successes = results.mapNotNull { it.getOrNull() }.toMutableList()
+        if (successes.isEmpty() && servers.size > 3) {
+            for (fallbackHost in servers.drop(3)) {
+                queryServerWithDnsTimeout(fallbackHost, timeoutMs).getOrNull()?.let { successes.add(it) }
+                if (successes.isNotEmpty()) break
+            }
         }
-        Result.failure(lastError ?: IllegalStateException("All NTP servers failed"))
+
+        if (successes.isEmpty()) {
+            val lastErr = results.firstNotNullOfOrNull { it.exceptionOrNull() }
+            return@withContext Result.failure(lastErr ?: IllegalStateException("All NTP servers failed"))
+        }
+
+        val sorted = successes.sortedBy { it.offsetFromElapsedMs }
+        val mid = sorted.size / 2
+        val chosen = if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            val a = sorted[mid - 1]
+            val b = sorted[mid]
+            val medianOffset = (a.offsetFromElapsedMs + b.offsetFromElapsedMs) / 2L
+            val medianSysOffset = (a.systemOffsetMs + b.systemOffsetMs) / 2L
+            a.copy(
+                offsetFromElapsedMs = medianOffset,
+                systemOffsetMs = medianSysOffset,
+                ntpUtcMs = a.ntpUtcMs + (medianOffset - a.offsetFromElapsedMs),
+                rttMs = (a.rttMs + b.rttMs) / 2L
+            )
+        }
+        Result.success(chosen.copy(validServersCount = successes.size))
     }
 
-    private fun querySingleServer(host: String, timeoutMs: Int): Result<SntpSyncResult> {
+    private suspend fun queryServerWithDnsTimeout(host: String, timeoutMs: Int): Result<SntpSyncResult> {
         return try {
-            val address = InetAddress.getByName(host)
+            val address = withTimeout(2000L) {
+                InetAddress.getByName(host)
+            }
+            querySingleServer(host, address, timeoutMs)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+    }
+
+    private fun querySingleServer(host: String, address: InetAddress, timeoutMs: Int): Result<SntpSyncResult> {
+        return try {
             val buffer = ByteArray(NTP_PACKET_SIZE)
             // LI = 0, VN = 4, Mode = 3 (client) -> 0b00_100_011 = 0x23
             buffer[0] = ((NTP_VERSION shl 3) or NTP_MODE_CLIENT).toByte()
 
-            val t1EpochMs = System.currentTimeMillis()
-            val t1MonoMs = SystemClock.elapsedRealtime()
-            writeTimestamp(buffer, 40, t1EpochMs)
-
             DatagramSocket().use { socket ->
                 socket.soTimeout = timeoutMs
+                val t1EpochMs = System.currentTimeMillis()
+                val t1MonoMs = SystemClock.elapsedRealtime()
+                writeTimestamp(buffer, 40, t1EpochMs)
+                val sentTransmitBytes = buffer.copyOfRange(40, 48)
+
                 val request = DatagramPacket(buffer, buffer.size, address, NTP_PORT)
                 socket.send(request)
 
@@ -65,16 +112,32 @@ object SntpTimeClient {
                 socket.receive(response)
 
                 val t4MonoMs = SystemClock.elapsedRealtime()
-                val rttMs = (t4MonoMs - t1MonoMs).coerceAtLeast(1L)
-                val t4EpochMs = t1EpochMs + rttMs
+                if (response.length < NTP_PACKET_SIZE) {
+                    return Result.failure(IllegalStateException("Short NTP packet from $host (${response.length} B)"))
+                }
 
+                val li = (responseBuf[0].toInt() ushr 6) and 0x03
+                val mode = responseBuf[0].toInt() and 0x07
                 val stratum = responseBuf[1].toInt() and 0xFF
+                if (li == 3 || mode != NTP_MODE_SERVER || stratum !in 1..15) {
+                    return Result.failure(IllegalStateException("Invalid NTP header from $host (LI=$li, mode=$mode, stratum=$stratum)"))
+                }
+
+                // Verify originate timestamp (bytes 24..31) matches our transmitted timestamp (bytes 40..47)
+                for (i in 0 until 8) {
+                    if (responseBuf[24 + i] != sentTransmitBytes[i]) {
+                        return Result.failure(IllegalStateException("NTP originate timestamp mismatch from $host"))
+                    }
+                }
+
                 val t2Ms = readTimestampMs(responseBuf, 32)
                 val t3Ms = readTimestampMs(responseBuf, 40)
-
-                if (t2Ms <= 0L || t3Ms <= 0L) {
+                if (t2Ms <= 0L || t3Ms <= 0L || t3Ms < t2Ms) {
                     return Result.failure(IllegalStateException("Invalid NTP timestamps from $host"))
                 }
+
+                val rttMs = (t4MonoMs - t1MonoMs).coerceAtLeast(1L)
+                val t4EpochMs = t1EpochMs + rttMs
 
                 // Classic SNTP clock offset: theta = ((t2 - t1) + (t3 - t4)) / 2
                 val clockOffsetMs = ((t2Ms - t1EpochMs) + (t3Ms - t4EpochMs)) / 2L
@@ -91,7 +154,8 @@ object SntpTimeClient {
                         systemOffsetMs = -clockOffsetMs,
                         rttMs = rttMs,
                         stratum = stratum,
-                        syncedAtEpochMs = System.currentTimeMillis()
+                        syncedAtEpochMs = System.currentTimeMillis(),
+                        validServersCount = 1
                     )
                 )
             }

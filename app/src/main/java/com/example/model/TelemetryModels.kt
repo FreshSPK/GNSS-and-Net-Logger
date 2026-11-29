@@ -19,7 +19,7 @@ data class GnssState(
     val hasFix: Boolean = false,
     val latitude: Double = 0.0,
     val longitude: Double = 0.0,
-    val altitudeMsl: Double = 0.0,
+    val altitudeMsl: Double? = null,
     val altitudeWgs84: Double = 0.0,
     val speedKmh: Float = 0f,
     val speedMs: Float = 0f,
@@ -70,7 +70,9 @@ data class GnssState(
     // v1.8 Clock latency alignment & HAL measurement presence
     val fixElapsedMs: Long? = null,
     val gnssHardwareUtcElapsedMs: Long? = null,
-    val hasGnssClockData: Boolean = false
+    val hasGnssClockData: Boolean = false,
+    // v1.9 Rolling jump window (last 120s)
+    val jumpsLast120s: Int = 0
 )
 
 data class CellNeighbor(
@@ -281,9 +283,16 @@ data class LoggingSettings(
     val isDarkMode: Boolean? = null, // null = system default
     val qnhHpa: Float = 1013.25f,
     val fieldsSelection: LoggedFieldsSelection = LoggedFieldsSelection(),
-    val taMultiplierMode: Int = 2, // 1 = standard 78m, 2 = 156m (calibrated for user mobile)
+    val taMultiplierMode: Int = 1, // 1 = standard 78.12m, 2 = 156.24m (manual override)
     val darkMapMode: Boolean = true,
     val audioAnomalyAlerts: Boolean = false,
-    val autoGeocodeBts: Boolean = true,
-    val smartStationaryFilter: Boolean = true
+    val autoGeocodeBts: Boolean = false,
+    val smartStationaryFilter: Boolean = true,
+    // v1.9 New Settings
+    val pingIntervalMs: Long = 10_000L, // 2500L, 10_000L, 30_000L
+    val nrGnbIdLenByPlmn: Map<String, Int> = emptyMap(), // e.g. "23001" -> 24
+    val drivingMode: Boolean = false,
+    val highContrastMode: Boolean = false,
+    val fontScaleMultiplier: Float = 1.0f, // 1.0f, 1.25f, 1.5f
+    val keepScreenOn: Boolean = false
 )

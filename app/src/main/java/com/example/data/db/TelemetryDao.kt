@@ -47,6 +47,15 @@ interface TelemetryDao {
     @Query("SELECT * FROM telemetry_records WHERE sessionId = :sessionId ORDER BY timestampMs ASC")
     suspend fun getRecordsListForSession(sessionId: Long): List<TelemetryRecord>
 
+    @Query("SELECT * FROM telemetry_records WHERE sessionId = :sessionId AND id > :afterId ORDER BY id ASC LIMIT :limit")
+    suspend fun getRecordsPage(sessionId: Long, afterId: Long, limit: Int): List<TelemetryRecord>
+
+    @Query("SELECT * FROM log_sessions WHERE endTimeMs IS NULL")
+    suspend fun getOpenSessions(): List<LogSession>
+
+    @Query("SELECT MAX(timestampMs) FROM telemetry_records WHERE sessionId = :sessionId")
+    suspend fun getLastRecordTimestampForSession(sessionId: Long): Long?
+
     @Query("SELECT COUNT(*) FROM telemetry_records WHERE sessionId = :sessionId")
     suspend fun getRecordCountForSession(sessionId: Long): Int
 

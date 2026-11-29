@@ -6,11 +6,13 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import java.io.File
+import java.io.RandomAccessFile
 
 @Database(
     entities = [LogSession::class, TelemetryRecord::class, BtsTowerEntity::class],
-    version = 7,
-    exportSchema = false
+    version = 8,
+    exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun telemetryDao(): TelemetryDao
@@ -108,18 +110,74 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_telemetry_records_sessionId_timestampMs` ON `telemetry_records` (`sessionId`, `timestampMs`)")
+            }
+        }
+
+        private const val CURRENT_DB_VERSION = 8
+        private const val DB_NAME = "signal_gnss_logger.db"
+
+        private fun readSqliteUserVersion(dbFile: File): Int? {
+            if (!dbFile.exists() || dbFile.length() < 64L) return null
+            return try {
+                RandomAccessFile(dbFile, "r").use { raf ->
+                    raf.seek(60L)
+                    raf.readInt()
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun backupDatabaseIfNeeded(context: Context) {
+            val dbFile = context.getDatabasePath(DB_NAME)
+            val userVersion = readSqliteUserVersion(dbFile) ?: return
+            if (userVersion !in 1 until CURRENT_DB_VERSION) return
+            try {
+                val backupDir = File(context.filesDir, "db_backup").apply { mkdirs() }
+                val ts = System.currentTimeMillis()
+                val backupFile = File(backupDir, "${DB_NAME}_v${userVersion}_$ts.bak")
+                dbFile.copyTo(backupFile, overwrite = true)
+                val walFile = File("${dbFile.absolutePath}-wal")
+                if (walFile.exists()) {
+                    walFile.copyTo(File("${backupFile.absolutePath}-wal"), overwrite = true)
+                }
+                val existing = backupDir.listFiles { f -> f.isFile && f.name.endsWith(".bak") }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?: emptyList()
+                existing.drop(2).forEach { old ->
+                    old.delete()
+                    File("${old.absolutePath}-wal").delete()
+                }
+            } catch (_: Exception) {
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
-                    context.applicationContext,
-                    AppDatabase::class.java,
-                    "signal_gnss_logger.db"
-                )
-                    .addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
-                    .fallbackToDestructiveMigration()
-                    .build()
-                INSTANCE = instance
-                instance
+                INSTANCE ?: run {
+                    val appCtx = context.applicationContext
+                    backupDatabaseIfNeeded(appCtx)
+                    val instance = Room.databaseBuilder(
+                        appCtx,
+                        AppDatabase::class.java,
+                        DB_NAME
+                    )
+                        .addMigrations(
+                            MIGRATION_2_3,
+                            MIGRATION_3_4,
+                            MIGRATION_4_5,
+                            MIGRATION_5_6,
+                            MIGRATION_6_7,
+                            MIGRATION_7_8
+                        )
+                        .fallbackToDestructiveMigrationFrom(1)
+                        .build()
+                    INSTANCE = instance
+                    instance
+                }
             }
         }
     }

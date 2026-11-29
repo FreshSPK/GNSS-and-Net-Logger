@@ -40,7 +40,24 @@ data class SecurityContextSnapshot(
     val dnsServers: List<String> = emptyList(),
     val hasPrivateCellularDns: Boolean = false,
     val hasCaptivePortal: Boolean = false,
-    val isCellularDataSuspended: Boolean = false
+    val isCellularDataSuspended: Boolean = false,
+    // v1.9 additions
+    val gnssSpeedDeltaWindowMps: Float? = null,
+    val isAutoTimeEnabled: Boolean = true,
+    val nmeaMismatchConsecutiveEpochs: Int? = null,
+    val l1OnlySustained10s: Boolean = true,
+    val constellationDropSustained10s: Boolean = true,
+    val adrMissingSustained15s: Boolean = true,
+    val sim1PowerVsTaFsplSustained5s: Boolean = false,
+    val sim2PowerVsTaFsplSustained5s: Boolean = false,
+    val sim1RfJamCriticalSustained5s: Boolean = true,
+    val sim2RfJamCriticalSustained5s: Boolean = true,
+    val dualSimJamSustained10s: Boolean = true,
+    val sim1UnknownInDenseDb: Boolean = false,
+    val sim2UnknownInDenseDb: Boolean = false,
+    val sim1TacNotInDbNear5km: Boolean = false,
+    val sim2TacNotInDbNear5km: Boolean = false,
+    val dnsChangedWithinPlmn: Boolean = false
 )
 
 private data class SimulatedScenarioInput(
@@ -81,25 +98,34 @@ object SecurityAnalyzer {
         // =====================================================================
         // 1. GNSS ANTI-SPOOFING & JAMMING ANALYSIS
         // =====================================================================
-        val satCn0s = gnss.satellites.map { it.cn0DbHz }.filter { it > 0f }
+        val uniqueSats = com.example.telemetry.GnssTelemetryEngine.deduplicateSatellites(gnss.satellites)
+        val satCn0s = uniqueSats.map { it.cn0DbHz }.filter { it > 0f }
         val avgCn0 = if (satCn0s.isNotEmpty()) satCn0s.average().toFloat() else null
         val cn0StdDev = if (satCn0s.size >= 4) {
             val mean = satCn0s.average()
             sqrt(satCn0s.sumOf { (it - mean) * (it - mean) } / satCn0s.size).toFloat()
         } else null
 
-        val highElevSats = gnss.satellites.filter { it.elevationDegrees >= 45f && it.cn0DbHz > 0f }
-        val lowElevSats = gnss.satellites.filter { it.elevationDegrees in 5f..20f && it.cn0DbHz > 0f }
+        val elevs = uniqueSats.filter { it.cn0DbHz > 0f }.map { it.elevationDegrees }
+        val elevSpreadDeg = if (elevs.size >= 2) (elevs.max() - elevs.min()) else 0f
+
+        val highElevSats = uniqueSats.filter { it.elevationDegrees >= 45f && it.cn0DbHz > 0f }
+        val lowElevSats = uniqueSats.filter { it.elevationDegrees in 5f..20f && it.cn0DbHz > 0f }
         val highElevAvg = if (highElevSats.size >= 2) highElevSats.map { it.cn0DbHz }.average().toFloat() else null
         val lowElevAvg = if (lowElevSats.size >= 2) lowElevSats.map { it.cn0DbHz }.average().toFloat() else null
-        val elevInversion = highElevAvg != null && lowElevAvg != null && lowElevAvg >= highElevAvg + 2.5f && (avgCn0 ?: 0f) > 30f
+        val elevInversion = highElevAvg != null && lowElevAvg != null &&
+            lowElevAvg >= highElevAvg + 5.0f && lowElevAvg > 38f
 
         val agcDropDb = if (gnss.agcBaselineDb != null && gnss.avgAgcDb != null) {
             gnss.agcBaselineDb - gnss.avgAgcDb
         } else null
 
         // 1A. Software Mock Location check
-        val mockSeverity = if (gnss.isMockLocation) ThreatSeverity.CRITICAL else ThreatSeverity.OK
+        val mockSeverity = when {
+            !gnss.hasFix -> ThreatSeverity.NOT_EVALUATED
+            gnss.isMockLocation -> ThreatSeverity.CRITICAL
+            else -> ThreatSeverity.OK
+        }
         checks.add(
             SecurityCheckResult(
                 id = "gnss_mock",
@@ -107,24 +133,30 @@ object SecurityAnalyzer {
                 severity = mockSeverity,
                 titleCs = "Softwarový Mock Location / Fake GPS",
                 titleEn = "Software Mock Location / Fake GPS",
-                summaryCs = if (gnss.isMockLocation) {
-                    "Android hlásí příznak isMock=true! Externí aplikace podvrhává GPS souřadnice systému."
-                } else {
-                    "Fix pochází z hardwarového GNSS přijímače (bez příznaku Mock Location)."
+                summaryCs = when (mockSeverity) {
+                    ThreatSeverity.CRITICAL -> "Android hlásí příznak isMock=true! Externí aplikace podvrhává GPS souřadnice systému."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — čekání na platný GNSS fix."
+                    else -> "Fix pochází z hardwarového GNSS přijímače (bez příznaku Mock Location)."
                 },
-                summaryEn = if (gnss.isMockLocation) {
-                    "Android reports isMock=true! A mock location app is injecting synthetic coordinates."
-                } else {
-                    "Fix originates from genuine GNSS hardware (no Mock Location flag)."
+                summaryEn = when (mockSeverity) {
+                    ThreatSeverity.CRITICAL -> "Android reports isMock=true! A mock location app is injecting synthetic coordinates."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — awaiting valid GNSS fix."
+                    else -> "Fix originates from genuine GNSS hardware (no Mock Location flag)."
                 },
-                measuredValue = if (gnss.isMockLocation) "MOCK = TRUE" else "Hardware GPS",
+                measuredValue = when {
+                    !gnss.hasFix -> "—"
+                    gnss.isMockLocation -> "MOCK = TRUE"
+                    else -> "Hardware GPS"
+                },
                 expectedRange = "Hardware GPS",
-                scoreImpact = if (gnss.isMockLocation) 85 else 0
+                scoreImpact = if (mockSeverity == ThreatSeverity.CRITICAL) 85 else 0
             )
         )
 
         // 1B. AGC Jamming & Interference
+        val agcAvailable = gnss.avgAgcDb != null || gnss.agcInterferenceScore > 0f || gnss.jammingAlert
         val jammingSeverity = when {
+            !agcAvailable -> ThreatSeverity.NOT_EVALUATED
             gnss.jammingAlert || gnss.agcInterferenceScore >= 65f -> ThreatSeverity.CRITICAL
             gnss.agcInterferenceScore >= 35f -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
@@ -139,16 +171,20 @@ object SecurityAnalyzer {
                 summaryCs = when (jammingSeverity) {
                     ThreatSeverity.CRITICAL -> "Kritický pokles zisku AGC (${String.format(Locale.US, "%.0f", gnss.agcInterferenceScore)}%) – silná rušička v pásmu L1/L5!"
                     ThreatSeverity.WARNING -> "Zvýšený šum na vstupu přijímače (AGC index ${String.format(Locale.US, "%.0f", gnss.agcInterferenceScore)}%)."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí data AGC nebo probíhá ustálení baseline (min. 60 vzorků)."
                     else -> "Úroveň zisku AGC stabilní a bez známek širokopásmového rušení."
                 },
                 summaryEn = when (jammingSeverity) {
                     ThreatSeverity.CRITICAL -> "Critical AGC compression (${String.format(Locale.US, "%.0f", gnss.agcInterferenceScore)}%) – strong L1/L5 RF jammer nearby!"
                     ThreatSeverity.WARNING -> "Elevated RF noise floor (AGC index ${String.format(Locale.US, "%.0f", gnss.agcInterferenceScore)}%)."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — AGC hardware unavailable or warming up baseline (60 samples)."
                     else -> "AGC baseline nominal with clean GNSS RF spectrum."
                 },
-                measuredValue = agcDropDb?.let {
-                    "Index ${String.format(Locale.US, "%.0f%%", gnss.agcInterferenceScore)} (Δ${String.format(Locale.US, "%+.1f", -it)} dB)"
-                } ?: "Index ${String.format(Locale.US, "%.0f%%", gnss.agcInterferenceScore)}",
+                measuredValue = if (jammingSeverity == ThreatSeverity.NOT_EVALUATED) "—" else {
+                    agcDropDb?.let {
+                        "Index ${String.format(Locale.US, "%.0f%%", gnss.agcInterferenceScore)} (Δ${String.format(Locale.US, "%+.1f", -it)} dB)"
+                    } ?: "Index ${String.format(Locale.US, "%.0f%%", gnss.agcInterferenceScore)}"
+                },
                 expectedRange = "< 35% (ΔAGC < 6 dB)",
                 scoreImpact = when (jammingSeverity) {
                     ThreatSeverity.CRITICAL -> 80
@@ -159,8 +195,11 @@ object SecurityAnalyzer {
         )
 
         // 1C. Overpower / Uniform C/N0 + Elevation Inversion (RF Spoofer signature)
-        val uniformOverpower = avgCn0 != null && cn0StdDev != null && satCn0s.size >= 6 && avgCn0 > 43.5f && cn0StdDev < 2.3f
+        val uniformOverpower = avgCn0 != null && cn0StdDev != null &&
+            satCn0s.size >= 6 && elevSpreadDeg >= 30f &&
+            avgCn0 > 43.5f && cn0StdDev < 2.3f
         val cn0AnomalySeverity = when {
+            satCn0s.size < 4 -> ThreatSeverity.NOT_EVALUATED
             uniformOverpower -> ThreatSeverity.CRITICAL
             elevInversion -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
@@ -173,12 +212,14 @@ object SecurityAnalyzer {
                 titleCs = "Profil C/N0 & Inverze elevace satelitů",
                 titleEn = "C/N0 Distribution & Elevation Inversion",
                 summaryCs = when {
+                    cn0AnomalySeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — méně než 4 družice (${satCn0s.size})."
                     uniformOverpower -> "Všechny satelity mají podezřele vysoký a jednotný výkon (${String.format(Locale.US, "%.1f", avgCn0)} dB-Hz, σ=${String.format(Locale.US, "%.2f", cn0StdDev)}). Typický podpis pozemního RF spooferu!"
                     elevInversion -> "Satelity nízko nad obzorem (${String.format(Locale.US, "%.1f", lowElevAvg)} dB-Hz) jsou silnější než v zenitu (${String.format(Locale.US, "%.1f", highElevAvg)} dB-Hz) – podezření na pozemní vysílač."
                     avgCn0 != null -> "Přirozený rozptyl výkonu C/N0 podle elevace družic."
                     else -> "Čekání na dostatečný počet družic pro analýzu profilu C/N0."
                 },
                 summaryEn = when {
+                    cn0AnomalySeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — fewer than 4 satellites (${satCn0s.size})."
                     uniformOverpower -> "All satellites exhibit abnormally strong & uniform C/N0 (${String.format(Locale.US, "%.1f", avgCn0)} dB-Hz, σ=${String.format(Locale.US, "%.2f", cn0StdDev)}). Typical RF spoofer signature!"
                     elevInversion -> "Low-elevation satellites (${String.format(Locale.US, "%.1f", lowElevAvg)} dB-Hz) exceed zenith satellites (${String.format(Locale.US, "%.1f", highElevAvg)} dB-Hz)."
                     avgCn0 != null -> "Natural satellite C/N0 dispersion across elevation angles."
@@ -186,7 +227,7 @@ object SecurityAnalyzer {
                 },
                 measuredValue = if (avgCn0 != null && cn0StdDev != null) {
                     "Ø ${String.format(Locale.US, "%.1f", avgCn0)} dB-Hz • σ=${String.format(Locale.US, "%.2f", cn0StdDev)}"
-                } else "N/A",
+                } else "—",
                 expectedRange = "σ ≥ 2.5 dB-Hz, HighEl > LowEl",
                 scoreImpact = when (cn0AnomalySeverity) {
                     ThreatSeverity.CRITICAL -> 70
@@ -199,7 +240,8 @@ object SecurityAnalyzer {
         // 1D. Orbital Doppler Spread Check
         val dopplerSpread = gnss.dopplerSpreadMps
         val dopplerSeverity = when {
-            dopplerSpread != null && gnss.satellitesInView >= 5 && dopplerSpread < 45f -> ThreatSeverity.WARNING
+            dopplerSpread == null -> ThreatSeverity.NOT_EVALUATED
+            uniqueSats.size >= 5 && dopplerSpread < 45f -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
         }
         checks.add(
@@ -210,27 +252,32 @@ object SecurityAnalyzer {
                 titleCs = "Orbitální Dopplerův rozptyl pseudovzdáleností",
                 titleEn = "Orbital Doppler Pseudorange Spread",
                 summaryCs = when {
+                    dopplerSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí surový Doppler z GnssMeasurements (nebo < 5 družic s nejistotou < 10 m/s)."
                     dopplerSeverity == ThreatSeverity.WARNING -> "Rozptyl Dopplerova posuvu je podezřele nízký (${String.format(Locale.US, "%.1f", dopplerSpread)} m/s) – statický či naivní SDR spoofer!"
-                    dopplerSpread != null -> "Družice vykazují realistickou orbitální radiální dynamiku (±Doppler)."
-                    else -> "Surový Doppler z GnssMeasurements není na tomto čipu aktivní nebo čeká na data."
+                    else -> "Družice vykazují realistickou orbitální radiální dynamiku (±Doppler)."
                 },
                 summaryEn = when {
+                    dopplerSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — raw GnssMeasurements Doppler unavailable (or < 5 sats with unc < 10 m/s)."
                     dopplerSeverity == ThreatSeverity.WARNING -> "Doppler velocity spread collapsed (${String.format(Locale.US, "%.1f", dopplerSpread)} m/s) – naive static SDR spoofer indicator!"
-                    dopplerSpread != null -> "Satellites exhibit realistic orbital radial velocity spread."
-                    else -> "Raw GnssMeasurements Doppler unavailable or awaiting samples."
+                    else -> "Satellites exhibit realistic orbital radial velocity spread."
                 },
-                measuredValue = dopplerSpread?.let { "σ = ${String.format(Locale.US, "%.1f", it)} m/s" } ?: "N/A",
+                measuredValue = dopplerSpread?.let { "σ = ${String.format(Locale.US, "%.1f", it)} m/s" } ?: "—",
                 expectedRange = "σ = 150–650 m/s",
                 scoreImpact = if (dopplerSeverity == ThreatSeverity.WARNING) 45 else 0
             )
         )
 
         // 1E. Dual-Frequency L1 vs L5/E5a Consistency
-        val l1OnlySuspicion = gnss.hasEverSeenDualFreq &&
-            gnss.satellitesInView >= 8 &&
+        val l1OnlyRaw = gnss.hasEverSeenDualFreq &&
+            uniqueSats.size >= 8 &&
             (avgCn0 ?: 0f) > 32f &&
             gnss.l5InViewCount == 0
-        val dualBandSeverity = if (l1OnlySuspicion) ThreatSeverity.WARNING else ThreatSeverity.OK
+        val l1OnlySuspicion = l1OnlyRaw && ctx.l1OnlySustained10s
+        val dualBandSeverity = when {
+            uniqueSats.size < 4 -> ThreatSeverity.NOT_EVALUATED
+            l1OnlySuspicion -> ThreatSeverity.WARNING
+            else -> ThreatSeverity.OK
+        }
         checks.add(
             SecurityCheckResult(
                 id = "gnss_dual_band",
@@ -239,29 +286,42 @@ object SecurityAnalyzer {
                 titleCs = "Konzistence pásem L1/E1 vs. L5/E5a",
                 titleEn = "Dual-Band L1/E1 vs. L5/E5a Consistency",
                 summaryCs = when {
-                    l1OnlySuspicion -> "Telefon podporuje L5/E5a, ale při silném příjmu L1 (${gnss.satellitesInView} sat.) zcela zmizely signály L5/E5a – typický znak jednokanálového L1 spooferu!"
+                    dualBandSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — méně než 4 družice (${uniqueSats.size})."
+                    l1OnlySuspicion -> "Telefon podporuje L5/E5a, ale při silném příjmu L1 (${uniqueSats.size} sat.) po ≥ 10 s zcela zmizely signály L5/E5a – typický znak jednokanálového L1 spooferu!"
                     gnss.l5InViewCount > 0 -> "Současný příjem pásem L1/E1 (${gnss.l1Count}) i L5/E5a/B2a (${gnss.l5InViewCount}) zvyšuje odolnost proti spoofingu."
                     else -> "Zařízení zatím v této relaci nezachytilo L5/E5a pásmo (nebo HW podporuje jen L1)."
                 },
                 summaryEn = when {
-                    l1OnlySuspicion -> "Device supports L5/E5a, yet all L5/E5a signals vanished despite strong L1 (${gnss.satellitesInView} sats) – classic single-band L1 spoofer!"
+                    dualBandSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — fewer than 4 satellites (${uniqueSats.size})."
+                    l1OnlySuspicion -> "Device supports L5/E5a, yet all L5/E5a signals vanished for ≥ 10s despite strong L1 (${uniqueSats.size} sats) – classic single-band L1 spoofer!"
                     gnss.l5InViewCount > 0 -> "Simultaneous L1/E1 and L5/E5a/B2a tracking verifies multi-frequency integrity."
                     else -> "No L5/E5a capability observed yet in this session."
                 },
-                measuredValue = "L1: ${gnss.l1Count} • L5/E5a: ${gnss.l5InViewCount}",
+                measuredValue = if (dualBandSeverity == ThreatSeverity.NOT_EVALUATED) "—" else "L1: ${gnss.l1Count} • L5/E5a: ${gnss.l5InViewCount}",
                 expectedRange = if (gnss.hasEverSeenDualFreq) "L5/E5a ≥ 1" else "HW závislé",
                 scoreImpact = if (l1OnlySuspicion) 40 else 0
             )
         )
 
         // 1F. IMU Kinematics & Barometer vs GNSS
-        val gnssVsImuMismatch = ctx.isImuStationaryNow && ctx.imuStationarySeconds >= 4 && gnss.hasFix && gnss.speedKmh > 12f
+        val gnssVsImuMismatch = ctx.isImuStationaryNow &&
+            ctx.imuStationarySeconds >= 10 &&
+            gnss.hasFix &&
+            gnss.speedKmh > 20f &&
+            (ctx.gnssSpeedDeltaWindowMps ?: 0f) > 2f
         val baroJump = if (ctx.baroAltDelta5sM != null && ctx.gnssAltDelta5sM != null) {
             abs(ctx.gnssAltDelta5sM - ctx.baroAltDelta5sM)
         } else null
+        val preliminaryOtherGnssAnomaly = gnss.isMockLocation ||
+            jammingSeverity == ThreatSeverity.CRITICAL ||
+            cn0AnomalySeverity != ThreatSeverity.OK ||
+            dopplerSeverity != ThreatSeverity.OK ||
+            l1OnlySuspicion
         val kinematicSeverity = when {
-            gnssVsImuMismatch || gnss.jumpEventsCount > 0 -> ThreatSeverity.CRITICAL
-            baroJump != null && baroJump > 40f -> ThreatSeverity.WARNING
+            !gnss.hasFix -> ThreatSeverity.NOT_EVALUATED
+            (gnssVsImuMismatch && (preliminaryOtherGnssAnomaly || gnss.jumpsLast120s >= 2)) ||
+                gnss.jumpsLast120s >= 2 -> ThreatSeverity.CRITICAL
+            gnssVsImuMismatch || gnss.jumpEventsCount > 0 || (baroJump != null && baroJump > 40f) -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
         }
         checks.add(
@@ -272,20 +332,24 @@ object SecurityAnalyzer {
                 titleCs = "Fúze senzorů: GNSS vs. IMU & Barometr",
                 titleEn = "Sensor Fusion: GNSS vs. IMU & Barometer",
                 summaryCs = when {
-                    gnssVsImuMismatch -> "GNSS hlásí rychlost ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h, ale akcelerometr a gyroskop potvrzují klid zařízení (${ctx.imuStationarySeconds} s)!"
-                    gnss.jumpEventsCount > 0 -> "Detekováno ${gnss.jumpEventsCount} skokových teleportací polohy (> 65 m/s) – silný multipath nebo spoofer."
+                    kinematicSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — čekání na platný GNSS fix."
+                    gnssVsImuMismatch -> "GNSS hlásí rychlost ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h (Δv=${String.format(Locale.US, "%.1f", ctx.gnssSpeedDeltaWindowMps ?: 0f)} m/s), ale IMU potvrzuje klid (${ctx.imuStationarySeconds} s)!"
+                    gnss.jumpsLast120s >= 2 -> "Detekovány ${gnss.jumpsLast120s} skoky polohy za posledních 120 s (> 65 m/s) – silný multipath nebo spoofer."
+                    gnss.jumpEventsCount > 0 -> "Detekováno ${gnss.jumpEventsCount} skokových teleportací polohy (> 65 m/s)."
                     baroJump != null && baroJump > 40f -> "Skoková změna výšky GNSS o ${String.format(Locale.US, "%.0f", baroJump)} m bez odpovídající změny barometrického tlaku."
                     else -> "Kinematika GNSS odpovídá datům z akcelerometru, gyroskopu i barometru."
                 },
                 summaryEn = when {
-                    gnssVsImuMismatch -> "GNSS reports ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h while IMU sensors confirm stationary device (${ctx.imuStationarySeconds}s)!"
-                    gnss.jumpEventsCount > 0 -> "Detected ${gnss.jumpEventsCount} abrupt coordinate teleport jumps (> 65 m/s)."
+                    kinematicSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — awaiting valid GNSS fix."
+                    gnssVsImuMismatch -> "GNSS reports ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h (Δv=${String.format(Locale.US, "%.1f", ctx.gnssSpeedDeltaWindowMps ?: 0f)} m/s) while IMU confirms stationary (${ctx.imuStationarySeconds}s)!"
+                    gnss.jumpsLast120s >= 2 -> "Detected ${gnss.jumpsLast120s} abrupt coordinate jumps within 120s (> 65 m/s)."
+                    gnss.jumpEventsCount > 0 -> "Detected ${gnss.jumpEventsCount} abrupt coordinate jump(s) (> 65 m/s)."
                     baroJump != null && baroJump > 40f -> "GNSS altitude shifted by ${String.format(Locale.US, "%.0f", baroJump)} m with no corresponding barometric pressure change."
                     else -> "GNSS motion aligns consistently with IMU and barometer sensors."
                 },
                 measuredValue = if (gnss.hasFix) {
-                    "GNSS ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h • Skoky: ${gnss.jumpEventsCount}"
-                } else "Bez fixu",
+                    "GNSS ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h • Skoky 120s: ${gnss.jumpsLast120s} (celkem ${gnss.jumpEventsCount})"
+                } else "—",
                 expectedRange = "Shoda s IMU (Δh < 40 m)",
                 scoreImpact = when (kinematicSeverity) {
                     ThreatSeverity.CRITICAL -> 65
@@ -295,88 +359,124 @@ object SecurityAnalyzer {
             )
         )
 
-        // 1G. GNSS Position vs Known Serving BTS Distance Sanity
-        val btsDist1 = cellular.sim1.btsMatch?.distanceMeters
-        val btsDist2 = cellular.sim2.btsMatch?.distanceMeters
-        val maxBtsDist = listOfNotNull(btsDist1, btsDist2).maxOrNull()
-        val gnssVsBtsMismatch = gnss.hasFix && maxBtsDist != null && maxBtsDist > 45_000.0
+        // 1G. GNSS Position vs Known Serving BTS Distance Sanity (S13: exact CI/MOCN pins only)
+        fun exactBtsDistOrNull(match: BtsMatchInfo?): Double? {
+            if (match == null) return null
+            val okType = match.matchType in setOf("CI", "MOCN")
+            val exactPin = match.coordSource.isNotBlank() && BtsGeoUtils.isExactMastCoordSource(match.coordSource)
+            return if (okType && exactPin) match.distanceMeters else null
+        }
+        val btsDist1 = exactBtsDistOrNull(cellular.sim1.btsMatch)
+        val btsDist2 = exactBtsDistOrNull(cellular.sim2.btsMatch)
+        val exactDists = listOfNotNull(btsDist1, btsDist2)
+        val maxBtsDist = exactDists.maxOrNull()
+        val minBtsDist = exactDists.minOrNull()
+        val gnssVsBtsBothFar = gnss.hasFix && exactDists.size >= 2 && (minBtsDist ?: 0.0) > 45_000.0
+        val gnssVsBtsSingleFar = gnss.hasFix && maxBtsDist != null && maxBtsDist > 45_000.0 && !gnssVsBtsBothFar
+        val gnssVsBtsMismatch = gnssVsBtsBothFar
+        val gnssVsBtsSeverity = when {
+            !gnss.hasFix || exactDists.isEmpty() -> ThreatSeverity.NOT_EVALUATED
+            gnssVsBtsBothFar -> ThreatSeverity.CRITICAL
+            gnssVsBtsSingleFar -> ThreatSeverity.INFO
+            else -> ThreatSeverity.OK
+        }
         checks.add(
             SecurityCheckResult(
                 id = "gnss_vs_bts_geo",
                 category = ThreatCategory.GNSS_SPOOFING,
-                severity = if (gnssVsBtsMismatch) ThreatSeverity.CRITICAL else ThreatSeverity.OK,
+                severity = gnssVsBtsSeverity,
                 titleCs = "Prostorová křížová kontrola: GNSS vs. BTS",
                 titleEn = "Spatial Cross-Check: GNSS vs. Known BTS",
-                summaryCs = when {
-                    gnssVsBtsMismatch -> "Nahlášená poloha GNSS je ${String.format(Locale.US, "%.1f", (maxBtsDist ?: 0.0) / 1000.0)} km od obslužného vysílače v ČR! Pravděpodobný GNSS spoofing polohy."
-                    maxBtsDist != null -> "GNSS souřadnice leží v reálném dosahu obsluhující základnové stanice (${String.format(Locale.US, "%.2f", maxBtsDist / 1000.0)} km)."
-                    else -> "Čekání na spárování BTS s GPS souřadnicemi v lokální databázi."
+                summaryCs = when (gnssVsBtsSeverity) {
+                    ThreatSeverity.CRITICAL -> "Nahlášená poloha GNSS je > 45 km od obou přesných BTS (${String.format(Locale.US, "%.1f", (minBtsDist ?: 0.0) / 1000.0)} km)! Pravděpodobný GNSS spoofing."
+                    ThreatSeverity.INFO -> "Jedna BTS má odchylku > 45 km (${String.format(Locale.US, "%.1f", (maxBtsDist ?: 0.0) / 1000.0)} km) — pravděpodobně nepřesnost v DB."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí GNSS fix nebo přesný CI/MOCN záznam BTS v DB."
+                    else -> "GNSS souřadnice leží v reálném dosahu obsluhující základnové stanice (${String.format(Locale.US, "%.2f", (maxBtsDist ?: 0.0) / 1000.0)} km)."
                 },
-                summaryEn = when {
-                    gnssVsBtsMismatch -> "Reported GNSS position is ${String.format(Locale.US, "%.1f", (maxBtsDist ?: 0.0) / 1000.0)} km from the serving cellular tower! Likely GNSS position spoofing."
-                    maxBtsDist != null -> "GNSS position falls within realistic serving BTS coverage (${String.format(Locale.US, "%.2f", maxBtsDist / 1000.0)} km)."
-                    else -> "Awaiting serving BTS GPS match from local registry."
+                summaryEn = when (gnssVsBtsSeverity) {
+                    ThreatSeverity.CRITICAL -> "Reported GNSS position is > 45 km from both exact serving BTS sites (${String.format(Locale.US, "%.1f", (minBtsDist ?: 0.0) / 1000.0)} km)! Likely GNSS spoofing."
+                    ThreatSeverity.INFO -> "Single serving BTS exceeds 45 km (${String.format(Locale.US, "%.1f", (maxBtsDist ?: 0.0) / 1000.0)} km) — likely DB coordinate error."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — missing GNSS fix or exact CI/MOCN BTS match in DB."
+                    else -> "GNSS position falls within realistic serving BTS coverage (${String.format(Locale.US, "%.2f", (maxBtsDist ?: 0.0) / 1000.0)} km)."
                 },
                 measuredValue = maxBtsDist?.let {
                     if (it >= 1000.0) String.format(Locale.US, "%.2f km", it / 1000.0) else String.format(Locale.US, "%.0f m", it)
-                } ?: "N/A",
-                expectedRange = "< 35 km (dosah buňky)",
-                scoreImpact = if (gnssVsBtsMismatch) 75 else 0
+                } ?: "—",
+                expectedRange = "< 45 km (přesný stožár)",
+                scoreImpact = if (gnssVsBtsBothFar) 75 else 0
             )
         )
 
         // 1H. Constellation Drop (Non-GPS constellations vanish while strong GPS persists)
-        val gpsSatCount = gnss.satellites.count { it.constellationType == 1 }
-        val nonGpsSatCount = gnss.satellites.count { it.constellationType != 1 }
-        val constellationDrop = gnss.hasEverSeenMultiConstellation &&
+        val gpsSatCount = uniqueSats.count { it.constellationType == 1 }
+        val nonGpsSatCount = uniqueSats.count { it.constellationType != 1 }
+        val constellationDropRaw = gnss.hasEverSeenMultiConstellation &&
             gpsSatCount >= 7 &&
             (avgCn0 ?: 0f) > 33f &&
             nonGpsSatCount == 0
+        val constellationDrop = constellationDropRaw && ctx.constellationDropSustained10s
+        val constellationSeverity = when {
+            uniqueSats.size < 4 -> ThreatSeverity.NOT_EVALUATED
+            constellationDrop -> ThreatSeverity.CRITICAL
+            else -> ThreatSeverity.OK
+        }
         checks.add(
             SecurityCheckResult(
                 id = "gnss_constellation_drop",
                 category = ThreatCategory.GNSS_SPOOFING,
-                severity = if (constellationDrop) ThreatSeverity.CRITICAL else ThreatSeverity.OK,
+                severity = constellationSeverity,
                 titleCs = "Výpadek vícekonstelačního příjmu (GPS-only)",
                 titleEn = "Multi-Constellation Drop (GPS-Only Spoofer)",
                 summaryCs = when {
-                    constellationDrop -> "Galileo/GLONASS/BeiDou zcela zmizely při silném příjmu GPS ($gpsSatCount sat.) – typický podpis jednokonstelačního GPS L1 spooferu!"
+                    constellationSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — méně než 4 družice (${uniqueSats.size})."
+                    constellationDrop -> "Galileo/GLONASS/BeiDou zcela zmizely po ≥ 10 s při silném příjmu GPS ($gpsSatCount sat.) – typický podpis jednokonstelačního GPS L1 spooferu!"
                     nonGpsSatCount > 0 -> "Souběžný příjem GPS ($gpsSatCount) i ostatních konstelací ($nonGpsSatCount) potvrzuje autentické nebe."
                     else -> "Sledování konstelací aktivní (čeká na multi-GNSS základnu)."
                 },
                 summaryEn = when {
-                    constellationDrop -> "All Galileo/GLONASS/BeiDou satellites vanished while strong GPS persists ($gpsSatCount sats) – classic single-constellation GPS spoofer!"
+                    constellationSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — fewer than 4 satellites (${uniqueSats.size})."
+                    constellationDrop -> "All Galileo/GLONASS/BeiDou satellites vanished for ≥ 10s while strong GPS persists ($gpsSatCount sats) – classic single-constellation GPS spoofer!"
                     nonGpsSatCount > 0 -> "Concurrent GPS ($gpsSatCount) and Galileo/GLONASS/BeiDou ($nonGpsSatCount) tracking verified."
                     else -> "Monitoring constellation diversity."
                 },
-                measuredValue = "GPS: $gpsSatCount • Gal/GLO/BDS: $nonGpsSatCount",
+                measuredValue = if (constellationSeverity == ThreatSeverity.NOT_EVALUATED) "—" else "GPS: $gpsSatCount • Gal/GLO/BDS: $nonGpsSatCount",
                 expectedRange = if (gnss.hasEverSeenMultiConstellation) "Gal/GLO/BDS ≥ 1" else "Multi-GNSS",
                 scoreImpact = if (constellationDrop) 65 else 0
             )
         )
 
-        // 1I. Raw NMEA vs Android Location Coordinate Consistency
+        // 1I. Raw NMEA vs Android Location Coordinate Consistency (S8)
         val nmeaDistM = gnss.nmeaVsLocationDistM
-        val nmeaMismatch = gnss.hasFix && nmeaDistM != null && nmeaDistM > 35.0
+        val nmeaThreshM = max(35.0, 3.0 * gnss.horizontalAccuracyM.toDouble())
+        val nmeaOverLimit = gnss.hasFix && nmeaDistM != null && nmeaDistM > nmeaThreshM
+        val nmeaMismatch = nmeaOverLimit && (ctx.nmeaMismatchConsecutiveEpochs ?: 3) >= 3
+        val nmeaSeverity = when {
+            !gnss.hasFix || nmeaDistM == null -> ThreatSeverity.NOT_EVALUATED
+            nmeaMismatch -> ThreatSeverity.CRITICAL
+            nmeaOverLimit -> ThreatSeverity.INFO
+            else -> ThreatSeverity.OK
+        }
         checks.add(
             SecurityCheckResult(
                 id = "gnss_nmea_vs_location",
                 category = ThreatCategory.GNSS_SPOOFING,
-                severity = if (nmeaMismatch) ThreatSeverity.CRITICAL else ThreatSeverity.OK,
+                severity = nmeaSeverity,
                 titleCs = "Konzistence surových vět NMEA vs. Location API",
                 titleEn = "Raw NMEA vs. Android Location Consistency",
-                summaryCs = when {
-                    nmeaMismatch -> "Poloha ze surové věty NMEA se liší o ${String.format(Locale.US, "%.1f", nmeaDistM)} m od Location API! Podezření na softwarové přepsání polohy v OS."
-                    nmeaDistM != null -> "Surová NMEA souřadnice přesně souhlasí s Location API (Δ = ${String.format(Locale.US, "%.1f", nmeaDistM)} m)."
-                    else -> "Čekání na souběžný NMEA tok (\$GNGGA / \$GNRMC) a platný fix."
+                summaryCs = when (nmeaSeverity) {
+                    ThreatSeverity.CRITICAL -> "Poloha ze surové věty NMEA se po ≥ 3 epochy liší o ${String.format(Locale.US, "%.1f", nmeaDistM)} m (> ${nmeaThreshM.toInt()} m) od Location API!"
+                    ThreatSeverity.INFO -> "Jednorázová odchylka NMEA (${String.format(Locale.US, "%.1f", nmeaDistM)} m) — sleduji další epochy."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — čekání na spárovanou NMEA větu (±150 ms) a platný fix."
+                    else -> "Surová NMEA souřadnice přesně souhlasí s Location API (Δ = ${String.format(Locale.US, "%.1f", nmeaDistM)} m)."
                 },
-                summaryEn = when {
-                    nmeaMismatch -> "Raw NMEA coordinates diverge from Android Location by ${String.format(Locale.US, "%.1f", nmeaDistM)} m! Possible OS-level location hooking."
-                    nmeaDistM != null -> "Raw NMEA coordinates match Android Location API (Δ = ${String.format(Locale.US, "%.1f", nmeaDistM)} m)."
-                    else -> "Awaiting paired raw NMEA (\$GNGGA/\$GNRMC) and location fix."
+                summaryEn = when (nmeaSeverity) {
+                    ThreatSeverity.CRITICAL -> "Raw NMEA coordinates diverge from Android Location for ≥ 3 epochs by ${String.format(Locale.US, "%.1f", nmeaDistM)} m (> ${nmeaThreshM.toInt()} m)!"
+                    ThreatSeverity.INFO -> "Single-epoch NMEA divergence (${String.format(Locale.US, "%.1f", nmeaDistM)} m) — awaiting confirmation."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — awaiting paired NMEA sentence (±150 ms) and valid fix."
+                    else -> "Raw NMEA coordinates match Android Location API (Δ = ${String.format(Locale.US, "%.1f", nmeaDistM)} m)."
                 },
-                measuredValue = nmeaDistM?.let { "ΔNMEA = ${String.format(Locale.US, "%.1f m", it)}" } ?: "N/A",
-                expectedRange = "ΔNMEA ≤ 35 m",
+                measuredValue = nmeaDistM?.let { "ΔNMEA = ${String.format(Locale.US, "%.1f m", it)}" } ?: "—",
+                expectedRange = "ΔNMEA ≤ ${nmeaThreshM.toInt()} m",
                 scoreImpact = if (nmeaMismatch) 75 else 0
             )
         )
@@ -388,12 +488,16 @@ object SecurityAnalyzer {
         val adrMissing = gnss.hasEverSeenValidAdr &&
             gnss.satellitesUsedInFix >= 6 &&
             (avgCn0 ?: 0f) > 38f &&
-            gnss.adrValidCount == 0
+            gnss.adrValidCount == 0 &&
+            ctx.adrMissingSustained15s
         val oppDoppler = ctx.dopplerElevationMismatchCount >= 3
         val takeoverJump = ctx.cn0TakeoverJumpDb != null && ctx.cn0TakeoverJumpDb >= 9.0f
         val frozenSky = ctx.frozenConstellationDetected
         val frozenAcc = ctx.frozenAccuracyWithHighHdop
+        val rawAdrDopplerAvailable = gnss.hasGnssClockData || gnss.hasEverSeenValidAdr ||
+            oppDoppler || frozenSky || frozenAcc || takeoverJump
         val adrDopplerFreezeSeverity = when {
+            !rawAdrDopplerAvailable -> ThreatSeverity.NOT_EVALUATED
             frozenSky -> ThreatSeverity.CRITICAL
             oppDoppler || adrMissing || takeoverJump || frozenAcc -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
@@ -406,22 +510,24 @@ object SecurityAnalyzer {
                 titleCs = "Fáze nosné ADR, opačný Doppler & zamrzlé nebe",
                 titleEn = "Carrier ADR, Opposite Doppler & Sky Freeze",
                 summaryCs = when {
+                    adrDopplerFreezeSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí surová GNSS měření (raw GNSS)."
                     frozenSky -> "KRITICKÉ: Polohy satelitů na obloze jsou po dobu ≥ 60 s zcela zamrzlé (statický/opakovaný GNSS záznam)!"
                     oppDoppler -> "Fyzikální rozpor: ${ctx.dopplerElevationMismatchCount} družic má opačné znaménko Dopplera vůči změně své elevace!"
                     takeoverJump -> "Prudký skok průměrného C/N0 o +${String.format(Locale.US, "%.1f", ctx.cn0TakeoverJumpDb)} dB v klidu – možný přechod na silnější podvržený signál!"
-                    adrMissing -> "Čip podporuje nosnou fázi ADR, ale při silném signálu (${String.format(Locale.US, "%.1f", avgCn0)} dB-Hz) je platných ADR = 0 %!"
+                    adrMissing -> "Nosná fáze ADR je po ≥ 15 s na 0 % při silném signálu (${String.format(Locale.US, "%.1f", avgCn0)} dB-Hz) — možný spoofer nebo Android GNSS duty cycling."
                     frozenAcc -> "Zamrzlá hodnota přesnosti (${String.format(Locale.US, "%.2f", gnss.horizontalAccuracyM)} m) i při vysokém HDOP (${String.format(Locale.US, "%.1f", gnss.hdop)})."
                     else -> "Nosná fáze ADR, pohyb družic po obloze i znaménka Dopplera odpovídají realitě."
                 },
                 summaryEn = when {
+                    adrDopplerFreezeSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — raw GNSS measurements unavailable."
                     frozenSky -> "CRITICAL: Satellite sky positions stayed frozen for ≥ 60s (static/looped GNSS replay)!"
                     oppDoppler -> "Orbital physics conflict: ${ctx.dopplerElevationMismatchCount} satellites show Doppler sign contradicting elevation trend!"
                     takeoverJump -> "Sudden stationary C/N0 step (+${String.format(Locale.US, "%.1f", ctx.cn0TakeoverJumpDb)} dB) – possible spoofer takeover!"
-                    adrMissing -> "ADR carrier phase dropped to 0% despite strong GNSS C/N0 (${String.format(Locale.US, "%.1f", avgCn0)} dB-Hz)!"
+                    adrMissing -> "ADR carrier phase remained 0% for ≥ 15s despite strong C/N0 (${String.format(Locale.US, "%.1f", avgCn0)} dB-Hz) — possible spoofing or Android GNSS duty cycling."
                     frozenAcc -> "Horizontal accuracy (${String.format(Locale.US, "%.2f", gnss.horizontalAccuracyM)} m) frozen despite high HDOP (${String.format(Locale.US, "%.1f", gnss.hdop)})."
                     else -> "Carrier phase ADR, orbital motion, and Doppler slopes are consistent."
                 },
-                measuredValue = buildString {
+                measuredValue = if (adrDopplerFreezeSeverity == ThreatSeverity.NOT_EVALUATED) "—" else buildString {
                     append("ADR: ${adrRatioPct?.let { "${it.toInt()}%" } ?: "—"}")
                     append(" • OppDop: ${ctx.dopplerElevationMismatchCount}")
                     if (ctx.cn0TakeoverJumpDb != null) append(" • ΔCN0:+${String.format(Locale.US, "%.1f", ctx.cn0TakeoverJumpDb)}dB")
@@ -429,6 +535,7 @@ object SecurityAnalyzer {
                 },
                 expectedRange = "Pohyb >0.05°, ADR>0%, OppDop<3",
                 scoreImpact = when {
+                    adrDopplerFreezeSeverity == ThreatSeverity.NOT_EVALUATED -> 0
                     frozenSky -> 70
                     oppDoppler || takeoverJump -> 40
                     adrMissing || frozenAcc -> 35
@@ -437,15 +544,22 @@ object SecurityAnalyzer {
             )
         )
 
-        // 1K. Gyroscope Turn Delta vs GNSS Bearing + Magnetometer Magnitude
-        val turnDiffDeg = if (ctx.gnssBearingDelta4sDeg != null && ctx.gyroYawDelta4sDeg != null) {
-            abs(abs(ctx.gnssBearingDelta4sDeg) - abs(ctx.gyroYawDelta4sDeg))
+        // 1K. Gyroscope Turn Delta vs GNSS Bearing + Magnetometer Magnitude (S9)
+        val canEvalTurn = gnss.hasFix && gnss.horizontalAccuracyM <= 15f && gnss.speedKmh > 14f
+        val turnDiffDeg = if (canEvalTurn && ctx.gnssBearingDelta4sDeg != null && ctx.gyroYawDelta4sDeg != null) {
+            abs(((ctx.gnssBearingDelta4sDeg - ctx.gyroYawDelta4sDeg + 540f) % 360f) - 180f)
         } else null
+        val turnMismatch = canEvalTurn && (
+            ctx.gyroTurnMismatchDetected ||
+                (turnDiffDeg != null && turnDiffDeg > 28f &&
+                    maxOf(abs(ctx.gnssBearingDelta4sDeg ?: 0f), abs(ctx.gyroYawDelta4sDeg ?: 0f)) > 25f)
+            )
         val magUt = ctx.magneticFieldUt
         val magAnomaly = magUt != null && (magUt < 18f || magUt > 95f)
         val gyroHeadingSeverity = when {
-            ctx.gyroTurnMismatchDetected && (turnDiffDeg ?: 0f) > 40f -> ThreatSeverity.CRITICAL
-            ctx.gyroTurnMismatchDetected || magAnomaly -> ThreatSeverity.WARNING
+            turnMismatch && (turnDiffDeg ?: 0f) > 40f -> ThreatSeverity.CRITICAL
+            turnMismatch || magAnomaly -> ThreatSeverity.WARNING
+            !canEvalTurn && magUt == null -> ThreatSeverity.NOT_EVALUATED
             else -> ThreatSeverity.OK
         }
         checks.add(
@@ -456,24 +570,26 @@ object SecurityAnalyzer {
                 titleCs = "Fúze směru: Gyroskop vs. kurz GNSS & Magnetometr",
                 titleEn = "Heading Fusion: Gyro Yaw vs. GNSS Bearing & Mag",
                 summaryCs = when {
-                    ctx.gyroTurnMismatchDetected -> "Zatáčení podle GNSS (${String.format(Locale.US, "%.0f", ctx.gnssBearingDelta4sDeg ?: 0f)}°) nesouhlasí s gyroskopem (${String.format(Locale.US, "%.0f", ctx.gyroYawDelta4sDeg ?: 0f)}°)!"
+                    gyroHeadingSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí pohyb > 14 km/h (hAcc ≤ 15 m) i data magnetometru."
+                    turnMismatch -> "Zatáčení podle GNSS (${String.format(Locale.US, "%.0f", ctx.gnssBearingDelta4sDeg ?: 0f)}°) nesouhlasí s gyroskopem (${String.format(Locale.US, "%.0f", ctx.gyroYawDelta4sDeg ?: 0f)}°)!"
                     magAnomaly -> "Magnetické pole (${String.format(Locale.US, "%.1f", magUt)} µT) je mimo běžný rozsah zemského pole (~20–90 µT)."
                     else -> "Změna směru GNSS souhlasí s rotací gyroskopu a geomagnetické pole je normální."
                 },
                 summaryEn = when {
-                    ctx.gyroTurnMismatchDetected -> "GNSS heading turn (${String.format(Locale.US, "%.0f", ctx.gnssBearingDelta4sDeg ?: 0f)}°) contradicts gyroscope yaw (${String.format(Locale.US, "%.0f", ctx.gyroYawDelta4sDeg ?: 0f)}°)!"
+                    gyroHeadingSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — speed ≤ 14 km/h (or hAcc > 15 m) and no magnetometer data."
+                    turnMismatch -> "GNSS heading turn (${String.format(Locale.US, "%.0f", ctx.gnssBearingDelta4sDeg ?: 0f)}°) contradicts gyroscope yaw (${String.format(Locale.US, "%.0f", ctx.gyroYawDelta4sDeg ?: 0f)}°)!"
                     magAnomaly -> "Ambient magnetic flux (${String.format(Locale.US, "%.1f", magUt)} µT) outside normal Earth range (~20–90 µT)."
                     else -> "GNSS bearing deltas match gyroscope yaw and magnetic field is nominal."
                 },
                 measuredValue = buildString {
-                    append("ΔGNSS:${ctx.gnssBearingDelta4sDeg?.let { "${it.toInt()}°" } ?: "—"}")
-                    append(" / ΔGyro:${ctx.gyroYawDelta4sDeg?.let { "${it.toInt()}°" } ?: "—"}")
+                    append("ΔGNSS:${if (canEvalTurn && ctx.gnssBearingDelta4sDeg != null) "${ctx.gnssBearingDelta4sDeg.toInt()}°" else "—"}")
+                    append(" / ΔGyro:${if (canEvalTurn && ctx.gyroYawDelta4sDeg != null) "${ctx.gyroYawDelta4sDeg.toInt()}°" else "—"}")
                     append(" • |B|:${magUt?.let { "${it.toInt()}µT" } ?: "—"}")
                 },
                 expectedRange = "|ΔYaw| ≤ 28°, |B| 18–95 µT",
                 scoreImpact = when {
                     gyroHeadingSeverity == ThreatSeverity.CRITICAL -> 65
-                    ctx.gyroTurnMismatchDetected -> 35
+                    turnMismatch -> 35
                     magAnomaly -> 25
                     else -> 0
                 }
@@ -537,9 +653,10 @@ object SecurityAnalyzer {
         val absGnssSys = gnssMinusSys?.let { abs(it) }
 
         val timeDriftSeverity = when {
+            bestGnssTimeMs == null && timeDiag.ntpTimeMs == null -> ThreatSeverity.NOT_EVALUATED
             absGnssNtp != null && absGnssNtp > 5000L -> ThreatSeverity.CRITICAL
             absGnssSys != null && absGnssSys > 6000L -> ThreatSeverity.CRITICAL
-            absSysNtp != null && absSysNtp > 8000L -> ThreatSeverity.CRITICAL
+            absSysNtp != null && absSysNtp > 8000L -> if (ctx.isAutoTimeEnabled) ThreatSeverity.CRITICAL else ThreatSeverity.WARNING
             absGnssNtp != null && absGnssNtp > 2000L -> ThreatSeverity.WARNING
             absGnssSys != null && absGnssSys > 2500L -> ThreatSeverity.WARNING
             absSysNtp != null && absSysNtp > 3500L -> ThreatSeverity.WARNING
@@ -550,26 +667,32 @@ object SecurityAnalyzer {
                 id = "time_triple_sync",
                 category = ThreatCategory.TIME_ANOMALY,
                 severity = timeDriftSeverity,
-                titleCs = "Rozdíl času: GNSS vs. NITZ vs. NTP",
-                titleEn = "Clock Skew: GNSS vs. NITZ vs. NTP",
+                titleCs = "Rozdíl času: GNSS vs. OS/NITZ vs. NTP",
+                titleEn = "Clock Skew: GNSS vs. OS/NITZ vs. NTP",
                 summaryCs = when (timeDriftSeverity) {
-                    ThreatSeverity.CRITICAL -> "Kritická odchylka hodin! Přehrávání záznamu GNSS (meaconing) nebo manipulace se síťovým časem NITZ."
-                    ThreatSeverity.WARNING -> "Měřitelný časový posun mezi GNSS, mobilní sítí (NITZ) a internetovým NTP serverem."
-                    else -> if (timeDiag.ntpTimeMs != null || bestGnssTimeMs != null) {
-                        "Všechny dostupné časové zdroje (GNSS / NITZ / NTP) jsou vzájemně synchronizované."
+                    ThreatSeverity.CRITICAL -> "Kritická odchylka hodin! Přehrávání záznamu GNSS (meaconing) nebo manipulace se síťovým časem OS/NITZ."
+                    ThreatSeverity.WARNING -> if (!ctx.isAutoTimeEnabled && (absSysNtp ?: 0L) > 8000L) {
+                        "Odchylka OS času (> 8 s) při vypnutém automatickém čase (ruční hodiny)."
                     } else {
-                        "Čekání na NTP synchronizaci nebo platný GNSS čas."
+                        "Měřitelný časový posun mezi GNSS, časem OS/NITZ a internetovým NTP serverem."
                     }
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí čerstvý GNSS čas (stáří > 3 s) i NTP synchronizace."
+                    else -> "Všechny dostupné časové zdroje (GNSS / OS/NITZ / NTP) jsou vzájemně synchronizované."
                 },
                 summaryEn = when (timeDriftSeverity) {
-                    ThreatSeverity.CRITICAL -> "Critical clock divergence! Indicates GNSS replay/meaconing attack or NITZ network time spoofing."
-                    ThreatSeverity.WARNING -> "Noticeable time drift detected between GNSS, cellular NITZ, and NTP UTC."
-                    else -> "Available time references (GNSS / Cellular NITZ / NTP) are tightly synchronized."
+                    ThreatSeverity.CRITICAL -> "Critical clock divergence! Indicates GNSS replay/meaconing attack or OS/NITZ network time spoofing."
+                    ThreatSeverity.WARNING -> if (!ctx.isAutoTimeEnabled && (absSysNtp ?: 0L) > 8000L) {
+                        "System clock offset (> 8s) with automatic network time disabled (manual clock)."
+                    } else {
+                        "Noticeable time drift detected between GNSS, OS/NITZ time, and NTP UTC."
+                    }
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — missing fresh GNSS timestamp (age ≤ 3s) and NTP sync."
+                    else -> "Available time references (GNSS / OS/NITZ / NTP) are tightly synchronized."
                 },
                 measuredValue = buildString {
                     append("GNSS-NTP: ${gnssMinusNtp?.let { "${it}ms" } ?: "—"}")
-                    append(" | NITZ-NTP: ${sysMinusNtp?.let { "${it}ms" } ?: "—"}")
-                    append(" | GNSS-NITZ: ${gnssMinusSys?.let { "${it}ms" } ?: "—"}")
+                    append(" | OS/NITZ-NTP: ${sysMinusNtp?.let { "${it}ms" } ?: "—"}")
+                    append(" | GNSS-OS/NITZ: ${gnssMinusSys?.let { "${it}ms" } ?: "—"}")
                 },
                 expectedRange = "|Δt| ≤ 2 000 ms",
                 scoreImpact = when (timeDriftSeverity) {
@@ -590,6 +713,7 @@ object SecurityAnalyzer {
         } else 0
         val clockDriftAnomaly = gnss.clockDriftNanosPerSec != null && abs(gnss.clockDriftNanosPerSec) > 50_000.0
         val hwClockSeverity = when {
+            !gnss.hasGnssClockData && gnss.clockDriftNanosPerSec == null -> ThreatSeverity.NOT_EVALUATED
             discDelta >= 2 || clockDriftAnomaly -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
         }
@@ -601,16 +725,18 @@ object SecurityAnalyzer {
                 titleCs = "Stabilita interních hodin GNSS (GnssClock)",
                 titleEn = "GNSS Hardware Clock Stability",
                 summaryCs = when {
+                    hwClockSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí data GnssClock (raw GNSS)."
                     discDelta >= 2 -> "Zaznamenány $discDelta skokové diskontinuity hardwarových hodin GNSS během aktivního fixu."
                     clockDriftAnomaly -> "Neobvykle vysoký drift oscilátoru (${String.format(Locale.US, "%.0f", gnss.clockDriftNanosPerSec)} ns/s)."
                     else -> "Lokální oscilátor TCXO a časová základna GNSS běží plynule bez skoků."
                 },
                 summaryEn = when {
+                    hwClockSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — missing GnssClock raw measurements."
                     discDelta >= 2 -> "Observed $discDelta GNSS hardware clock discontinuities during active 3D fix."
                     clockDriftAnomaly -> "Abnormally high GNSS oscillator drift (${String.format(Locale.US, "%.0f", gnss.clockDriftNanosPerSec)} ns/s)."
                     else -> "GNSS TCXO oscillator drift and clock bias remain stable."
                 },
-                measuredValue = "Skoky: +$discDelta • Drift: ${gnss.clockDriftNanosPerSec?.let { String.format(Locale.US, "%.1f ns/s", it) } ?: "—"}",
+                measuredValue = if (hwClockSeverity == ThreatSeverity.NOT_EVALUATED) "—" else "Skoky: +$discDelta • Drift: ${gnss.clockDriftNanosPerSec?.let { String.format(Locale.US, "%.1f ns/s", it) } ?: "—"}",
                 expectedRange = "< 2 skoky (fix), |drift| < 50k ns/s",
                 scoreImpact = if (hwClockSeverity == ThreatSeverity.WARNING) 25 else 0
             )
@@ -621,18 +747,28 @@ object SecurityAnalyzer {
         // =====================================================================
         val sim1Metrics = analyzeSimRfSecurity(
             sim = cellular.sim1,
+            otherSim = cellular.sim2,
             tacChanges2Min = ctx.sim1TacChanges2Min,
             pingLossOnData = cellular.pingPacketLoss,
             stationaryTaDrop = ctx.stationaryTaDropDetectedSim1,
             stationaryTaDropDetail = ctx.stationaryTaDropDetailSim1,
+            fsplOverTaSustained5s = ctx.sim1PowerVsTaFsplSustained5s,
+            rfJamCritSustained5s = ctx.sim1RfJamCriticalSustained5s,
+            unknownInDenseDb = ctx.sim1UnknownInDenseDb,
+            tacNotInDbNear5km = ctx.sim1TacNotInDbNear5km,
             outChecks = checks
         )
         val sim2Metrics = analyzeSimRfSecurity(
             sim = cellular.sim2,
+            otherSim = cellular.sim1,
             tacChanges2Min = ctx.sim2TacChanges2Min,
             pingLossOnData = false,
             stationaryTaDrop = ctx.stationaryTaDropDetectedSim2,
             stationaryTaDropDetail = ctx.stationaryTaDropDetailSim2,
+            fsplOverTaSustained5s = ctx.sim2PowerVsTaFsplSustained5s,
+            rfJamCritSustained5s = ctx.sim2RfJamCriticalSustained5s,
+            unknownInDenseDb = ctx.sim2UnknownInDenseDb,
+            tacNotInDbNear5km = ctx.sim2TacNotInDbNear5km,
             outChecks = checks
         )
 
@@ -640,26 +776,30 @@ object SecurityAnalyzer {
         if (cellular.sim1.isServing && cellular.sim2.isServing &&
             cellular.sim1.networkGen != "Searching" && cellular.sim2.networkGen != "Searching"
         ) {
-            val s1LowTa2g = sim1Metrics.is2gDowngrade && (cellular.sim1.timingAdvance ?: 99) == 0
-            val s2LowTa2g = sim2Metrics.is2gDowngrade && (cellular.sim2.timingAdvance ?: 99) == 0
-            val targetedSingleSim = s1LowTa2g xor s2LowTa2g
+            val targetedSingleSim = (sim1Metrics.imsiCatcherScore >= 2 && sim2Metrics.imsiCatcherScore == 0) ||
+                (sim2Metrics.imsiCatcherScore >= 2 && sim1Metrics.imsiCatcherScore == 0)
 
             val m1 = cellular.sim1.btsMatch
             val m2 = cellular.sim2.btsMatch
-            val interBtsDistKm = if (m1?.latitude != null && m1.longitude != null &&
-                m2?.latitude != null && m2.longitude != null
-            ) {
-                BtsGeoUtils.haversineDistanceMeters(m1.latitude, m1.longitude, m2.latitude, m2.longitude) / 1000.0
+            val m1Exact = m1 != null && m1.matchType in setOf("CI", "MOCN") &&
+                m1.coordSource.isNotBlank() && BtsGeoUtils.isExactMastCoordSource(m1.coordSource) &&
+                m1.latitude != null && m1.longitude != null
+            val m2Exact = m2 != null && m2.matchType in setOf("CI", "MOCN") &&
+                m2.coordSource.isNotBlank() && BtsGeoUtils.isExactMastCoordSource(m2.coordSource) &&
+                m2.latitude != null && m2.longitude != null
+            val interBtsDistKm = if (m1Exact && m2Exact) {
+                BtsGeoUtils.haversineDistanceMeters(m1!!.latitude!!, m1.longitude!!, m2!!.latitude!!, m2.longitude!!) / 1000.0
             } else null
             val btsGeoDivergence = interBtsDistKm != null && interBtsDistKm > 40.0
 
-            val dualSimJam = (cellular.sim1.sinr ?: 10f) < -1f &&
+            val dualSimJamRaw = (cellular.sim1.sinr ?: 10f) < -1f &&
                 (cellular.sim2.sinr ?: 10f) < -1f &&
                 (cellular.sim1.rsrp ?: -140) > -95 &&
                 (cellular.sim2.rsrp ?: -140) > -95
+            val dualSimJam = dualSimJamRaw && ctx.dualSimJamSustained10s
 
             val dualSeverity = when {
-                targetedSingleSim || btsGeoDivergence || dualSimJam -> ThreatSeverity.CRITICAL
+                targetedSingleSim || btsGeoDivergence || dualSimJam -> ThreatSeverity.WARNING
                 else -> ThreatSeverity.OK
             }
             checks.add(
@@ -670,40 +810,38 @@ object SecurityAnalyzer {
                     titleCs = "Křížová korelace Dual-SIM (SIM 1 vs. SIM 2)",
                     titleEn = "Dual-SIM Cross-Correlation (SIM 1 vs. SIM 2)",
                     summaryCs = when {
-                        targetedSingleSim -> "Cílený útok na jednu SIM: zatímco jedna SIM byla sražena do 2G s TA=0, druhá SIM drží 4G/5G – silný podpis IMSI Catcheru!"
-                        btsGeoDivergence -> "Obslužné BTS obou SIM jsou od sebe ${String.format(Locale.US, "%.1f", interBtsDistKm)} km! Pravděpodobný falešný/opakovaný Cell ID."
-                        dualSimJam -> "Obě SIM současně hlásí silný signál se záporným SINR – širokopásmové rušení více operátorů!"
+                        targetedSingleSim -> "Cílený útok na jednu SIM: zatímco jedna SIM má zvýšené IMSI Catcher skóre (≥ 2 b.), druhá SIM hlásí normální síť!"
+                        btsGeoDivergence -> "Přesné BTS obou SIM jsou od sebe ${String.format(Locale.US, "%.1f", interBtsDistKm)} km — možná anomálie Cell ID nebo záznamu v DB."
+                        dualSimJam -> "Obě SIM současně hlásí ≥ 10 s silný signál se záporným SINR – širokopásmové rušení!"
                         else -> "Obě SIM karty hlásí konzistentní 4G/5G síť v téže lokalitě."
                     },
                     summaryEn = when {
-                        targetedSingleSim -> "Targeted single-SIM downgrade: one SIM dropped to 2G at TA=0 while the other stays on 4G/5G – strong Stingray signature!"
-                        btsGeoDivergence -> "Serving BTS sites for SIM 1 and SIM 2 are ${String.format(Locale.US, "%.1f", interBtsDistKm)} km apart!"
-                        dualSimJam -> "Both SIMs exhibit degraded SINR with strong RSRP simultaneously – multi-band cellular jamming!"
+                        targetedSingleSim -> "Targeted single-SIM anomaly: one SIM reached elevated IMSI Catcher score (≥ 2 pts) while the other remains clean!"
+                        btsGeoDivergence -> "Exact BTS sites for SIM 1 and SIM 2 are ${String.format(Locale.US, "%.1f", interBtsDistKm)} km apart!"
+                        dualSimJam -> "Both SIMs exhibit negative SINR with strong RSRP for ≥ 10s – multi-band cellular jamming!"
                         else -> "Both SIM slots report consistent 4G/5G cells in the same geographic area."
                     },
                     measuredValue = buildString {
-                        append("S1:${cellular.sim1.networkGen} / S2:${cellular.sim2.networkGen}")
+                        append("S1:${cellular.sim1.networkGen}(${sim1Metrics.imsiCatcherScore}) / S2:${cellular.sim2.networkGen}(${sim2Metrics.imsiCatcherScore})")
                         if (interBtsDistKm != null) append(" • ΔBTS:${String.format(Locale.US, "%.1f km", interBtsDistKm)}")
                     },
                     expectedRange = "Konzistentní 4G/5G, ΔBTS < 40 km",
-                    scoreImpact = when {
-                        targetedSingleSim -> 70
-                        btsGeoDivergence || dualSimJam -> 65
-                        else -> 0
-                    }
+                    scoreImpact = if (dualSeverity == ThreatSeverity.WARNING) 45 else 0
                 )
             )
         }
 
         // =====================================================================
-        // 4. NETWORK & DEVICE INTEGRITY CHECKS
+        // 4. NETWORK & DEVICE INTEGRITY CHECKS (S2)
         // =====================================================================
         val strongDataSim = (cellular.sim1.isDataActive || cellular.sim2.isDataActive) &&
             ((cellular.sim1.rsrp ?: -140) > -95 || (cellular.sim2.rsrp ?: -140) > -95)
+        val suspiciousPrivateDns = ctx.hasPrivateCellularDns &&
+            (ctx.dnsChangedWithinPlmn || !ctx.hasValidatedInternet || ctx.hasCaptivePortal)
         val netSeverity = when {
-            ctx.hasPrivateCellularDns -> ThreatSeverity.CRITICAL
-            (!ctx.hasValidatedInternet && strongDataSim) || ctx.hasCaptivePortal || ctx.isCellularDataSuspended -> ThreatSeverity.WARNING
-            ctx.hasVpnActive -> ThreatSeverity.INFO
+            suspiciousPrivateDns || (!ctx.hasValidatedInternet && strongDataSim) ||
+                ctx.hasCaptivePortal || ctx.isCellularDataSuspended -> ThreatSeverity.WARNING
+            ctx.hasPrivateCellularDns || ctx.hasVpnActive -> ThreatSeverity.INFO
             else -> ThreatSeverity.OK
         }
         checks.add(
@@ -714,60 +852,60 @@ object SecurityAnalyzer {
                 titleCs = "Integrita datového tunelu, DNS, VPN & sítě",
                 titleEn = "Network Tunnel, Cellular DNS, VPN & Stack",
                 summaryCs = when {
-                    ctx.hasPrivateCellularDns -> "KRITICKÉ: Mobilní síť (bez Wi-Fi/VPN) přidělila privátní lokální DNS server (${ctx.dnsServers.joinToString()}) – podezření na falešnou IP/DNS bránu IMSI Catcheru!"
+                    suspiciousPrivateDns -> "VAROVÁNÍ: Privátní DNS na mobilní síti (${ctx.dnsServers.joinToString()}) se změnilo v rámci PLMN nebo chybí ověřený internet."
                     ctx.hasCaptivePortal -> "Mobilní datové rozhraní vyžaduje Captive Portal přesměrování – neobvyklé pro standardní mobilní síť."
                     ctx.isCellularDataSuspended -> "Mobilní datový stav je DATA_SUSPENDED při aktivním rádiovém spojení."
                     netSeverity == ThreatSeverity.WARNING -> "Silný mobilní signál, ale síť nemá ověřený přístup k internetu (možný pasivní IMSI Catcher nebo blokace dat)."
+                    ctx.hasPrivateCellularDns -> "Mobilní síť používá privátní DNS (${ctx.dnsServers.joinToString()}) se validovaným internetem (běžné u některých operátorů/IMS)."
                     netSeverity == ThreatSeverity.INFO -> "Aktivní VPN tunel – internetový Ping a NTP procházejí přes šifrovaný tunel (vyšší RTT)."
                     else -> "Konektivita i DNS konfigurace ověřeny, bez podezřelé odchylky síťového stacku."
                 },
                 summaryEn = when {
-                    ctx.hasPrivateCellularDns -> "CRITICAL: Cellular connection (no Wi-Fi/VPN) assigns private/local DNS (${ctx.dnsServers.joinToString()}) – possible rogue gateway / Stingray!"
+                    suspiciousPrivateDns -> "WARNING: Private cellular DNS (${ctx.dnsServers.joinToString()}) changed within PLMN or lacks validated internet."
                     ctx.hasCaptivePortal -> "Cellular interface flagged NET_CAPABILITY_CAPTIVE_PORTAL – anomalous for carrier data."
                     ctx.isCellularDataSuspended -> "Telephony reports DATA_SUSPENDED despite active radio bearer."
                     netSeverity == ThreatSeverity.WARNING -> "Strong cellular signal but unvalidated internet access (possible passive IMSI Catcher or data blackhole)."
+                    ctx.hasPrivateCellularDns -> "Cellular interface assigned private DNS (${ctx.dnsServers.joinToString()}) with validated internet."
                     netSeverity == ThreatSeverity.INFO -> "Active VPN tunnel – Ping and NTP traffic are routed through VPN (elevated RTT)."
                     else -> "Network connectivity and DNS routing validated cleanly."
                 },
                 measuredValue = buildString {
                     append(if (ctx.hasValidatedInternet) "Internet OK" else "Bez konektivity")
                     if (ctx.dnsServers.isNotEmpty()) append(" • DNS:${ctx.dnsServers.first()}")
-                    if (ctx.hasPrivateCellularDns) append(" (PRIV!)")
+                    if (ctx.hasPrivateCellularDns) append(" (PRIV)")
+                    if (ctx.dnsChangedWithinPlmn) append(" • ΔDNS")
                     if (ctx.hasCaptivePortal) append(" • Captive")
                     if (ctx.isCellularDataSuspended) append(" • DataSusp")
                     if (ctx.hasVpnActive) append(" • VPN")
                     if (ctx.devOptionsEnabled) append(" • DevOpts")
                 },
-                expectedRange = "Internet OK, veřejné DNS",
-                scoreImpact = when {
-                    ctx.hasPrivateCellularDns -> 65
-                    netSeverity == ThreatSeverity.WARNING -> 35
-                    else -> 0
-                }
+                expectedRange = "Internet OK, konzistentní DNS",
+                scoreImpact = if (netSeverity == ThreatSeverity.WARNING) 35 else 0
             )
         )
 
-        // Compute Category Risk Scores (capped 0..100)
-        val gnssRisk = checks
+        // Compute Category Risk Scores (capped 0..100, excluding NOT_EVALUATED)
+        val evaluatedChecks = checks.filter { it.severity != ThreatSeverity.NOT_EVALUATED }
+        val gnssRisk = evaluatedChecks
             .filter { it.category == ThreatCategory.GNSS_SPOOFING || it.category == ThreatCategory.GNSS_JAMMING }
             .sumOf { it.scoreImpact }
             .coerceIn(0, 100)
-        val timeRisk = checks
+        val timeRisk = evaluatedChecks
             .filter { it.category == ThreatCategory.TIME_ANOMALY }
             .sumOf { it.scoreImpact }
             .coerceIn(0, 100)
-        val rfRisk = checks
+        val rfRisk = evaluatedChecks
             .filter { it.category == ThreatCategory.CELLULAR_SPOOFING || it.category == ThreatCategory.CELLULAR_JAMMING }
             .sumOf { it.scoreImpact }
             .coerceIn(0, 100)
 
-        val maxSingle = checks.maxOfOrNull { it.scoreImpact } ?: 0
+        val maxSingle = evaluatedChecks.maxOfOrNull { it.scoreImpact } ?: 0
         val overallRisk = max(maxSingle, ((gnssRisk * 0.4) + (rfRisk * 0.4) + (timeRisk * 0.25)).toInt()).coerceIn(0, 100)
 
         val overallStatus = when {
-            checks.any { it.severity == ThreatSeverity.CRITICAL } || overallRisk >= 65 -> ThreatSeverity.CRITICAL
-            checks.any { it.severity == ThreatSeverity.WARNING } || overallRisk >= 25 -> ThreatSeverity.WARNING
-            checks.any { it.severity == ThreatSeverity.INFO } -> ThreatSeverity.INFO
+            evaluatedChecks.any { it.severity == ThreatSeverity.CRITICAL } || overallRisk >= 65 -> ThreatSeverity.CRITICAL
+            evaluatedChecks.any { it.severity == ThreatSeverity.WARNING } || overallRisk >= 25 -> ThreatSeverity.WARNING
+            evaluatedChecks.any { it.severity == ThreatSeverity.INFO } -> ThreatSeverity.INFO
             else -> ThreatSeverity.OK
         }
 
@@ -793,6 +931,7 @@ object SecurityAnalyzer {
             gnssVsBtsDistanceM = maxBtsDist,
             gnssVsBtsMismatch = gnssVsBtsMismatch,
             jumpEventsCount = gnss.jumpEventsCount,
+            jumpsLast120s = gnss.jumpsLast120s,
             nonGpsSatCount = nonGpsSatCount,
             constellationDrop = constellationDrop,
             nmeaVsLocationDistM = nmeaDistM,
@@ -802,7 +941,7 @@ object SecurityAnalyzer {
             cn0TakeoverJumpDb = ctx.cn0TakeoverJumpDb,
             gnssBearingDeltaDeg = ctx.gnssBearingDelta4sDeg,
             gyroYawDeltaDeg = ctx.gyroYawDelta4sDeg,
-            gyroTurnMismatch = ctx.gyroTurnMismatchDetected,
+            gyroTurnMismatch = turnMismatch,
             magneticFieldUt = ctx.magneticFieldUt,
             stepsLast6s = ctx.stepsLast6s,
             walkingVsGnssMismatch = walkingMismatch
@@ -828,10 +967,15 @@ object SecurityAnalyzer {
 
     private fun analyzeSimRfSecurity(
         sim: SimCellInfo,
+        otherSim: SimCellInfo?,
         tacChanges2Min: Int,
         pingLossOnData: Boolean,
         stationaryTaDrop: Boolean,
         stationaryTaDropDetail: String?,
+        fsplOverTaSustained5s: Boolean,
+        rfJamCritSustained5s: Boolean,
+        unknownInDenseDb: Boolean,
+        tacNotInDbNear5km: Boolean,
         outChecks: MutableList<SecurityCheckResult>
     ): SimRfSecurityMetrics {
         val simTag = "sim${sim.slotIndex + 1}"
@@ -844,26 +988,48 @@ object SecurityAnalyzer {
         val taDist = sim.estimatedDistanceM
         val btsDist = sim.btsMatch?.distanceMeters
         val coordSource = sim.btsMatch?.coordSource.orEmpty()
-        val isExactBtsPin = coordSource.isNotBlank() && com.example.bts.BtsGeoUtils.isExactMastCoordSource(coordSource)
+        val matchType = sim.btsMatch?.matchType.orEmpty()
+        val isExactBtsPin = coordSource.isNotBlank() && BtsGeoUtils.isExactMastCoordSource(coordSource)
         val taVsBtsDelta = if (taDist != null && btsDist != null) taDist - btsDist else null
         val taWarnThreshold = if (isExactBtsPin) 1500.0 else 4500.0
         val taAnomaly = taVsBtsDelta != null && btsDist != null && btsDist < 30_000.0 && abs(taVsBtsDelta) > taWarnThreshold
 
-        val freqMhz = sim.dlFreqMhz ?: sim.btsMatch?.let { com.example.bts.BtsGeoUtils.bandToApproxFreqMhz(it.dbBand) }
+        val freqMhz = sim.dlFreqMhz ?: sim.btsMatch?.let { BtsGeoUtils.bandToApproxFreqMhz(it.dbBand) }
         val expectedRsrp = taDist?.let { estimateExpectedRsrpFromTa(it, freqMhz) }
         val residualDb = if (sim.rsrp != null && expectedRsrp != null) sim.rsrp - expectedRsrp else null
 
+        // S3: Physical FSPL ceiling from minimum TA distance and lowest attenuation freq (fallback 700 MHz)
+        val taStepM = if ((sim.timingAdvance ?: 0) > 0 && (taDist ?: 0.0) > 0.0) {
+            taDist!! / sim.timingAdvance!!
+        } else 78.12
+        val dMinTa = sim.timingAdvance?.let { max(50.0, (it - 1).coerceAtLeast(0) * taStepM) }
+        val fMinAtten = (freqMhz ?: 700.0).coerceIn(450.0, 6000.0)
+        val taFsplMaxDbm = dMinTa?.let { d -> BtsGeoUtils.calculateFsplDb(fMinAtten, d)?.let { 40.0 - it } }
+        val exceedsTaFspl = sim.rsrp != null && taFsplMaxDbm != null && sim.rsrp > taFsplMaxDbm + 10.0
+
         val powerVsTaAnomalyType: String? = when {
-            sim.timingAdvance != null && sim.timingAdvance >= 12 && (sim.rsrp ?: -140) > -68 -> "IMPOSSIBLE_STRONG_FAR_TA"
+            exceedsTaFspl && fsplOverTaSustained5s -> "IMPOSSIBLE_STRONG_FAR_TA"
             sim.timingAdvance != null && sim.timingAdvance <= 1 && (sim.rsrp ?: -140) > -55 &&
                 (sim.neighbors.isEmpty() || (sim.sinr ?: 10f) < 4f) -> "OVERPOWER_NEAR_BTS"
             sim.timingAdvance != null && sim.timingAdvance <= 2 && (sim.rsrp ?: 0) < -114 -> "SEVERE_PATH_ATTENUATION"
-            residualDb != null && residualDb > 28 -> "IMPOSSIBLE_STRONG_FAR_TA"
+            exceedsTaFspl -> "FSPL_TRANSIENT_EXCESS"
+            residualDb != null && residualDb > 36 -> "EMPIRICAL_HIGH_RSRP"
             else -> null
         }
 
+        // S14: Bandwidth-dependent expected RSSI - RSRP gap
+        val nRb = when (sim.channelBandwidthKhz) {
+            1400 -> 6
+            3000 -> 15
+            5000 -> 25
+            10000 -> 50
+            15000 -> 75
+            20000 -> 100
+            else -> 100
+        }
+        val expGapDb = 10.0 * log10(12.0 * nRb.toDouble())
         val rssiGapDb = if (sim.rssi != null && sim.rsrp != null) sim.rssi - sim.rsrp else null
-        val widebandJamming = rssiGapDb != null && rssiGapDb > 38 && ((sim.sinr ?: 10f) < 5f || (sim.rsrq ?: -10) < -15)
+        val widebandJamming = rssiGapDb != null && rssiGapDb > expGapDb + 9.0 && (sim.sinr ?: 10f) < 0f && rfJamCritSustained5s
 
         val is2g = sim.networkGen.contains("2G") || sim.networkGen.contains("GSM") ||
             sim.networkGen.contains("GPRS") || sim.networkGen.contains("EDGE")
@@ -871,104 +1037,128 @@ object SecurityAnalyzer {
         val dbMismatch = sim.btsMatch?.let { it.pciMismatch || it.tacMismatch } == true
         val pingLossWithStrongRf = sim.isDataActive && pingLossOnData && (sim.rsrp ?: -140) > -85
 
+        // S1: IMSI Catcher scoring
+        val otherSameOp4g5g = otherSim != null && otherSim.isServing &&
+            otherSim.plmn.isNotBlank() && sim.plmn.isNotBlank() &&
+            otherSim.plmn == sim.plmn &&
+            (otherSim.networkGen.contains("4G") || otherSim.networkGen.contains("5G"))
+        val imsiScore = (if (is2g) 1 else 0) +
+            (if (sim.btsMatch == null && unknownInDenseDb) 2 else 0) +
+            (if (isIsolated) 1 else 0) +
+            (if (tacNotInDbNear5km) 1 else 0) +
+            (if (is2g && otherSameOp4g5g) 1 else 0)
+
         // Check A: TA vs BTS Distance (ΔTA)
-        if (sim.timingAdvance != null || btsDist != null) {
-            val taSeverity = when {
-                isExactBtsPin && taVsBtsDelta != null && abs(taVsBtsDelta) > 3500.0 && (btsDist ?: 0.0) < 30_000.0 -> ThreatSeverity.CRITICAL
-                taAnomaly -> ThreatSeverity.WARNING
-                else -> ThreatSeverity.OK
-            }
-            val srcNoteCs = if (isExactBtsPin) "přesný stožár ($coordSource)" else "hrubý centroid (${coordSource.ifBlank { "DB" }})"
-            val srcNoteEn = if (isExactBtsPin) "exact mast ($coordSource)" else "coarse centroid (${coordSource.ifBlank { "DB" }})"
-            outChecks.add(
-                SecurityCheckResult(
-                    id = "${simTag}_ta_vs_bts",
-                    category = ThreatCategory.CELLULAR_SPOOFING,
-                    severity = taSeverity,
-                    titleCs = "$simTitlePrefix: Timing Advance vs. poloha BTS",
-                    titleEn = "$simTitlePrefix: Timing Advance vs. BTS Location",
-                    summaryCs = when (taSeverity) {
-                        ThreatSeverity.CRITICAL ->
-                            "Rozdíl mezi TA (${taDist?.toInt()} m) a přesnou polohou vysílače (${btsDist?.toInt()} m, $coordSource) činí ${taVsBtsDelta?.toInt()} m! Podezření na podvrženou BTS nebo posun GNSS."
-                        ThreatSeverity.WARNING ->
-                            if (isExactBtsPin) {
-                                "Rozdíl mezi odhadem z TA (${taDist?.toInt()} m) a polohou vysílače (${btsDist?.toInt()} m) činí ${taVsBtsDelta?.toInt()} m! Podezření na opakovač, podvrženou BTS nebo nepřesné GPS v DB."
-                            } else {
-                                "Velký rozdíl TA (${taDist?.toInt()} m) vs. poloha BTS (${btsDist?.toInt()} m, Δ ${taVsBtsDelta?.toInt()} m) i přes rezervu pro $srcNoteCs. Zpřesněte souřadnice stožáru v DB BTS."
-                            }
-                        else -> if (taDist != null && btsDist != null) {
-                            if (isExactBtsPin) {
-                                "Časové předstižení TA souhlasí se vzdáleností k přesnému stožáru ($coordSource)."
-                            } else {
-                                "TA je v toleranci pro $srcNoteCs (přesnější ověření vyžaduje RÚIAN / OSM / ruční GPS stožáru)."
-                            }
-                        } else {
-                            "Pro plné srovnání TA vs. BTS je nutné znát jak TA modemu, tak GPS polohu BTS."
-                        }
-                    },
-                    summaryEn = when (taSeverity) {
-                        ThreatSeverity.CRITICAL ->
-                            "TA range (${taDist?.toInt()} m) differs from exact BTS distance (${btsDist?.toInt()} m, $coordSource) by ${taVsBtsDelta?.toInt()} m! Possible rogue BTS or GNSS offset."
-                        ThreatSeverity.WARNING ->
-                            "TA range (${taDist?.toInt()} m) differs from BTS (${btsDist?.toInt()} m, $srcNoteEn) by ${taVsBtsDelta?.toInt()} m. Verify BTS coordinates in DB."
-                        else -> if (taDist != null && btsDist != null) {
-                            "Timing Advance distance aligns with $srcNoteEn."
-                        } else {
-                            "Both modem TA and BTS GPS coordinates are required for full TA vs. BTS verification."
-                        }
-                    },
-                    measuredValue = "TA: ${taDist?.let { "${it.toInt()} m" } ?: "—"} • BTS: ${btsDist?.let { "${it.toInt()} m" } ?: "—"} (${coordSource.ifBlank { "—" }})",
-                    expectedRange = if (isExactBtsPin) "|ΔTA| ≤ 1500 m ($coordSource)" else "|ΔTA| ≤ 4500 m (centroid)",
-                    scoreImpact = when (taSeverity) {
-                        ThreatSeverity.CRITICAL -> 65
-                        ThreatSeverity.WARNING -> if (isExactBtsPin) 35 else 25
-                        else -> 0
-                    }
-                )
-            )
+        val taSeverity = when {
+            taDist == null || btsDist == null -> ThreatSeverity.NOT_EVALUATED
+            isExactBtsPin && taVsBtsDelta != null && abs(taVsBtsDelta) > 3500.0 && btsDist < 30_000.0 -> ThreatSeverity.CRITICAL
+            taAnomaly -> ThreatSeverity.WARNING
+            else -> ThreatSeverity.OK
         }
-
-        // Check B: RSRP vs TA Power-Distance Physics
-        if (sim.rsrp != null && taDist != null) {
-            val pwrSeverity = when (powerVsTaAnomalyType) {
-                "IMPOSSIBLE_STRONG_FAR_TA", "OVERPOWER_NEAR_BTS" -> ThreatSeverity.CRITICAL
-                "SEVERE_PATH_ATTENUATION" -> ThreatSeverity.WARNING
-                else -> ThreatSeverity.OK
-            }
-            outChecks.add(
-                SecurityCheckResult(
-                    id = "${simTag}_power_vs_ta",
-                    category = ThreatCategory.CELLULAR_SPOOFING,
-                    severity = pwrSeverity,
-                    titleCs = "$simTitlePrefix: Poměr výkonu RSRP a vzdálenosti TA",
-                    titleEn = "$simTitlePrefix: RSRP Power vs. TA Distance Physics",
-                    summaryCs = when (powerVsTaAnomalyType) {
-                        "IMPOSSIBLE_STRONG_FAR_TA" -> "Fyzikálně nepravděpodobný vysoký výkon (${sim.rsrp} dBm) při velkém TA=${sim.timingAdvance} (~${taDist.toInt()} m) – znak nelegálního opakovače nebo manipulace s TA!"
-                        "OVERPOWER_NEAR_BTS" -> "Extrémně silný blízký signál (${sim.rsrp} dBm při TA=${sim.timingAdvance}) bez sousedů / se špatným SINR – profil blízkého IMSI Catcheru!"
-                        "SEVERE_PATH_ATTENUATION" -> "Navzdory malému TA=${sim.timingAdvance} (~${taDist.toInt()} m) je výkon velmi slabý (${sim.rsrp} dBm) – silné stínění nebo rušení."
-                        else -> "Naměřený RSRP (${sim.rsrp} dBm) odpovídá teoretickému útlumu šíření pro TA=${sim.timingAdvance} (oček. ~${expectedRsrp} dBm)."
-                    },
-                    summaryEn = when (powerVsTaAnomalyType) {
-                        "IMPOSSIBLE_STRONG_FAR_TA" -> "Implausibly strong RSRP (${sim.rsrp} dBm) at large TA=${sim.timingAdvance} (~${taDist.toInt()} m) – illegal repeater or TA spoofing!"
-                        "OVERPOWER_NEAR_BTS" -> "Overpowering near-field signal (${sim.rsrp} dBm at TA=${sim.timingAdvance}) with missing neighbors / low SINR – Stingray profile!"
-                        "SEVERE_PATH_ATTENUATION" -> "Severely attenuated RSRP (${sim.rsrp} dBm) despite small TA=${sim.timingAdvance} (~${taDist.toInt()} m)."
-                        else -> "Measured RSRP (${sim.rsrp} dBm) matches propagation path-loss model for TA=${sim.timingAdvance} (exp. ~${expectedRsrp} dBm)."
-                    },
-                    measuredValue = "${sim.rsrp} dBm (oček. ${expectedRsrp ?: "—"} dBm, Δ=${residualDb?.let { "${if (it >= 0) "+" else ""}$it" } ?: "—"} dB)",
-                    expectedRange = "Δ = -22 až +25 dB",
-                    scoreImpact = when (pwrSeverity) {
-                        ThreatSeverity.CRITICAL -> 65
-                        ThreatSeverity.WARNING -> 30
-                        else -> 0
-                    }
-                )
+        val srcNoteCs = if (isExactBtsPin) "přesný stožár ($coordSource)" else "hrubý centroid (${coordSource.ifBlank { "DB" }})"
+        val srcNoteEn = if (isExactBtsPin) "exact mast ($coordSource)" else "coarse centroid (${coordSource.ifBlank { "DB" }})"
+        outChecks.add(
+            SecurityCheckResult(
+                id = "${simTag}_ta_vs_bts",
+                category = ThreatCategory.CELLULAR_SPOOFING,
+                severity = taSeverity,
+                titleCs = "$simTitlePrefix: Timing Advance vs. poloha BTS",
+                titleEn = "$simTitlePrefix: Timing Advance vs. BTS Location",
+                summaryCs = when (taSeverity) {
+                    ThreatSeverity.CRITICAL ->
+                        "Rozdíl mezi TA (${taDist?.toInt()} m) a přesnou polohou vysílače (${btsDist?.toInt()} m, $coordSource) činí ${taVsBtsDelta?.toInt()} m! Podezření na podvrženou BTS nebo posun GNSS."
+                    ThreatSeverity.WARNING ->
+                        if (isExactBtsPin) {
+                            "Rozdíl mezi odhadem z TA (${taDist?.toInt()} m) a polohou vysílače (${btsDist?.toInt()} m) činí ${taVsBtsDelta?.toInt()} m! Podezření na opakovač, podvrženou BTS nebo nepřesné GPS v DB."
+                        } else {
+                            "Velký rozdíl TA (${taDist?.toInt()} m) vs. poloha BTS (${btsDist?.toInt()} m, Δ ${taVsBtsDelta?.toInt()} m) i přes rezervu pro $srcNoteCs. Zpřesněte souřadnice stožáru v DB BTS."
+                        }
+                    ThreatSeverity.NOT_EVALUATED ->
+                        "Nelze vyhodnotit — chybí TA modemu nebo poloha BTS v DB."
+                    else ->
+                        if (isExactBtsPin) {
+                            "Časové předstižení TA souhlasí se vzdáleností k přesnému stožáru ($coordSource)."
+                        } else {
+                            "TA je v toleranci pro $srcNoteCs (přesnější ověření vyžaduje RÚIAN / OSM / ruční GPS stožáru)."
+                        }
+                },
+                summaryEn = when (taSeverity) {
+                    ThreatSeverity.CRITICAL ->
+                        "TA range (${taDist?.toInt()} m) differs from exact BTS distance (${btsDist?.toInt()} m, $coordSource) by ${taVsBtsDelta?.toInt()} m! Possible rogue BTS or GNSS offset."
+                    ThreatSeverity.WARNING ->
+                        "TA range (${taDist?.toInt()} m) differs from BTS (${btsDist?.toInt()} m, $srcNoteEn) by ${taVsBtsDelta?.toInt()} m. Verify BTS coordinates in DB."
+                    ThreatSeverity.NOT_EVALUATED ->
+                        "Not evaluated — missing modem TA or BTS GPS coordinates in DB."
+                    else ->
+                        "Timing Advance distance aligns with $srcNoteEn."
+                },
+                measuredValue = "TA: ${taDist?.let { "${it.toInt()} m" } ?: "—"} • BTS: ${btsDist?.let { "${it.toInt()} m" } ?: "—"} (${coordSource.ifBlank { "—" }})",
+                expectedRange = if (isExactBtsPin) "|ΔTA| ≤ 1500 m ($coordSource)" else "|ΔTA| ≤ 4500 m (centroid)",
+                scoreImpact = when (taSeverity) {
+                    ThreatSeverity.CRITICAL -> 65
+                    ThreatSeverity.WARNING -> if (isExactBtsPin) 35 else 25
+                    else -> 0
+                }
             )
-        }
+        )
 
-        // Check C: RF Wideband Jamming (RSSI - RSRP Gap & SINR)
+        // Check B: RSRP vs TA Power-Distance Physics (S3)
+        val pwrSeverity = when {
+            sim.rsrp == null || taDist == null -> ThreatSeverity.NOT_EVALUATED
+            powerVsTaAnomalyType == "IMPOSSIBLE_STRONG_FAR_TA" -> ThreatSeverity.CRITICAL
+            powerVsTaAnomalyType == "OVERPOWER_NEAR_BTS" ||
+                powerVsTaAnomalyType == "SEVERE_PATH_ATTENUATION" -> ThreatSeverity.WARNING
+            powerVsTaAnomalyType == "EMPIRICAL_HIGH_RSRP" ||
+                powerVsTaAnomalyType == "FSPL_TRANSIENT_EXCESS" -> ThreatSeverity.INFO
+            else -> ThreatSeverity.OK
+        }
+        outChecks.add(
+            SecurityCheckResult(
+                id = "${simTag}_power_vs_ta",
+                category = ThreatCategory.CELLULAR_SPOOFING,
+                severity = pwrSeverity,
+                titleCs = "$simTitlePrefix: Poměr výkonu RSRP a vzdálenosti TA",
+                titleEn = "$simTitlePrefix: RSRP Power vs. TA Distance Physics",
+                summaryCs = when (powerVsTaAnomalyType) {
+                    "IMPOSSIBLE_STRONG_FAR_TA" -> "Fyzikálně nemožný výkon (${sim.rsrp} dBm > strop ${taFsplMaxDbm?.toInt()} + 10 dB po ≥ 5 s) při TA=${sim.timingAdvance}!"
+                    "OVERPOWER_NEAR_BTS" -> "Extrémně silný blízký signál (${sim.rsrp} dBm při TA=${sim.timingAdvance}) bez sousedů / se špatným SINR."
+                    "SEVERE_PATH_ATTENUATION" -> "Navzdory malému TA=${sim.timingAdvance} (~${taDist?.toInt()} m) je výkon velmi slabý (${sim.rsrp} dBm) – silné stínění nebo rušení."
+                    "FSPL_TRANSIENT_EXCESS" -> "Krátkodobé překročení stropu FSPL pro TA (${sim.rsrp} dBm vs. max ${taFsplMaxDbm?.toInt()} dBm) — sleduji stabilitu."
+                    "EMPIRICAL_HIGH_RSRP" -> "RSRP (${sim.rsrp} dBm) je vyšší než městský empirický model (${expectedRsrp} dBm), ale v mezích fyzikálního FSPL stropu (${taFsplMaxDbm?.toInt()} dBm)."
+                    else -> if (pwrSeverity == ThreatSeverity.NOT_EVALUATED) {
+                        "Nelze vyhodnotit — chybí TA nebo RSRP modemu."
+                    } else {
+                        "Naměřený RSRP (${sim.rsrp} dBm) odpovídá fyzikálním limitům pro TA=${sim.timingAdvance} (FSPL max ${taFsplMaxDbm?.toInt() ?: "—"} dBm)."
+                    }
+                },
+                summaryEn = when (powerVsTaAnomalyType) {
+                    "IMPOSSIBLE_STRONG_FAR_TA" -> "Physically impossible RSRP (${sim.rsrp} dBm > ${taFsplMaxDbm?.toInt()} + 10 dB sustained ≥ 5s) at TA=${sim.timingAdvance}!"
+                    "OVERPOWER_NEAR_BTS" -> "Overpowering near-field signal (${sim.rsrp} dBm at TA=${sim.timingAdvance}) with missing neighbors / low SINR."
+                    "SEVERE_PATH_ATTENUATION" -> "Severely attenuated RSRP (${sim.rsrp} dBm) despite small TA=${sim.timingAdvance} (~${taDist?.toInt()} m)."
+                    "FSPL_TRANSIENT_EXCESS" -> "Transient FSPL TA ceiling overshoot (${sim.rsrp} dBm vs. ${taFsplMaxDbm?.toInt()} dBm) — awaiting stability."
+                    "EMPIRICAL_HIGH_RSRP" -> "RSRP (${sim.rsrp} dBm) exceeds empirical macro model (${expectedRsrp} dBm) but remains within physical FSPL limit (${taFsplMaxDbm?.toInt()} dBm)."
+                    else -> if (pwrSeverity == ThreatSeverity.NOT_EVALUATED) {
+                        "Not evaluated — missing modem TA or RSRP."
+                    } else {
+                        "Measured RSRP (${sim.rsrp} dBm) matches physical FSPL bounds for TA=${sim.timingAdvance} (max ${taFsplMaxDbm?.toInt() ?: "—"} dBm)."
+                    }
+                },
+                measuredValue = if (pwrSeverity == ThreatSeverity.NOT_EVALUATED) "—" else "${sim.rsrp} dBm (FSPL max ${taFsplMaxDbm?.toInt() ?: "—"} dBm, Δemp=${residualDb?.let { "${if (it >= 0) "+" else ""}$it" } ?: "—"} dB)",
+                expectedRange = "RSRP ≤ FSPL_max + 10 dB",
+                scoreImpact = when (pwrSeverity) {
+                    ThreatSeverity.CRITICAL -> 65
+                    ThreatSeverity.WARNING -> 35
+                    else -> 0
+                }
+            )
+        )
+
+        // Check C: RF Wideband Jamming (Bandwidth-aware RSSI - RSRP Gap & SINR, S14)
+        val lowSinrOnly = (sim.rsrp ?: -140) > -90 && (sim.sinr ?: 10f) < -3f
         val rfJamSeverity = when {
-            widebandJamming || ((sim.rsrp ?: -140) > -90 && (sim.sinr ?: 10f) < -3f) -> ThreatSeverity.CRITICAL
-            rssiGapDb != null && rssiGapDb > 35 -> ThreatSeverity.WARNING
+            rssiGapDb == null && sim.sinr == null -> ThreatSeverity.NOT_EVALUATED
+            widebandJamming -> ThreatSeverity.CRITICAL
+            (rssiGapDb != null && rssiGapDb > expGapDb + 6.0) || lowSinrOnly -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
         }
         outChecks.add(
@@ -979,20 +1169,22 @@ object SecurityAnalyzer {
                 titleCs = "$simTitlePrefix: Rušení RF pásma (RSSI−RSRP & SINR)",
                 titleEn = "$simTitlePrefix: RF Band Jamming (RSSI−RSRP & SINR)",
                 summaryCs = when (rfJamSeverity) {
-                    ThreatSeverity.CRITICAL -> "Detekováno silné rušení kanálu! Širokopásmový rozdíl RSSI−RSRP=${rssiGapDb ?: "—"} dB, SINR=${sim.sinr?.let { String.format(Locale.US, "%.1f", it) } ?: "—"} dB."
-                    ThreatSeverity.WARNING -> "Zvýšený širokopásmový šum v kanálu (RSSI−RSRP = ${rssiGapDb} dB)."
-                    else -> "Odstup šumu SINR i širokopásmový výkon RSSI jsou v normě."
+                    ThreatSeverity.CRITICAL -> "Detekováno silné rušení po ≥ 5 s! RSSI−RSRP=${rssiGapDb ?: "—"} dB (> ${String.format(Locale.US, "%.1f", expGapDb + 9)} dB), SINR=${sim.sinr?.let { String.format(Locale.US, "%.1f", it) } ?: "—"} dB."
+                    ThreatSeverity.WARNING -> "Zvýšený šum/rušení v kanálu (RSSI−RSRP=${rssiGapDb ?: "—"} dB vs. oček. ${String.format(Locale.US, "%.1f", expGapDb)} dB, SINR=${sim.sinr?.let { String.format(Locale.US, "%.1f", it) } ?: "—"} dB)."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — modem neposkytl RSSI ani SINR."
+                    else -> "Odstup šumu SINR i širokopásmový výkon RSSI jsou v normě pro danou šířku pásma."
                 },
                 summaryEn = when (rfJamSeverity) {
-                    ThreatSeverity.CRITICAL -> "Severe co-channel/wideband RF jamming! RSSI−RSRP gap=${rssiGapDb ?: "—"} dB, SINR=${sim.sinr?.let { String.format(Locale.US, "%.1f", it) } ?: "—"} dB."
-                    ThreatSeverity.WARNING -> "Elevated wideband channel noise floor (RSSI−RSRP = ${rssiGapDb} dB)."
+                    ThreatSeverity.CRITICAL -> "Severe wideband RF jamming sustained ≥ 5s! RSSI−RSRP=${rssiGapDb ?: "—"} dB, SINR=${sim.sinr?.let { String.format(Locale.US, "%.1f", it) } ?: "—"} dB."
+                    ThreatSeverity.WARNING -> "Elevated channel noise/interference (RSSI−RSRP=${rssiGapDb ?: "—"} dB vs exp. ${String.format(Locale.US, "%.1f", expGapDb)} dB, SINR=${sim.sinr?.let { String.format(Locale.US, "%.1f", it) } ?: "—"} dB)."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — modem did not report RSSI or SINR."
                     else -> "Channel SINR and wideband RSSI noise floor are nominal."
                 },
-                measuredValue = buildString {
+                measuredValue = if (rfJamSeverity == ThreatSeverity.NOT_EVALUATED) "—" else buildString {
                     append("SINR: ${sim.sinr?.let { String.format(Locale.US, "%.1f dB", it) } ?: "—"}")
-                    if (rssiGapDb != null) append(" • Δ(RSSI-RSRP): ${rssiGapDb} dB")
+                    if (rssiGapDb != null) append(" • Δ(RSSI-RSRP): ${rssiGapDb} dB (exp ${String.format(Locale.US, "%.1f", expGapDb)} dB)")
                 },
-                expectedRange = "SINR ≥ -2 dB, Δ < 36 dB",
+                expectedRange = "SINR ≥ -3 dB, Δ ≤ ${String.format(Locale.US, "%.0f", expGapDb + 6)} dB",
                 scoreImpact = when (rfJamSeverity) {
                     ThreatSeverity.CRITICAL -> 70
                     ThreatSeverity.WARNING -> 30
@@ -1001,10 +1193,11 @@ object SecurityAnalyzer {
             )
         )
 
-        // Check D: IMSI Catcher / 2G Downgrade / Isolated Cell / TAC Oscillation / DB Mismatch
+        // Check D: IMSI Catcher Score-based Evaluation (S1)
         val catcherSeverity = when {
-            is2g -> ThreatSeverity.CRITICAL
-            dbMismatch || isIsolated || tacChanges2Min >= 3 || pingLossWithStrongRf -> ThreatSeverity.WARNING
+            imsiScore >= 4 -> ThreatSeverity.CRITICAL
+            imsiScore >= 2 || dbMismatch || tacChanges2Min >= 3 || pingLossWithStrongRf -> ThreatSeverity.WARNING
+            imsiScore == 1 || isIsolated -> ThreatSeverity.INFO
             else -> ThreatSeverity.OK
         }
         outChecks.add(
@@ -1014,37 +1207,54 @@ object SecurityAnalyzer {
                 severity = catcherSeverity,
                 titleCs = "$simTitlePrefix: IMSI Catcher, 2G Downgrade & DB shoda",
                 titleEn = "$simTitlePrefix: IMSI Catcher, 2G Downgrade & DB Match",
-                summaryCs = when {
-                    is2g -> "KRITICKÉ: Telefon byl sražen do 2G GSM bez vzájemné autentizace – vysoké riziko aktivního IMSI Catcheru!"
-                    dbMismatch -> "Nesoulad živé buňky (PCI ${sim.pci}, TAC ${sim.tac}) s lokální databází BTS!"
-                    isIsolated -> "Silná buňka (${sim.rsrp} dBm) nevysílá žádné sousední buňky v SIB tabulce."
-                    tacChanges2Min >= 3 -> "Rychlé přepínání směrovací oblasti TAC (${tacChanges2Min}× za 2 min) – typické vynucování IMSI registrace."
-                    pingLossWithStrongRf -> "Silný RF signál (${sim.rsrp} dBm), ale 100% ztráta paketů – možný pasivní IMSI Catcher bez routingu!"
+                summaryCs = when (catcherSeverity) {
+                    ThreatSeverity.CRITICAL -> "KRITICKÉ (skóre $imsiScore b.): ${if (is2g) "2G GSM + " else ""}${if (sim.btsMatch == null && unknownInDenseDb) "neznámé CI v husté DB + " else ""}${if (isIsolated) "0 sousedů + " else ""}${if (tacNotInDbNear5km) "neznámý TAC + " else ""}vysoké riziko aktivního IMSI Catcheru!"
+                    ThreatSeverity.WARNING -> when {
+                        dbMismatch -> "Nesoulad živé buňky (PCI ${sim.pci}, TAC ${sim.tac}) s lokální databází BTS!"
+                        tacChanges2Min >= 3 -> "Rychlé přepínání směrovací oblasti TAC (${tacChanges2Min}× za 2 min) – vynucování IMSI registrace."
+                        pingLossWithStrongRf -> "Silný RF signál (${sim.rsrp} dBm), ale 100% ztráta paketů – možný pasivní IMSI Catcher!"
+                        else -> "Podezření na falešnou BTS (IMSI Catcher skóre $imsiScore b.: ${if (is2g) "2G, " else ""}${if (sim.btsMatch == null && unknownInDenseDb) "neznámé CI v husté DB, " else ""}${if (isIsolated) "0 sousedů" else ""})."
+                    }
+                    ThreatSeverity.INFO -> if (is2g) {
+                        "Připojení k 2G GSM známé buňky (skóre $imsiScore b.) — sleduji další příznaky."
+                    } else {
+                        "Obslužná buňka bez sousedů (skóre $imsiScore b.) — pravděpodobně cache modemu nebo okraj pokrytí."
+                    }
                     else -> "Autentická LTE/5G síť se sousedními buňkami a konzistentním TAC/PCI."
                 },
-                summaryEn = when {
-                    is2g -> "CRITICAL: Device forced onto legacy 2G GSM without mutual authentication – active IMSI Catcher risk!"
-                    dbMismatch -> "Live cell PCI (${sim.pci}) or TAC (${sim.tac}) mismatches local BTS database!"
-                    isIsolated -> "Strong cell (${sim.rsrp} dBm) broadcasts zero SIB neighbor cells."
-                    tacChanges2Min >= 3 -> "Rapid TAC oscillation (${tacChanges2Min}× in 2 min) – typical IMSI probing signature."
-                    pingLossWithStrongRf -> "Strong RF (${sim.rsrp} dBm) with 100% packet loss – possible passive Stingray blackholing traffic!"
+                summaryEn = when (catcherSeverity) {
+                    ThreatSeverity.CRITICAL -> "CRITICAL (score $imsiScore): high IMSI Catcher probability (${if (is2g) "2G GSM, " else ""}${if (sim.btsMatch == null && unknownInDenseDb) "unknown CI in dense DB, " else ""}${if (isIsolated) "0 neighbors" else ""})!"
+                    ThreatSeverity.WARNING -> when {
+                        dbMismatch -> "Live cell PCI (${sim.pci}) or TAC (${sim.tac}) mismatches local BTS database!"
+                        tacChanges2Min >= 3 -> "Rapid TAC oscillation (${tacChanges2Min}× in 2 min) – typical IMSI probing signature."
+                        pingLossWithStrongRf -> "Strong RF (${sim.rsrp} dBm) with 100% packet loss – possible passive Stingray!"
+                        else -> "Elevated IMSI Catcher score ($imsiScore pts)."
+                    }
+                    ThreatSeverity.INFO -> if (is2g) {
+                        "2G GSM on known DB cell (score $imsiScore) — monitoring additional indicators."
+                    } else {
+                        "Serving cell reports zero neighbors (score $imsiScore) — likely modem cache or edge coverage."
+                    }
                     else -> "Authentic LTE/5G cell with valid neighbors and consistent PCI/TAC."
                 },
-                measuredValue = "${sim.networkGen} • Sousedé: ${sim.neighbors.size} • TAC Δ: $tacChanges2Min",
-                expectedRange = "4G/5G, Sousedé ≥ 1, Shoda DB",
-                scoreImpact = when {
-                    is2g -> 85
-                    catcherSeverity == ThreatSeverity.WARNING -> 45
+                measuredValue = "${sim.networkGen} • Skóre:$imsiScore • Sousedé:${sim.neighbors.size} • TAC Δ:$tacChanges2Min",
+                expectedRange = "Skóre 0–1, 4G/5G, Shoda DB",
+                scoreImpact = when (catcherSeverity) {
+                    ThreatSeverity.CRITICAL -> 85
+                    ThreatSeverity.WARNING -> 45
                     else -> 0
                 }
             )
         )
 
-        // Check E: FSPL Free-Space Ceiling, Test PLMN/TAC/eNB IDs, Narrow SDR BW & CQI vs Strong RF
+        // Check E: FSPL Free-Space Ceiling (S4: CRITICAL only for exact CI/MOCN/PCI+TAC pins), Test PLMN/TAC/eNB IDs
         val fsplDb = sim.btsMatch?.fsplDb
         val fsplMaxExpectedDbm = fsplDb?.let { (40.0 - it).toInt().coerceIn(-125, -40) }
         val fsplExcessDb = if (sim.rsrp != null && fsplMaxExpectedDbm != null) sim.rsrp - fsplMaxExpectedDbm else null
         val fsplViolation = fsplExcessDb != null && fsplExcessDb > 12
+        val isExactFsplMatch = isExactBtsPin && matchType in setOf("CI", "MOCN", "PCI+TAC")
+        val criticalFsplViolation = fsplViolation && isExactFsplMatch
+        val infoFsplViolation = fsplViolation && !isExactFsplMatch
 
         val normalizedPlmn = sim.plmn.filter { it.isDigit() }
         val testPlmn = normalizedPlmn == "00101" || normalizedPlmn == "001001" || normalizedPlmn.startsWith("999")
@@ -1064,8 +1274,9 @@ object SecurityAnalyzer {
         }
 
         val fsplCqiSeverity = when {
-            testPlmn || testTac || testEnb || fsplViolation -> ThreatSeverity.CRITICAL
+            testPlmn || testTac || testEnb || criticalFsplViolation -> ThreatSeverity.CRITICAL
             narrowBw || cqiPoorStrongRf -> ThreatSeverity.WARNING
+            infoFsplViolation -> ThreatSeverity.INFO
             else -> ThreatSeverity.OK
         }
         outChecks.add(
@@ -1077,16 +1288,18 @@ object SecurityAnalyzer {
                 titleEn = "$simTitlePrefix: FSPL Ceiling, CQI & Test IDs",
                 summaryCs = when {
                     testPlmn || testTac || testEnb -> "KRITICKÉ: Síť vysílá testovací/rezervovaný identifikátor ($suspiciousIssue) – typické pro SDR / laboratorní IMSI Catcher!"
-                    fsplViolation -> "Přijatý výkon RSRP (${sim.rsrp} dBm) převyšuje teoretický limit volného prostoru FSPL (${fsplMaxExpectedDbm} dBm o +${fsplExcessDb} dB) – fyzicky nemožné bez nelegálního opakovače či falešné BTS!"
+                    criticalFsplViolation -> "Přijatý výkon RSRP (${sim.rsrp} dBm) převyšuje FSPL limit přesného stožáru (${fsplMaxExpectedDbm} dBm o +${fsplExcessDb} dB)!"
                     narrowBw -> "Neobvykle úzký LTE kanál (${sim.channelBandwidthKhz?.div(1000.0)} MHz) – typické pro levné SDR IMSI Catchery!"
                     cqiPoorStrongRf -> "Silný RSRP (${sim.rsrp} dBm), ale kriticky nízké CQI=${sim.cqi} a vysoká ztrátovost – rušení nebo falešná buňka bez datového uplinku."
+                    infoFsplViolation -> "Překročení FSPL (${sim.rsrp} dBm vs ${fsplMaxExpectedDbm} dBm) u hrubého záznamu DB ($coordSource/$matchType) — vyžaduje přesnější polohu stožáru."
                     else -> "Výkon v mezích FSPL, platné síťové ID (PLMN/TAC/eNB), standardní šířka kanálu i CQI."
                 },
                 summaryEn = when {
                     testPlmn || testTac || testEnb -> "CRITICAL: Serving cell broadcasts reserved/test identifier ($suspiciousIssue) – SDR Stingray indicator!"
-                    fsplViolation -> "Measured RSRP (${sim.rsrp} dBm) exceeds free-space FSPL ceiling (${fsplMaxExpectedDbm} dBm by +${fsplExcessDb} dB) – impossible without nearby repeater or rogue BTS!"
+                    criticalFsplViolation -> "Measured RSRP (${sim.rsrp} dBm) exceeds exact-mast FSPL ceiling (${fsplMaxExpectedDbm} dBm by +${fsplExcessDb} dB)!"
                     narrowBw -> "Abnormally narrow LTE channel (${sim.channelBandwidthKhz?.div(1000.0)} MHz) – common signature of low-cost SDR catchers!"
                     cqiPoorStrongRf -> "Strong RSRP (${sim.rsrp} dBm) paired with poor CQI=${sim.cqi} and link loss – co-channel interference or fake base station."
+                    infoFsplViolation -> "FSPL excess (${sim.rsrp} dBm vs ${fsplMaxExpectedDbm} dBm) on coarse DB match ($coordSource/$matchType) — needs exact mast pin."
                     else -> "Within FSPL limit, valid PLMN/TAC/eNB IDs, standard channel bandwidth, and nominal CQI."
                 },
                 measuredValue = buildString {
@@ -1098,7 +1311,7 @@ object SecurityAnalyzer {
                 expectedRange = "ΔFSPL ≤ +12 dB, valid ID/BW",
                 scoreImpact = when {
                     testPlmn || testTac || testEnb -> 75
-                    fsplViolation -> 65
+                    criticalFsplViolation -> 65
                     narrowBw || cqiPoorStrongRf -> 35
                     else -> 0
                 }
@@ -1106,39 +1319,40 @@ object SecurityAnalyzer {
         )
 
         // Check F: Stationary IMU vs Sudden Timing Advance Drop
-        if (sim.timingAdvance != null || stationaryTaDrop) {
-            val taDropSeverity = when {
-                stationaryTaDrop && (sim.timingAdvance ?: 99) <= 1 && isIsolated -> ThreatSeverity.CRITICAL
-                stationaryTaDrop -> ThreatSeverity.WARNING
-                else -> ThreatSeverity.OK
-            }
-            outChecks.add(
-                SecurityCheckResult(
-                    id = "${simTag}_imu_ta_drop",
-                    category = ThreatCategory.CELLULAR_SPOOFING,
-                    severity = taDropSeverity,
-                    titleCs = "$simTitlePrefix: Skokový pokles TA v klidu (IMU)",
-                    titleEn = "$simTitlePrefix: Stationary IMU TA Drop",
-                    summaryCs = when (taDropSeverity) {
-                        ThreatSeverity.CRITICAL -> "KRITICKÉ: Telefon leží v klidu (IMU), přesto TA náhle spadlo k nule na izolované buňce (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"}) – přiblížení IMSI Catcheru!"
-                        ThreatSeverity.WARNING -> "Zařízení je dle IMU nehybné, přesto došlo ke skokovému poklesu Timing Advance (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"})."
-                        else -> "Timing Advance je během klidového stavu stabilní bez podezřelých poklesů."
-                    },
-                    summaryEn = when (taDropSeverity) {
-                        ThreatSeverity.CRITICAL -> "CRITICAL: Device is IMU-stationary yet TA abruptly collapsed toward zero on an isolated cell (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"})!"
-                        ThreatSeverity.WARNING -> "Abrupt Timing Advance drop while IMU reports stationary device (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"})."
-                        else -> "Timing Advance remains stable while stationary."
-                    },
-                    measuredValue = stationaryTaDropDetail ?: "TA = ${sim.timingAdvance ?: "—"} (stabilní)",
-                    expectedRange = "Bez skoku TA v klidu",
-                    scoreImpact = when (taDropSeverity) {
-                        ThreatSeverity.CRITICAL -> 55
-                        ThreatSeverity.WARNING -> 35
-                        else -> 0
-                    }
-                )
-            )
+        val taDropSeverity = when {
+            sim.timingAdvance == null && !stationaryTaDrop -> ThreatSeverity.NOT_EVALUATED
+            stationaryTaDrop && (sim.timingAdvance ?: 99) <= 1 && isIsolated -> ThreatSeverity.CRITICAL
+            stationaryTaDrop -> ThreatSeverity.WARNING
+            else -> ThreatSeverity.OK
         }
+        outChecks.add(
+            SecurityCheckResult(
+                id = "${simTag}_imu_ta_drop",
+                category = ThreatCategory.CELLULAR_SPOOFING,
+                severity = taDropSeverity,
+                titleCs = "$simTitlePrefix: Skokový pokles TA v klidu (IMU)",
+                titleEn = "$simTitlePrefix: Stationary IMU TA Drop",
+                summaryCs = when (taDropSeverity) {
+                    ThreatSeverity.CRITICAL -> "KRITICKÉ: Telefon leží v klidu (IMU), přesto TA náhle spadlo k nule na izolované buňce (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"}) – přiblížení IMSI Catcheru!"
+                    ThreatSeverity.WARNING -> "Zařízení je dle IMU nehybné, přesto došlo ke skokovému poklesu Timing Advance (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"})."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — modem nehlásí hodnotu TA."
+                    else -> "Timing Advance je během klidového stavu stabilní bez podezřelých poklesů."
+                },
+                summaryEn = when (taDropSeverity) {
+                    ThreatSeverity.CRITICAL -> "CRITICAL: Device is IMU-stationary yet TA abruptly collapsed toward zero on an isolated cell (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"})!"
+                    ThreatSeverity.WARNING -> "Abrupt Timing Advance drop while IMU reports stationary device (${stationaryTaDropDetail ?: "TA=${sim.timingAdvance}"})."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — modem did not report Timing Advance."
+                    else -> "Timing Advance remains stable while stationary."
+                },
+                measuredValue = stationaryTaDropDetail ?: if (taDropSeverity == ThreatSeverity.NOT_EVALUATED) "—" else "TA = ${sim.timingAdvance ?: "—"} (stabilní)",
+                expectedRange = "Bez skoku TA v klidu",
+                scoreImpact = when (taDropSeverity) {
+                    ThreatSeverity.CRITICAL -> 55
+                    ThreatSeverity.WARNING -> 35
+                    else -> 0
+                }
+            )
+        )
 
         return SimRfSecurityMetrics(
             slotIndex = sim.slotIndex,
@@ -1167,7 +1381,12 @@ object SecurityAnalyzer {
             fsplExcessDb = fsplExcessDb,
             suspiciousCellOrBwIssue = suspiciousIssue,
             cqiPoorWithStrongRf = cqiPoorStrongRf,
-            stationaryTaDrop = stationaryTaDrop
+            stationaryTaDrop = stationaryTaDrop,
+            imsiCatcherScore = imsiScore,
+            isExactBtsPin = isExactBtsPin,
+            btsMatchType = matchType,
+            unknownCellInDenseDb = sim.btsMatch == null && unknownInDenseDb,
+            tacNotInDbNear5km = tacNotInDbNear5km
         )
     }
 
@@ -1196,6 +1415,7 @@ object SecurityAnalyzer {
                     )
                 }
                 val spoofGnss = gnss.copy(
+                    hasFix = true,
                     satellites = gpsSats,
                     satellitesInView = gpsSats.size,
                     satellitesUsedInFix = gpsSats.size,
@@ -1206,16 +1426,22 @@ object SecurityAnalyzer {
                     hasEverSeenDualFreq = true,
                     hasEverSeenMultiConstellation = true,
                     hasEverSeenValidAdr = true,
+                    hasGnssClockData = true,
                     dopplerSpreadMps = 12.4f,
                     speedKmh = 64.0f,
                     jumpEventsCount = 2,
+                    jumpsLast120s = 2,
                     nmeaVsLocationDistM = 420.0
                 )
                 val spoofCtx = ctx.copy(
                     cn0TakeoverJumpDb = 11.2f,
                     gyroTurnMismatchDetected = true,
                     gnssBearingDelta4sDeg = 52f,
-                    gyroYawDelta4sDeg = 1.5f
+                    gyroYawDelta4sDeg = 1.5f,
+                    nmeaMismatchConsecutiveEpochs = 3,
+                    l1OnlySustained10s = true,
+                    constellationDropSustained10s = true,
+                    adrMissingSustained15s = true
                 )
                 SimulatedScenarioInput(spoofGnss, cellular, timeDiag, spoofCtx)
             }
@@ -1240,13 +1466,17 @@ object SecurityAnalyzer {
                     cqi = 1,
                     neighbors = emptyList(),
                     timingAdvance = 0,
-                    estimatedDistanceM = 0.0
+                    estimatedDistanceM = 0.0,
+                    btsMatch = null
                 )
                 val rogueCtx = ctx.copy(
                     stationaryTaDropDetectedSim1 = true,
                     stationaryTaDropDetailSim1 = "TA 8 → 0 (PCI ${cellular.sim1.pci}→0)",
                     dnsServers = listOf("192.168.42.1"),
-                    hasPrivateCellularDns = true
+                    hasPrivateCellularDns = true,
+                    dnsChangedWithinPlmn = true,
+                    sim1UnknownInDenseDb = true,
+                    sim1TacNotInDbNear5km = true
                 )
                 SimulatedScenarioInput(gnss, cellular.copy(sim1 = rogueSim1, pingPacketLoss = true), timeDiag, rogueCtx)
             }
@@ -1261,20 +1491,30 @@ object SecurityAnalyzer {
                     dbTac = 24656,
                     dbBand = "2600",
                     distanceMeters = 1500.0,
-                    fsplDb = 104.0
+                    fsplDb = 104.0,
+                    coordSource = "MANUAL",
+                    matchType = "CI"
                 )
                 val spoofSim1 = cellular.sim1.copy(
                     timingAdvance = 18,
                     estimatedDistanceM = 2812.0,
-                    rsrp = -51,
+                    rsrp = -45,
                     rsrq = -17,
-                    rssi = -12,
+                    rssi = -5,
                     sinr = -5.4f,
                     cqi = 2,
                     channelBandwidthKhz = 3000,
-                    btsMatch = existingBts.copy(fsplDb = existingBts.fsplDb ?: 104.0)
+                    btsMatch = existingBts.copy(
+                        fsplDb = existingBts.fsplDb ?: 104.0,
+                        coordSource = existingBts.coordSource.ifBlank { "MANUAL" },
+                        matchType = existingBts.matchType.ifBlank { "CI" }
+                    )
                 )
-                SimulatedScenarioInput(gnss, cellular.copy(sim1 = spoofSim1), timeDiag, ctx)
+                val spoofTaCtx = ctx.copy(
+                    sim1PowerVsTaFsplSustained5s = true,
+                    sim1RfJamCriticalSustained5s = true
+                )
+                SimulatedScenarioInput(gnss, cellular.copy(sim1 = spoofSim1), timeDiag, spoofTaCtx)
             }
             SimulatedAttackType.TIME_DRIFT_ATTACK -> {
                 val now = System.currentTimeMillis()

@@ -14,6 +14,7 @@ import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.BatteryAlert
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
@@ -60,7 +61,11 @@ fun OverviewTab(
     onAddWaypoint: (String) -> Unit = {},
     onOpenBatterySettings: () -> Unit = {},
     onUpdateFieldsSelection: (LoggedFieldsSelection) -> Unit,
-    onOpenBtsDatabase: () -> Unit = {}
+    onOpenBtsDatabase: () -> Unit = {},
+    drivingMode: Boolean = false,
+    securityScore: Int? = null,
+    securityStatus: ThreatSeverity = ThreatSeverity.OK,
+    onToggleDrivingMode: ((Boolean) -> Unit)? = null
 ) {
     val isCs = lang != "EN"
     val context = LocalContext.current
@@ -185,15 +190,41 @@ fun OverviewTab(
                         }
                     }
 
-                    // Field selector button
-                    OutlinedButton(
-                        onClick = { showFieldsDialog = true },
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(imageVector = Icons.Default.Checklist, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(text = if (isCs) "Položky" else "Fields", fontSize = 12.sp)
+                        if (onToggleDrivingMode != null) {
+                            FilterChip(
+                                selected = drivingMode,
+                                onClick = { onToggleDrivingMode(!drivingMode) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.DirectionsCar,
+                                        contentDescription = if (isCs) "Režim Jízda" else "Driving Mode",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = if (isCs) "Jízda" else "Drive",
+                                        fontSize = 11.sp,
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.testTag("driving_mode_toggle_chip")
+                            )
+                        }
+                        // Field selector button
+                        OutlinedButton(
+                            onClick = { showFieldsDialog = true },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Icon(imageVector = Icons.Default.Checklist, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(text = if (isCs) "Položky" else "Fields", fontSize = 12.sp)
+                        }
                     }
                 }
 
@@ -231,7 +262,10 @@ fun OverviewTab(
                 if (!isLogging) {
                     Button(
                         onClick = onStartLogging,
-                        modifier = Modifier.fillMaxWidth().testTag("start_logging_button"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = if (drivingMode) 56.dp else 40.dp)
+                            .testTag("start_logging_button"),
                         colors = ButtonDefaults.buttonColors(containerColor = CyanPrimary),
                         shape = RoundedCornerShape(12.dp)
                     ) {
@@ -251,7 +285,10 @@ fun OverviewTab(
                         // Pause / Resume
                         Button(
                             onClick = if (isPaused) onResumeLogging else onPauseLogging,
-                            modifier = Modifier.weight(1f).testTag("pause_resume_button"),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = if (drivingMode) 56.dp else 40.dp)
+                                .testTag("pause_resume_button"),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (isPaused) EmeraldSignal else AmberWarning
                             ),
@@ -276,7 +313,9 @@ fun OverviewTab(
                                 waypointNoteInput = ""
                                 showWaypointDialog = true
                             },
-                            modifier = Modifier.testTag("add_waypoint_button"),
+                            modifier = Modifier
+                                .heightIn(min = if (drivingMode) 56.dp else 40.dp)
+                                .testTag("add_waypoint_button"),
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
                         ) {
@@ -288,7 +327,10 @@ fun OverviewTab(
                         // Stop
                         Button(
                             onClick = onStopLogging,
-                            modifier = Modifier.weight(1f).testTag("stop_logging_button"),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = if (drivingMode) 56.dp else 40.dp)
+                                .testTag("stop_logging_button"),
                             colors = ButtonDefaults.buttonColors(containerColor = RoseCritical),
                             shape = RoundedCornerShape(12.dp)
                         ) {
@@ -302,6 +344,22 @@ fun OverviewTab(
         }
 
         Spacer(modifier = Modifier.height(16.dp))
+
+        if (drivingMode) {
+            DrivingModeHud(
+                gnss = gnss,
+                cellular = cellular,
+                isLogging = isLogging,
+                securityScore = securityScore,
+                securityStatus = securityStatus,
+                isCs = isCs,
+                onAddWaypoint = onAddWaypoint,
+                onOpenCustomWaypoint = {
+                    waypointNoteInput = ""
+                    showWaypointDialog = true
+                }
+            )
+        } else {
 
         // GNSS POLOHA & RYCHLOST
         Card(
@@ -392,7 +450,7 @@ fun OverviewTab(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = if (isCs) "VÝŠKA (MSL)" else "ALTITUDE (MSL)", style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp), color = TextSecondaryDark)
                         Text(
-                            text = if (gnss.hasFix) "${String.format(Locale.US, "%.1f", gnss.altitudeMsl)} m" else "—",
+                            text = if (gnss.hasFix) gnss.altitudeMsl?.let { "${String.format(Locale.US, "%.1f", it)} m" } ?: "—" else "—",
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
@@ -675,6 +733,7 @@ fun OverviewTab(
                     .width(100.dp)
             )
         }
+        } // end else (!drivingMode)
     }
 
     // Waypoint creation dialog
@@ -1045,5 +1104,273 @@ private fun FieldCheckbox(
         Checkbox(checked = checked, onCheckedChange = onChecked)
         Spacer(modifier = Modifier.width(6.dp))
         Text(text = label, style = MaterialTheme.typography.bodyMedium)
+    }
+}
+
+@Composable
+private fun DrivingModeHud(
+    gnss: GnssState,
+    cellular: CellularState,
+    isLogging: Boolean,
+    securityScore: Int?,
+    securityStatus: ThreatSeverity,
+    isCs: Boolean,
+    onAddWaypoint: (String) -> Unit,
+    onOpenCustomWaypoint: () -> Unit
+) {
+    val sim1 = cellular.sim1
+    val sim2 = cellular.sim2
+    val primarySim = if (sim2.isDataActive && sim2.isServing) sim2 else sim1
+
+    fun rsrpColorAndLabel(rsrp: Int?): Pair<Color, String> = when {
+        rsrp == null -> TextSecondaryDark to (if (isCs) "Bez signálu" else "No Signal")
+        rsrp >= -85 -> EmeraldSignal to (if (isCs) "Silný signál" else "Strong")
+        rsrp >= -100 -> AmberWarning to (if (isCs) "Střední" else "Fair")
+        else -> RoseCritical to (if (isCs) "Slabý" else "Weak")
+    }
+
+    val (s1Color, s1Status) = rsrpColorAndLabel(sim1.rsrp)
+    val (s2Color, s2Status) = rsrpColorAndLabel(sim2.rsrp)
+
+    val techColor = when {
+        primarySim.networkGen.contains("5G") -> Purple5G
+        primarySim.networkGen.contains("4G") -> EmeraldSignal
+        primarySim.networkGen.contains("2G") -> RoseCritical
+        primarySim.isServing -> AmberWarning
+        else -> TextSecondaryDark
+    }
+    val techValue = primarySim.networkGen.ifBlank { "—" }
+    val techStatus = "${primarySim.band} • ${primarySim.operatorAlpha}"
+
+    val satColor = when {
+        !gnss.hasFix -> RoseCritical
+        gnss.l5Count > 0 -> EmeraldSignal
+        gnss.satellitesUsedInFix >= 6 -> CyanTertiary
+        else -> AmberWarning
+    }
+    val satValue = "${gnss.satellitesUsedInFix}/${gnss.satellitesInView}"
+    val satStatus = when {
+        !gnss.hasFix -> if (isCs) "Hledám fix" else "Searching"
+        gnss.l5Count > 0 -> "L1+L5 Dual"
+        else -> "Single L1"
+    }
+
+    val accColor = when {
+        !gnss.hasFix || gnss.horizontalAccuracyM <= 0f -> TextSecondaryDark
+        gnss.horizontalAccuracyM <= 3f -> EmeraldSignal
+        gnss.horizontalAccuracyM <= 10f -> AmberWarning
+        else -> RoseCritical
+    }
+    val accValue = if (gnss.hasFix && gnss.horizontalAccuracyM > 0f) {
+        "±${String.format(Locale.US, "%.1f", gnss.horizontalAccuracyM)}m"
+    } else "—"
+    val accStatus = when {
+        !gnss.hasFix -> if (isCs) "Bez fixu" else "No fix"
+        gnss.horizontalAccuracyM <= 3f -> if (isCs) "Vysoká (CEP68)" else "High (CEP68)"
+        gnss.horizontalAccuracyM <= 10f -> if (isCs) "Střední" else "Moderate"
+        else -> if (isCs) "Nízká" else "Low"
+    }
+
+    val riskColor = when (securityStatus) {
+        ThreatSeverity.CRITICAL -> RoseCritical
+        ThreatSeverity.WARNING -> AmberWarning
+        ThreatSeverity.INFO -> CyanTertiary
+        ThreatSeverity.OK -> EmeraldSignal
+        ThreatSeverity.NOT_EVALUATED -> TextSecondaryDark
+    }
+    val riskValue = securityScore?.let { "$it%" } ?: "—"
+    val riskStatus = when (securityStatus) {
+        ThreatSeverity.CRITICAL -> "CRITICAL"
+        ThreatSeverity.WARNING -> "WARNING"
+        ThreatSeverity.INFO -> "INFO"
+        ThreatSeverity.OK -> "OK"
+        ThreatSeverity.NOT_EVALUATED -> if (isCs) "Nehodnoceno" else "N/A"
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("driving_mode_hud"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            DrivingTile(
+                title = "SIM 1 RSRP",
+                value = sim1.rsrp?.let { "$it dBm" } ?: "—",
+                status = s1Status,
+                accent = s1Color,
+                modifier = Modifier.weight(1f)
+            )
+            DrivingTile(
+                title = "SIM 2 RSRP",
+                value = sim2.rsrp?.let { "$it dBm" } ?: "—",
+                status = s2Status,
+                accent = s2Color,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            DrivingTile(
+                title = if (isCs) "SÍŤ / PÁSMO" else "TECH / BAND",
+                value = techValue,
+                status = techStatus,
+                accent = techColor,
+                modifier = Modifier.weight(1f)
+            )
+            DrivingTile(
+                title = if (isCs) "SATELITY" else "SATELLITES",
+                value = satValue,
+                status = satStatus,
+                accent = satColor,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            DrivingTile(
+                title = if (isCs) "PŘESNOST GNSS" else "GNSS ACCURACY",
+                value = accValue,
+                status = accStatus,
+                accent = accColor,
+                modifier = Modifier.weight(1f)
+            )
+            DrivingTile(
+                title = "RISK INDEX",
+                value = riskValue,
+                status = riskStatus,
+                accent = riskColor,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        if (isLogging) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = DarkSlate800)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Button(
+                        onClick = onOpenCustomWaypoint,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .testTag("driving_quick_waypoint_button"),
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanPrimary),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AddLocationAlt,
+                            contentDescription = null,
+                            tint = DarkSlate900,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isCs) "+ ZNAČKA (WAYPOINT)" else "+ WAYPOINT MARK",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = DarkSlate900
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val presets = if (isCs) {
+                        listOf("Tunel", "Výpadek", "Handover", "Rušení")
+                    } else {
+                        listOf("Tunnel", "Drop", "Handover", "Jamming")
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        presets.forEach { preset ->
+                            FilledTonalButton(
+                                onClick = { onAddWaypoint(preset) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text(
+                                    text = preset,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrivingTile(
+    title: String,
+    value: String,
+    status: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier.heightIn(min = 118.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = DarkSlate800),
+        border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(accent.copy(alpha = 0.65f)))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = TextSecondaryDark,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = value,
+                fontSize = 28.sp,
+                lineHeight = 32.sp,
+                fontWeight = FontWeight.ExtraBold,
+                fontFamily = FontFamily.Monospace,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = accent.copy(alpha = 0.16f)
+            ) {
+                Text(
+                    text = status,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }

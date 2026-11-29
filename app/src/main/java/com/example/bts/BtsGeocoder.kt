@@ -4,14 +4,22 @@ import android.content.Context
 import android.location.Address
 import android.location.Geocoder
 import android.os.Build
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.Locale
 import kotlin.coroutines.resume
 
@@ -23,6 +31,53 @@ data class BtsGeocodeResult(
 )
 
 object BtsGeocoder {
+    private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024 // 2 MB cap (T8)
+    private const val NOMINATIM_MIN_INTERVAL_MS = 1100L
+    private const val OVERPASS_MIN_INTERVAL_MS = 2000L
+
+    private val nominatimMutex = Mutex()
+    private var lastNominatimElapsedMs: Long = 0L
+
+    private val overpassMutex = Mutex()
+    private var lastOverpassElapsedMs: Long = 0L
+
+    private fun readBoundedText(stream: InputStream, maxBytes: Int = MAX_RESPONSE_BYTES): String {
+        val buffer = ByteArray(8192)
+        val out = ByteArrayOutputStream()
+        var total = 0
+        stream.use { input ->
+            while (total < maxBytes) {
+                val toRead = (maxBytes - total).coerceAtMost(buffer.size)
+                val n = input.read(buffer, 0, toRead)
+                if (n <= 0) break
+                out.write(buffer, 0, n)
+                total += n
+            }
+        }
+        return String(out.toByteArray(), StandardCharsets.UTF_8)
+    }
+
+    private suspend fun throttleNominatim() {
+        nominatimMutex.withLock {
+            val now = SystemClock.elapsedRealtime()
+            val waitMs = NOMINATIM_MIN_INTERVAL_MS - (now - lastNominatimElapsedMs)
+            if (waitMs > 0L && lastNominatimElapsedMs > 0L) {
+                delay(waitMs)
+            }
+            lastNominatimElapsedMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private suspend fun throttleOverpass() {
+        overpassMutex.withLock {
+            val now = SystemClock.elapsedRealtime()
+            val waitMs = OVERPASS_MIN_INTERVAL_MS - (now - lastOverpassElapsedMs)
+            if (waitMs > 0L && lastOverpassElapsedMs > 0L) {
+                delay(waitMs)
+            }
+            lastOverpassElapsedMs = SystemClock.elapsedRealtime()
+        }
+    }
 
     /**
      * Multi-tier Czech BTS location resolver:
@@ -106,13 +161,15 @@ object BtsGeocoder {
                     requestMethod = "GET"
                     connectTimeout = 5000
                     readTimeout = 5000
-                    setRequestProperty("User-Agent", "GNSSNetLogger/1.8 (VUT-FEKT)")
+                    setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
                 }
                 if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val body = readBoundedText(conn.inputStream)
                     val parsed = parseCuZkRuianResponse(body, minScore, rejectMunicipalityOnly = true)
                     if (parsed != null) return@withContext parsed
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Try next query variant
             } finally {
@@ -139,13 +196,15 @@ object BtsGeocoder {
                 requestMethod = "GET"
                 connectTimeout = 4500
                 readTimeout = 4500
-                setRequestProperty("User-Agent", "GNSSNetLogger/1.8 (VUT-FEKT)")
+                setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
             }
             if (conn.responseCode == 200) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val body = readBoundedText(conn.inputStream)
                 val res = parseCuZkRuianResponse(body, minScore = 60.0, rejectMunicipalityOnly = false)
                 if (res != null) return@withContext res.latitude to res.longitude
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
         } finally {
             conn?.disconnect()
@@ -201,36 +260,47 @@ object BtsGeocoder {
         centerLon: Double
     ): BtsGeocodeResult? = withContext(Dispatchers.IO) {
         if (!BtsGeoUtils.isValidCzechCoord(centerLat, centerLon)) return@withContext null
-        var conn: HttpURLConnection? = null
-        try {
-            val latS = String.format(Locale.US, "%.5f", centerLat)
-            val lonS = String.format(Locale.US, "%.5f", centerLon)
-            val query = "[out:json][timeout:8];(" +
-                "nwr(around:6000,$latS,$lonS)[\"man_made\"~\"mast|tower|communications_tower|water_tower|chimney|silo\"];" +
-                "nwr(around:6000,$latS,$lonS)[\"telecom\"~\"mast|antenna|tower\"];" +
-                ");out center tags 60;"
-            val postBody = "data=" + URLEncoder.encode(query, "UTF-8")
+        val latS = String.format(Locale.US, "%.5f", centerLat)
+        val lonS = String.format(Locale.US, "%.5f", centerLon)
+        val query = "[out:json][timeout:8];(" +
+            "nwr(around:6000,$latS,$lonS)[\"man_made\"~\"mast|tower|communications_tower|water_tower|chimney|silo\"];" +
+            "nwr(around:6000,$latS,$lonS)[\"telecom\"~\"mast|antenna|tower\"];" +
+            ");out center tags 60;"
+        val postBody = "data=" + URLEncoder.encode(query, "UTF-8")
 
-            val url = URL("https://overpass-api.de/api/interpreter")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 6000
-                readTimeout = 8000
-                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-                setRequestProperty("User-Agent", "GNSSNetLogger/1.8 (VUT-FEKT)")
+        for (attempt in 0 until 3) {
+            throttleOverpass()
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("https://overpass-api.de/api/interpreter")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                    setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
+                }
+                conn.outputStream.use { os -> os.write(postBody.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                if (code == 200) {
+                    val body = readBoundedText(conn.inputStream)
+                    return@withContext parseOverpassMastResponse(body, rawUmisteni, centerLat, centerLon)
+                }
+                if ((code == 429 || code == 504) && attempt < 2) {
+                    delay(2000L * (1 shl attempt))
+                    continue
+                }
+                return@withContext null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@withContext null
+            } finally {
+                conn?.disconnect()
             }
-            conn.outputStream.use { os -> os.write(postBody.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode == 200) {
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                return@withContext parseOverpassMastResponse(body, rawUmisteni, centerLat, centerLon)
-            }
-            null
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn?.disconnect()
         }
+        null
     }
 
     internal fun parseOverpassMastResponse(
@@ -372,16 +442,18 @@ object BtsGeocoder {
                     connectTimeout = 5000
                     readTimeout = 5000
                     setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("User-Agent", "GNSSNetLogger/1.8 (VUT-FEKT)")
+                    setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
                 }
                 conn.outputStream.use { os ->
                     os.write(payload.toByteArray(Charsets.UTF_8))
                 }
                 if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    val body = readBoundedText(conn.inputStream)
                     val parsed = parseBeaconDbResponse(body)
                     if (parsed != null) return@withContext parsed
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 // Try MOCN partner or continue to next tier
             } finally {
@@ -426,7 +498,7 @@ object BtsGeocoder {
     private suspend fun tryPlatformGeocoder(context: Context, query: String): Pair<Double, Double>? {
         if (!Geocoder.isPresent()) return null
         return try {
-            val geocoder = Geocoder(context, Locale("cs", "CZ"))
+            val geocoder = Geocoder(context, Locale.forLanguageTag("cs-CZ"))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 suspendCancellableCoroutine { cont ->
                     try {
@@ -440,11 +512,13 @@ object BtsGeocoder {
                                         BtsGeoUtils.isValidCzechCoord(it.latitude, it.longitude) &&
                                             (!it.thoroughfare.isNullOrBlank() || !it.featureName.isNullOrBlank())
                                     }
-                                    cont.resume(valid?.let { it.latitude to it.longitude })
+                                    if (cont.isActive) {
+                                        cont.resume(valid?.let { it.latitude to it.longitude })
+                                    }
                                 }
 
                                 override fun onError(errorMessage: String?) {
-                                    cont.resume(null)
+                                    if (cont.isActive) cont.resume(null)
                                 }
                             }
                         )
@@ -462,6 +536,8 @@ object BtsGeocoder {
                     valid?.let { it.latitude to it.longitude }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         }
@@ -469,42 +545,54 @@ object BtsGeocoder {
 
     private suspend fun tryNominatimGeocoder(packageName: String, query: String): Pair<Double, Double>? {
         return withContext(Dispatchers.IO) {
-            var conn: HttpURLConnection? = null
-            try {
-                val encoded = URLEncoder.encode(query, "UTF-8")
-                val url = URL("https://nominatim.openstreetmap.org/search?format=json&limit=3&countrycodes=cz&addressdetails=1&q=$encoded")
-                conn = (url.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 5000
-                    readTimeout = 5000
-                    setRequestProperty("User-Agent", "$packageName/1.8 (VUT-FEKT-SignalLogger)")
-                }
-                if (conn.responseCode == 200) {
-                    val body = conn.inputStream.bufferedReader().use { it.readText() }
-                    val arr = JSONArray(body)
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
-                        val osmClass = obj.optString("class", "").lowercase(Locale.ROOT)
-                        val osmType = obj.optString("type", "").lowercase(Locale.ROOT)
-                        // Reject municipal/administrative center centroids
-                        if (osmClass in setOf("boundary", "place") ||
-                            osmType in setOf("administrative", "city", "town", "village", "municipality", "county")
-                        ) {
-                            continue
-                        }
-                        val lat = obj.optString("lat").toDoubleOrNull()
-                        val lon = obj.optString("lon").toDoubleOrNull()
-                        if (BtsGeoUtils.isValidCzechCoord(lat, lon)) {
-                            return@withContext Pair(lat!!, lon!!)
-                        }
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val url = URL("https://nominatim.openstreetmap.org/search?format=json&limit=3&countrycodes=cz&addressdetails=1&q=$encoded")
+            for (attempt in 0 until 3) {
+                throttleNominatim()
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (url.openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 5000
+                        readTimeout = 5000
+                        setRequestProperty("User-Agent", "$packageName/1.9 (VUT-FEKT-SignalLogger)")
                     }
+                    val code = conn.responseCode
+                    if (code == 200) {
+                        val body = readBoundedText(conn.inputStream)
+                        val arr = JSONArray(body)
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            val osmClass = obj.optString("class", "").lowercase(Locale.ROOT)
+                            val osmType = obj.optString("type", "").lowercase(Locale.ROOT)
+                            // Reject municipal/administrative center centroids
+                            if (osmClass in setOf("boundary", "place") ||
+                                osmType in setOf("administrative", "city", "town", "village", "municipality", "county")
+                            ) {
+                                continue
+                            }
+                            val lat = obj.optString("lat").toDoubleOrNull()
+                            val lon = obj.optString("lon").toDoubleOrNull()
+                            if (BtsGeoUtils.isValidCzechCoord(lat, lon)) {
+                                return@withContext Pair(lat!!, lon!!)
+                            }
+                        }
+                        return@withContext null
+                    }
+                    if ((code == 429 || code == 504) && attempt < 2) {
+                        delay(1500L * (1 shl attempt))
+                        continue
+                    }
+                    return@withContext null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@withContext null
+                } finally {
+                    conn?.disconnect()
                 }
-                null
-            } catch (_: Exception) {
-                null
-            } finally {
-                conn?.disconnect()
             }
+            null
         }
     }
 }

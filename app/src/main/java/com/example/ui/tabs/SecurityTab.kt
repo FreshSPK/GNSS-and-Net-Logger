@@ -58,13 +58,14 @@ fun SecurityTab(
     var activeSubTab by remember { mutableStateOf(SecuritySubTab.CHECKS) }
     var checkFilter by remember { mutableStateOf("ALL") }
     var showMethodologyDialog by remember { mutableStateOf(false) }
-    var selectedCheckForDetail by remember { mutableStateOf<SecurityCheckResult?>(null) }
+    var selectedCheckId by remember { mutableStateOf<String?>(null) }
 
     val statusColor = when (security.overallStatus) {
         ThreatSeverity.CRITICAL -> RoseCritical
         ThreatSeverity.WARNING -> AmberWarning
         ThreatSeverity.INFO -> CyanTertiary
         ThreatSeverity.OK -> EmeraldSignal
+        ThreatSeverity.NOT_EVALUATED -> TextSecondaryDark
     }
 
     val statusTitle = when (security.overallStatus) {
@@ -72,6 +73,7 @@ fun SecurityTab(
         ThreatSeverity.WARNING -> if (isCs) "DETEKOVÁNA ANOMÁLIE" else "ANOMALY DETECTED"
         ThreatSeverity.INFO -> if (isCs) "INFORMAČNÍ STAV" else "INFORMATIONAL"
         ThreatSeverity.OK -> if (isCs) "ČISTÉ RF & GNSS PROSTŘEDÍ" else "CLEAN RF & GNSS SPECTRUM"
+        ThreatSeverity.NOT_EVALUATED -> if (isCs) "ČEKÁNÍ NA VSTUPNÍ DATA" else "AWAITING TELEMETRY"
     }
 
     Column(
@@ -357,8 +359,8 @@ fun SecurityTab(
                     ) {
                         val scenarios = listOf(
                             SimulatedAttackType.NONE to (if (isCs) "Normální" else "Normal"),
-                            SimulatedAttackType.GNSS_SPOOFING to (if (isCs) "GNSS Spoof" else "GNSS Spoof"),
-                            SimulatedAttackType.GNSS_JAMMING to (if (isCs) "GNSS Jamming" else "GNSS Jamming"),
+                            SimulatedAttackType.GNSS_SPOOFING to "GNSS Spoof",
+                            SimulatedAttackType.GNSS_JAMMING to "GNSS Jamming",
                             SimulatedAttackType.IMSI_CATCHER_2G to "2G IMSI Catcher",
                             SimulatedAttackType.TA_POWER_SPOOF to (if (isCs) "TA + Výkon" else "TA + Power"),
                             SimulatedAttackType.TIME_DRIFT_ATTACK to (if (isCs) "Časový útok" else "Time Drift")
@@ -449,6 +451,11 @@ fun SecurityTab(
                         onClick = { checkFilter = "TIME" },
                         label = { Text(if (isCs) "Čas" else "Time", fontSize = 11.sp) }
                     )
+                    FilterChip(
+                        selected = checkFilter == "NET",
+                        onClick = { checkFilter = "NET" },
+                        label = { Text("NET", fontSize = 11.sp) }
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -459,9 +466,10 @@ fun SecurityTab(
                         "GNSS" -> security.checks.filter { it.category == ThreatCategory.GNSS_SPOOFING || it.category == ThreatCategory.GNSS_JAMMING }
                         "RF" -> security.checks.filter { it.category == ThreatCategory.CELLULAR_SPOOFING || it.category == ThreatCategory.CELLULAR_JAMMING }
                         "TIME" -> security.checks.filter { it.category == ThreatCategory.TIME_ANOMALY }
+                        "NET" -> security.checks.filter { it.category == ThreatCategory.INTEGRITY }
                         else -> security.checks
                     }
-                    base.sortedByDescending { it.severity.ordinal }
+                    base.sortedByDescending { it.severity.rank() }
                 }
 
                 if (filtered.isEmpty()) {
@@ -489,7 +497,7 @@ fun SecurityTab(
                             SecurityCheckCard(
                                 check = chk,
                                 isCs = isCs,
-                                onClick = { selectedCheckForDetail = chk }
+                                onClick = { selectedCheckId = chk.id }
                             )
                         }
                     }
@@ -546,12 +554,17 @@ fun SecurityTab(
         )
     }
 
-    selectedCheckForDetail?.let { detailCheck ->
-        SecurityCheckDetailDialog(
-            check = detailCheck,
-            isCs = isCs,
-            onDismiss = { selectedCheckForDetail = null }
-        )
+    selectedCheckId?.let { id ->
+        val liveCheck = security.checks.find { it.id == id }
+        if (liveCheck != null) {
+            SecurityCheckDetailDialog(
+                check = liveCheck,
+                isCs = isCs,
+                onDismiss = { selectedCheckId = null }
+            )
+        } else {
+            selectedCheckId = null
+        }
     }
 }
 
@@ -658,12 +671,19 @@ private fun SecurityCheckCard(
         ThreatSeverity.WARNING -> AmberWarning
         ThreatSeverity.INFO -> CyanTertiary
         ThreatSeverity.OK -> EmeraldSignal
+        ThreatSeverity.NOT_EVALUATED -> TextSecondaryDark
     }
     val icon = when (check.severity) {
         ThreatSeverity.CRITICAL -> Icons.Default.GppBad
         ThreatSeverity.WARNING -> Icons.Default.Warning
         ThreatSeverity.INFO -> Icons.Default.Info
         ThreatSeverity.OK -> Icons.Default.VerifiedUser
+        ThreatSeverity.NOT_EVALUATED -> Icons.Default.HelpOutline
+    }
+    val badgeLabel = if (check.severity == ThreatSeverity.NOT_EVALUATED) {
+        if (isCs) "NELZE VYHODNOTIT" else "NOT EVALUATED"
+    } else {
+        check.severity.name
     }
 
     Card(
@@ -680,7 +700,7 @@ private fun SecurityCheckCard(
                 DarkSlate800
             }
         ),
-        border = BorderStroke(1.dp, color.copy(alpha = if (check.severity == ThreatSeverity.OK) 0.3f else 0.7f))
+        border = BorderStroke(1.dp, color.copy(alpha = if (check.severity == ThreatSeverity.OK || check.severity == ThreatSeverity.NOT_EVALUATED) 0.3f else 0.7f))
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
@@ -715,7 +735,7 @@ private fun SecurityCheckCard(
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = check.severity.name,
+                        text = badgeLabel,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.ExtraBold,
                         color = color

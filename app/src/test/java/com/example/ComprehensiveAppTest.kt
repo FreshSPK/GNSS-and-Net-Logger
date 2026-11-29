@@ -353,14 +353,15 @@ class ComprehensiveAppTest {
         writable.close()
         legacyHelper.close()
 
-        // 2. Open with Room v7 and run MIGRATION_5_6 + MIGRATION_6_7 cleanly
+        // 2. Open with Room v8 and run MIGRATION_5_6 + MIGRATION_6_7 + MIGRATION_7_8 cleanly
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
             .addMigrations(
                 AppDatabase.MIGRATION_2_3,
                 AppDatabase.MIGRATION_3_4,
                 AppDatabase.MIGRATION_4_5,
                 AppDatabase.MIGRATION_5_6,
-                AppDatabase.MIGRATION_6_7
+                AppDatabase.MIGRATION_6_7,
+                AppDatabase.MIGRATION_7_8
             )
             .allowMainThreadQueries()
             .build()
@@ -439,21 +440,39 @@ class ComprehensiveAppTest {
         )
         assertEquals(ThreatSeverity.WARNING, invRes.checks.first { it.id == "gnss_cn0_profile" }.severity)
 
-        // 4. IMU stationary conflict + GNSS spatial mismatch (> 45 km) -> CRITICAL
+        // 4. IMU stationary conflict + GNSS spatial mismatch (> 45 km on both exact CI pins) -> CRITICAL
         val spoofPosRes = SecurityAnalyzer.evaluate(
-            gnssInput = cleanGnss().copy(speedKmh = 45f),
+            gnssInput = cleanGnss().copy(speedKmh = 45f, jumpsLast120s = 2),
             cellularInput = CellularState(
                 sim1 = cleanSim1().copy(
-                    btsMatch = cleanSim1().btsMatch!!.copy(distanceMeters = 52_000.0)
+                    btsMatch = cleanSim1().btsMatch!!.copy(
+                        coordSource = "RUIAN",
+                        matchType = "CI",
+                        distanceMeters = 52_000.0
+                    )
+                ),
+                sim2 = cleanSim1().copy(
+                    slotIndex = 1,
+                    plmn = "23001",
+                    btsMatch = cleanSim1().btsMatch!!.copy(
+                        operatorPlmn = "23001",
+                        coordSource = "RUIAN",
+                        matchType = "CI",
+                        distanceMeters = 54_000.0
+                    )
                 )
             ),
             timeDiagInput = baseTime,
-            ctx = SecurityContextSnapshot(isImuStationaryNow = true, imuStationarySeconds = 8)
+            ctx = SecurityContextSnapshot(
+                isImuStationaryNow = true,
+                imuStationarySeconds = 12,
+                gnssSpeedDeltaWindowMps = 4.0f
+            )
         )
         assertEquals(ThreatSeverity.CRITICAL, spoofPosRes.checks.first { it.id == "gnss_imu_kinematics" }.severity)
         assertEquals(ThreatSeverity.CRITICAL, spoofPosRes.checks.first { it.id == "gnss_vs_bts_geo" }.severity)
 
-        // 5. Power vs TA Overpower Near BTS (TA=0, RSRP=-48, no neighbors) -> CRITICAL
+        // 5. Power vs TA Overpower Near BTS (TA=0, RSRP=-48, no neighbors) -> max WARNING (S3)
         val stingraySim = cleanSim1().copy(timingAdvance = 0, estimatedDistanceM = 0.0, rsrp = -48, neighbors = emptyList())
         val stingrayRes = SecurityAnalyzer.evaluate(
             gnssInput = cleanGnss(),
@@ -462,7 +481,7 @@ class ComprehensiveAppTest {
             ctx = SecurityContextSnapshot()
         )
         assertEquals("OVERPOWER_NEAR_BTS", stingrayRes.sim1RfMetrics.powerVsTaAnomalyType)
-        assertEquals(ThreatSeverity.CRITICAL, stingrayRes.checks.first { it.id == "sim1_power_vs_ta" }.severity)
+        assertEquals(ThreatSeverity.WARNING, stingrayRes.checks.first { it.id == "sim1_power_vs_ta" }.severity)
 
         // 6. All 5 Demo Attack Simulator modes trigger CRITICAL threats
         for (attack in SimulatedAttackType.entries.filter { it != SimulatedAttackType.NONE }) {
@@ -733,11 +752,11 @@ class ComprehensiveAppTest {
         composeTestRule.onNodeWithTag("security_check_detail_close").performClick()
         composeTestRule.onNodeWithTag("security_check_detail_dialog").assertDoesNotExist()
 
-        // Switch to Clocks sub-tab and verify unified NITZ / NTP / GNSS delta labels
+        // Switch to Clocks sub-tab and verify unified OS/NITZ / NTP / GNSS delta labels
         composeTestRule.onNodeWithText("Čas UTC").performScrollTo().performClick()
         composeTestRule.onNodeWithText("GNSS − NTP").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("NITZ − NTP").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("GNSS − NITZ").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("OS/NITZ − NTP").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("GNSS − OS/NITZ").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("Síť − NTP").assertDoesNotExist()
     }
 
@@ -850,7 +869,7 @@ class ComprehensiveAppTest {
             isDemoMode = false
         )
         assertEquals(
-            ThreatSeverity.OK,
+            ThreatSeverity.NOT_EVALUATED,
             engine.securityState.value.checks.first { it.id == "gnss_hw_clock" }.severity
         )
 
@@ -1098,5 +1117,65 @@ class ComprehensiveAppTest {
         composeTestRule.onNodeWithText("PŘESNOST GNSS (L1+L5)").assertIsDisplayed()
         composeTestRule.onNodeWithText("≤ 2,0 m (L1+L5 Výborná)").assertIsDisplayed()
         composeTestRule.onNodeWithText("Aktuálně: ±1.6 m (CEP68)").assertIsDisplayed()
+    }
+
+    @Test
+    fun testS7StaleGnssFix10sOldProducesNullAlignedTimeAndNoCritical() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val engine = SecurityMonitorEngine(context, scope)
+        val staleElapsed = android.os.SystemClock.elapsedRealtime() - 10_000L
+        val staleEpoch = System.currentTimeMillis() - 10_000L
+
+        engine.evaluateNow(
+            gnss = cleanGnss().copy(
+                fixTimestampMs = staleEpoch,
+                fixElapsedMs = staleElapsed,
+                gnssHardwareUtcMs = staleEpoch,
+                gnssHardwareUtcElapsedMs = staleElapsed
+            ),
+            cellular = CellularState(sim1 = cleanSim1()),
+            env = EnvironmentState(),
+            isDemoMode = false
+        )
+        val state = engine.securityState.value
+        assertNull(state.timeDiagnostics.gnssFixTimeMs)
+        assertNull(state.timeDiagnostics.gnssHardwareUtcMs)
+        assertNotEquals(
+            ThreatSeverity.CRITICAL,
+            state.checks.first { it.id == "time_triple_sync" }.severity
+        )
+    }
+
+    @Test
+    fun testOverviewTabDrivingModeRendersSixHighContrastTiles() {
+        composeTestRule.setContent {
+            SignalLoggerTheme(darkTheme = true, highContrast = true) {
+                OverviewTab(
+                    gnss = cleanGnss().copy(horizontalAccuracyM = 1.8f),
+                    cellular = CellularState(sim1 = cleanSim1()),
+                    env = EnvironmentState(),
+                    isLogging = true,
+                    isPaused = false,
+                    loggedPoints = 12,
+                    fieldsSelection = LoggedFieldsSelection(),
+                    lang = "CS",
+                    onStartLogging = {},
+                    onPauseLogging = {},
+                    onResumeLogging = {},
+                    onStopLogging = {},
+                    onUpdateFieldsSelection = {},
+                    drivingMode = true,
+                    securityScore = 12,
+                    securityStatus = ThreatSeverity.OK
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("driving_mode_hud").assertIsDisplayed()
+        composeTestRule.onNodeWithText("SIM 1 RSRP").assertIsDisplayed()
+        composeTestRule.onNodeWithText("-80 dBm").assertIsDisplayed()
+        composeTestRule.onNodeWithText("12%").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("driving_quick_waypoint_button").performScrollTo().assertIsDisplayed()
     }
 }

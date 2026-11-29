@@ -2,6 +2,7 @@ package com.example.ui.tabs
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
@@ -28,16 +29,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.R
+import com.example.SignalLoggerApp
 import com.example.data.db.LogSession
+import com.example.data.db.TelemetryDao
 import com.example.data.db.TelemetryRecord
 import com.example.export.Exporter
 import com.example.ui.theme.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.*
@@ -56,7 +62,10 @@ fun HistoryTab(
 ) {
     val isCs = lang != "EN"
     val context = LocalContext.current
+    val app = context.applicationContext as? SignalLoggerApp
     val coroutineScope = rememberCoroutineScope()
+    val exportScope = app?.applicationScope ?: coroutineScope
+    val telemetryDao = app?.database?.telemetryDao()
     var searchQuery by remember { mutableStateOf("") }
 
     var inspectedSession by remember { mutableStateOf<LogSession?>(null) }
@@ -68,146 +77,293 @@ fun HistoryTab(
     var sessionForExportDialog by remember { mutableStateOf<LogSession?>(null) }
     var selectedExportFormat by remember { mutableStateOf("CSV") }
 
-    if (inspectedSession != null && inspectedRecords != null) {
-        BackHandler {
-            inspectedSession = null
-            inspectedRecords = null
-        }
+    var sessionPendingConfirmDelete by remember { mutableStateOf<LogSession?>(null) }
+    var pendingDeleteSession by remember { mutableStateOf<LogSession?>(null) }
+    var recordToDelete by remember { mutableStateOf<TelemetryRecord?>(null) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val latestPendingDelete by rememberUpdatedState(pendingDeleteSession)
+    val latestOnDeleteSession by rememberUpdatedState(onDeleteSession)
 
-        SessionDetailInspector(
-            session = inspectedSession!!,
-            records = inspectedRecords!!,
-            lang = lang,
-            onBack = {
-                inspectedSession = null
-                inspectedRecords = null
+    DisposableEffect(Unit) {
+        onDispose {
+            latestPendingDelete?.let { latestOnDeleteSession(it) }
+        }
+    }
+
+    LaunchedEffect(pendingDeleteSession) {
+        val target = pendingDeleteSession ?: return@LaunchedEffect
+        val timerJob = launch {
+            delay(5_000L)
+            snackbarHostState.currentSnackbarData?.dismiss()
+        }
+        val msg = if (isCs) "Relace „${target.title}“ odstraněna" else "Deleted \"${target.title}\""
+        val undoLabel = if (isCs) "Vrátit" else "Undo"
+        val res = snackbarHostState.showSnackbar(
+            message = msg,
+            actionLabel = undoLabel,
+            duration = SnackbarDuration.Indefinite
+        )
+        timerJob.cancel()
+        if (res == SnackbarResult.ActionPerformed) {
+            if (pendingDeleteSession?.id == target.id) {
+                pendingDeleteSession = null
+            }
+        } else if (pendingDeleteSession?.id == target.id) {
+            pendingDeleteSession = null
+            latestOnDeleteSession(target)
+        }
+    }
+
+    sessionForExportDialog?.let { exportSession ->
+        ExportSessionDialog(
+            session = exportSession,
+            isCs = isCs,
+            selectedFormat = selectedExportFormat,
+            onSelectFormat = { selectedExportFormat = it },
+            onDismiss = { sessionForExportDialog = null },
+            onDownload = {
+                val fmt = selectedExportFormat
+                sessionForExportDialog = null
+                exportScope.launch {
+                    saveSessionFileToDownloads(context, isCs, exportSession, fmt, telemetryDao, loadRecords)
+                }
             },
-            onExportCsv = {
-                sessionForExportDialog = inspectedSession
-                selectedExportFormat = "CSV"
-            },
-            onOpenCharts = {
-                val target = inspectedSession!!
-                inspectedSession = null
-                inspectedRecords = null
-                onSelectSessionForCharts(target)
-            },
-            onDeletePoint = { record ->
-                onDeleteRecord(record)
-                inspectedRecords = inspectedRecords?.filter { it.id != record.id }
-            },
-            onOpenPointOnMap = { record ->
-                val list = inspectedRecords ?: emptyList()
-                inspectedSession = null
-                inspectedRecords = null
-                onSelectPointOnMap(list, record)
+            onShare = {
+                val fmt = selectedExportFormat
+                sessionForExportDialog = null
+                exportScope.launch {
+                    exportSessionFile(context, isCs, exportSession, fmt, telemetryDao, loadRecords)
+                }
             }
         )
-        return
     }
 
-    val filtered = remember(sessions, searchQuery) {
-        if (searchQuery.isBlank()) sessions
-        else sessions.filter {
-            it.title.contains(searchQuery, ignoreCase = true) ||
-                it.operatorSummary.contains(searchQuery, ignoreCase = true) ||
-                it.primaryTech.contains(searchQuery, ignoreCase = true) ||
-                it.primaryBand.contains(searchQuery, ignoreCase = true)
-        }
-    }
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (inspectedSession != null && inspectedRecords != null) {
+            BackHandler {
+                inspectedSession = null
+                inspectedRecords = null
+            }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp)
-    ) {
-        Column {
-            Text(
-                text = if (isCs) "HISTORIE MĚŘICÍCH RELACÍ" else "MEASUREMENT SESSIONS HISTORY",
-                style = MaterialTheme.typography.titleMedium,
-                color = CyanTertiary,
-                fontWeight = FontWeight.Bold
+            SessionDetailInspector(
+                session = inspectedSession!!,
+                records = inspectedRecords!!,
+                lang = lang,
+                onBack = {
+                    inspectedSession = null
+                    inspectedRecords = null
+                },
+                onExportCsv = {
+                    sessionForExportDialog = inspectedSession
+                    selectedExportFormat = "CSV"
+                },
+                onOpenCharts = {
+                    val target = inspectedSession!!
+                    inspectedSession = null
+                    inspectedRecords = null
+                    onSelectSessionForCharts(target)
+                },
+                onDeletePoint = { record ->
+                    recordToDelete = record
+                },
+                onOpenPointOnMap = { record ->
+                    val list = inspectedRecords ?: emptyList()
+                    inspectedSession = null
+                    inspectedRecords = null
+                    onSelectPointOnMap(list, record)
+                }
             )
-            Text(
-                text = if (isCs) "Lokální SQLite databáze • Export CSV / 3D KML / GPX / GeoJSON" else "Local SQLite Room DB • Export CSV / 3D KML / GPX / GeoJSON",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondaryDark
-            )
-        }
+        } else {
+            val filtered = remember(sessions, searchQuery, pendingDeleteSession) {
+                val visible = pendingDeleteSession?.let { pending ->
+                    sessions.filter { it.id != pending.id }
+                } ?: sessions
+                if (searchQuery.isBlank()) visible
+                else visible.filter {
+                    it.title.contains(searchQuery, ignoreCase = true) ||
+                        it.operatorSummary.contains(searchQuery, ignoreCase = true) ||
+                        it.primaryTech.contains(searchQuery, ignoreCase = true) ||
+                        it.primaryBand.contains(searchQuery, ignoreCase = true)
+                }
+            }
 
-        Spacer(modifier = Modifier.height(10.dp))
-
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = { searchQuery = it },
-            modifier = Modifier.fillMaxWidth().testTag("history_search_field"),
-            placeholder = { Text(text = if (isCs) "Hledat relaci podle názvu, technologie, pásma..." else "Search sessions by title, network, band...") },
-            leadingIcon = { Icon(imageVector = Icons.Default.Search, contentDescription = null) },
-            singleLine = true,
-            shape = RoundedCornerShape(12.dp)
-        )
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        if (filtered.isEmpty()) {
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center
+                    .padding(16.dp)
             ) {
-                Text(
-                    text = if (isCs) "Zatím žádné zaznamenané relace. Spusťte měření na záložce Měření." else "No sessions recorded yet. Start logging from the Measurement tab.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(filtered, key = { it.id }) { session ->
-                    SessionCard(
-                        session = session,
-                        lang = lang,
-                        onOpenInspector = {
-                            coroutineScope.launch {
-                                val list = loadRecords(session.id)
-                                inspectedRecords = list
-                                inspectedSession = session
-                            }
-                        },
-                        onRename = {
-                            sessionToRename = session
-                            renameText = session.title
-                        },
-                        onReplay = { onSelectSessionForReplay(session.id) },
-                        onCharts = { onSelectSessionForCharts(session) },
-                        onDelete = { onDeleteSession(session) },
-                        onExport = { format ->
-                            sessionForExportDialog = session
-                            selectedExportFormat = format
-                        }
+                Column {
+                    Text(
+                        text = if (isCs) "HISTORIE MĚŘICÍCH RELACÍ" else "MEASUREMENT SESSIONS HISTORY",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = CyanTertiary,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (isCs) "Lokální SQLite databáze • Export CSV / 3D KML / GPX / GeoJSON" else "Local SQLite Room DB • Export CSV / 3D KML / GPX / GeoJSON",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondaryDark
                     )
                 }
 
-                item {
-                    Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    modifier = Modifier.fillMaxWidth().testTag("history_search_field"),
+                    placeholder = { Text(text = if (isCs) "Hledat relaci podle názvu, technologie, pásma..." else "Search sessions by title, network, band...") },
+                    leadingIcon = { Icon(imageVector = Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp)
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                if (filtered.isEmpty()) {
                     Box(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_vut_logo),
-                            contentDescription = "VUT Logo",
-                            modifier = Modifier.height(28.dp).width(90.dp)
+                        Text(
+                            text = if (isCs) "Zatím žádné zaznamenané relace. Spusťte měření na záložce Měření." else "No sessions recorded yet. Start logging from the Measurement tab.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Spacer(modifier = Modifier.height(24.dp))
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(filtered, key = { it.id }) { session ->
+                            SessionCard(
+                                session = session,
+                                lang = lang,
+                                onOpenInspector = {
+                                    coroutineScope.launch {
+                                        val list = loadRecords(session.id)
+                                        inspectedRecords = list
+                                        inspectedSession = session
+                                    }
+                                },
+                                onRename = {
+                                    sessionToRename = session
+                                    renameText = session.title
+                                },
+                                onReplay = { onSelectSessionForReplay(session.id) },
+                                onCharts = { onSelectSessionForCharts(session) },
+                                onDelete = { sessionPendingConfirmDelete = session },
+                                onExport = { format ->
+                                    sessionForExportDialog = session
+                                    selectedExportFormat = format
+                                }
+                            )
+                        }
+
+                        item {
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Box(
+                                modifier = Modifier.fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_vut_logo),
+                                    contentDescription = "VUT Logo",
+                                    modifier = Modifier.height(28.dp).width(90.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(24.dp))
+                        }
+                    }
                 }
             }
         }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(12.dp)
+        )
+    }
+
+    sessionPendingConfirmDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { sessionPendingConfirmDelete = null },
+            title = { Text(if (isCs) "Smazat relaci?" else "Delete Session?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = if (isCs) {
+                        "Opravdu chcete odstranit relaci „${target.title}“ (${target.pointCount} záznamů)? Po potvrzení ji lze ještě 5 s vrátit."
+                    } else {
+                        "Delete session \"${target.title}\" (${target.pointCount} records)? You can undo this for 5 seconds."
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        sessionPendingConfirmDelete = null
+                        pendingDeleteSession?.takeIf { it.id != target.id }?.let { previous ->
+                            onDeleteSession(previous)
+                        }
+                        pendingDeleteSession = target
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RoseCritical)
+                ) {
+                    Text(if (isCs) "Smazat" else "Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { sessionPendingConfirmDelete = null }) {
+                    Text(if (isCs) "Zrušit" else "Cancel")
+                }
+            }
+        )
+    }
+
+    recordToDelete?.let { rec ->
+        AlertDialog(
+            onDismissRequest = { recordToDelete = null },
+            title = { Text(if (isCs) "Smazat bod záznamu?" else "Delete Recorded Point?", fontWeight = FontWeight.Bold) },
+            text = {
+                val timeStr = remember(rec.timestampMs) {
+                    SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date(rec.timestampMs))
+                }
+                Text(
+                    text = if (isCs) {
+                        "Odstranit naměřený bod z $timeStr (${String.format(Locale.US, "%.5f, %.5f", rec.latitude, rec.longitude)})?"
+                    } else {
+                        "Delete recorded point at $timeStr (${String.format(Locale.US, "%.5f, %.5f", rec.latitude, rec.longitude)})?"
+                    },
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        recordToDelete = null
+                        onDeleteRecord(rec)
+                        inspectedRecords = inspectedRecords?.filter { it.id != rec.id }
+                        inspectedSession = inspectedSession?.let {
+                            it.copy(pointCount = (it.pointCount - 1).coerceAtLeast(0))
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RoseCritical)
+                ) {
+                    Text(if (isCs) "Smazat" else "Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { recordToDelete = null }) {
+                    Text(if (isCs) "Zrušit" else "Cancel")
+                }
+            }
+        )
     }
 
     // Rename Session Dialog
@@ -242,117 +398,113 @@ fun HistoryTab(
         )
     }
 
-    // Export & Download Options Dialog
-    if (sessionForExportDialog != null) {
-        val s = sessionForExportDialog!!
-        AlertDialog(
-            onDismissRequest = { sessionForExportDialog = null },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(imageVector = Icons.Default.SaveAlt, contentDescription = null, tint = CyanTertiary)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isCs) "Export & Stažení do zařízení" else "Export & Download to Device",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            text = {
-                Column {
-                    Text(
-                        text = s.title,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextPrimaryDark
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = if (isCs) "Zvolte formát exportu:" else "Select export format:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondaryDark
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        listOf("CSV", "KML", "GPX", "GEOJSON").forEach { fmt ->
-                            val isSel = selectedExportFormat == fmt
-                            OutlinedButton(
-                                onClick = { selectedExportFormat = fmt },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (isSel) CyanTertiary.copy(alpha = 0.2f) else DarkSlate700
-                                ),
-                                border = if (isSel) ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(CyanTertiary)) else null,
-                                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = if (fmt == "GEOJSON") "JSON" else fmt,
-                                    fontSize = 10.sp,
-                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSel) CyanTertiary else TextSecondaryDark,
-                                    maxLines = 1
-                                )
-                            }
+}
+
+@Composable
+private fun ExportSessionDialog(
+    session: LogSession,
+    isCs: Boolean,
+    selectedFormat: String,
+    onSelectFormat: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onDownload: () -> Unit,
+    onShare: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(imageVector = Icons.Default.SaveAlt, contentDescription = null, tint = CyanTertiary)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (isCs) "Export & Stažení do zařízení" else "Export & Download to Device",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        text = {
+            Column {
+                Text(
+                    text = session.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimaryDark
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = if (isCs) "Zvolte formát exportu:" else "Select export format:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondaryDark
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf("CSV", "KML", "GPX", "GEOJSON").forEach { fmt ->
+                        val isSel = selectedFormat == fmt
+                        OutlinedButton(
+                            onClick = { onSelectFormat(fmt) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (isSel) CyanTertiary.copy(alpha = 0.2f) else DarkSlate700
+                            ),
+                            border = if (isSel) ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(CyanTertiary)) else null,
+                            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (fmt == "GEOJSON") "JSON" else fmt,
+                                fontSize = 10.sp,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isSel) CyanTertiary else TextSecondaryDark,
+                                maxLines = 1
+                            )
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    Button(
-                        onClick = {
-                            val fmt = selectedExportFormat
-                            sessionForExportDialog = null
-                            coroutineScope.launch {
-                                saveSessionFileToDownloads(context, s, fmt, loadRecords)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("download_to_device_button"),
-                        colors = ButtonDefaults.buttonColors(containerColor = CyanPrimary),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(imageVector = Icons.Default.Download, contentDescription = null, tint = DarkSlate900, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (isCs) "Stáhnout do zařízení (Downloads)" else "Save to Device (Downloads)",
-                            fontWeight = FontWeight.Bold,
-                            color = DarkSlate900
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    OutlinedButton(
-                        onClick = {
-                            val fmt = selectedExportFormat
-                            sessionForExportDialog = null
-                            coroutineScope.launch {
-                                exportSessionFile(context, s, fmt, loadRecords)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth().testTag("share_export_button"),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Icon(imageVector = Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (isCs) "Sdílet soubor (Share dialog)" else "Share file (System share)",
-                            color = TextPrimaryDark
-                        )
-                    }
                 }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { sessionForExportDialog = null }) {
-                    Text(if (isCs) "Zavřít" else "Close", color = TextSecondaryDark)
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Button(
+                    onClick = onDownload,
+                    modifier = Modifier.fillMaxWidth().testTag("download_to_device_button"),
+                    colors = ButtonDefaults.buttonColors(containerColor = CyanPrimary),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(imageVector = Icons.Default.Download, contentDescription = null, tint = DarkSlate900, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isCs) "Stáhnout do zařízení (Downloads)" else "Save to Device (Downloads)",
+                        fontWeight = FontWeight.Bold,
+                        color = DarkSlate900
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedButton(
+                    onClick = onShare,
+                    modifier = Modifier.fillMaxWidth().testTag("share_export_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(imageVector = Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isCs) "Sdílet soubor (Share dialog)" else "Share file (System share)",
+                        color = TextPrimaryDark
+                    )
                 }
             }
-        )
-    }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (isCs) "Zavřít" else "Close", color = TextSecondaryDark)
+            }
+        }
+    )
 }
 
 @Composable
@@ -393,8 +545,8 @@ fun SessionCard(
                         fontWeight = FontWeight.Bold,
                         color = CyanTertiary
                     )
-                    IconButton(onClick = onRename, modifier = Modifier.size(24.dp)) {
-                        Icon(imageVector = Icons.Default.Edit, contentDescription = if (isCs) "Přejmenovat" else "Rename", tint = TextSecondaryDark, modifier = Modifier.size(16.dp))
+                    IconButton(onClick = onRename, modifier = Modifier.size(44.dp)) {
+                        Icon(imageVector = Icons.Default.Edit, contentDescription = if (isCs) "Přejmenovat" else "Rename", tint = TextSecondaryDark, modifier = Modifier.size(18.dp))
                     }
                 }
                 Text(
@@ -486,8 +638,8 @@ fun SessionCard(
 
                 Spacer(modifier = Modifier.weight(1f))
 
-                IconButton(onClick = onDelete, modifier = Modifier.size(32.dp)) {
-                    Icon(imageVector = Icons.Default.Delete, contentDescription = if (isCs) "Smazat" else "Delete", tint = RoseCritical, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onDelete, modifier = Modifier.size(48.dp)) {
+                    Icon(imageVector = Icons.Default.Delete, contentDescription = if (isCs) "Smazat" else "Delete", tint = RoseCritical, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -629,7 +781,7 @@ fun SessionDetailInspector(
                         modifier = Modifier.weight(1f)
                     )
                     HistoryMetricItem(
-                        label = if (isCs) "S1 5G/4G" else "S1 5G/4G",
+                        label = "S1 5G/4G",
                         value = "${stats["pct5g1"]}%/${stats["pct4g1"]}%",
                         modifier = Modifier.weight(1f)
                     )
@@ -715,24 +867,24 @@ fun SessionDetailInspector(
                                 }
                             }
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 if (hasCoords) {
                                     IconButton(
                                         onClick = { onOpenPointOnMap(r) },
-                                        modifier = Modifier.size(26.dp)
+                                        modifier = Modifier.size(44.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.PinDrop,
                                             contentDescription = if (isCs) "Zobrazit bod na mapě" else "Show point on map",
                                             tint = CyanTertiary,
-                                            modifier = Modifier.size(17.dp)
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }
-                                IconButton(onClick = { onDeletePoint(r) }, modifier = Modifier.size(26.dp)) {
-                                    Icon(imageVector = Icons.Default.Delete, contentDescription = if (isCs) "Smazat bod" else "Delete Point", tint = RoseCritical, modifier = Modifier.size(16.dp))
+                                IconButton(onClick = { onDeletePoint(r) }, modifier = Modifier.size(44.dp)) {
+                                    Icon(imageVector = Icons.Default.Delete, contentDescription = if (isCs) "Smazat bod" else "Delete Point", tint = RoseCritical, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -851,7 +1003,7 @@ fun SessionDetailInspector(
                                     color = CyanTertiary
                                 )
                                 Text(
-                                    text = "Baterie: ${r.batteryTempC?.let { String.format(Locale.US, "%.1f °C", it) } ?: "—"}",
+                                    text = "${if (isCs) "Baterie" else "Battery"}: ${r.batteryTempC?.let { String.format(Locale.US, "%.1f °C", it) } ?: "—"}",
                                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
                                     color = TextSecondaryDark
                                 )
@@ -913,49 +1065,97 @@ private fun writeSessionStream(format: String, session: LogSession, records: Lis
     }
 }
 
+private suspend fun writePagedSessionStream(format: String, session: LogSession, telemetryDao: TelemetryDao, out: OutputStream) {
+    BufferedOutputStream(out, 32 * 1024).use { bos ->
+        when (format) {
+            "CSV" -> Exporter.writeCsvToStream(session, telemetryDao, bos)
+            "KML" -> Exporter.writeKmlToStream(session, telemetryDao, bos)
+            "GPX" -> Exporter.writeGpxToStream(session, telemetryDao, bos)
+            else -> Exporter.writeGeoJsonToStream(session, telemetryDao, bos)
+        }
+    }
+}
+
 private suspend fun exportSessionFile(
     context: Context,
+    isCs: Boolean,
     session: LogSession,
     format: String,
+    telemetryDao: TelemetryDao?,
     loadRecords: suspend (Long) -> List<TelemetryRecord>
 ) {
     withContext(Dispatchers.IO) {
-        val records = loadRecords(session.id)
-        if (records.isEmpty()) {
-            withContext(Dispatchers.Main) {
-                Toast.makeText(context, "Žádné záznamy k exportu v této relaci", Toast.LENGTH_SHORT).show()
+        try {
+            val fallbackRecords = if (telemetryDao != null) {
+                if (telemetryDao.getRecordsPage(session.id, 0L, 1).isEmpty()) emptyList() else null
+            } else {
+                loadRecords(session.id)
             }
-            return@withContext
-        }
-
-        val exportDir = File(context.cacheDir, "exports").apply { if (!exists()) mkdirs() }
-        val cleanTitle = session.title.replace("[^a-zA-Z0-9_.-]".toRegex(), "_")
-        val ext = when (format) {
-            "CSV" -> "csv"
-            "KML" -> "kml"
-            "GPX" -> "gpx"
-            else -> "geojson"
-        }
-        val file = File(exportDir, "${cleanTitle}_${session.id}.$ext")
-        FileOutputStream(file).use { fos -> writeSessionStream(format, session, records, fos) }
-
-        withContext(Dispatchers.Main) {
-            try {
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = when (format) {
-                        "CSV" -> "text/csv"
-                        "KML" -> "application/vnd.google-earth.kml+xml"
-                        "GPX" -> "application/gpx+xml"
-                        else -> "application/geo+json"
-                    }
-                    putExtra(Intent.EXTRA_STREAM, uri)
-                    putExtra(Intent.EXTRA_SUBJECT, "GNSS & Net Logger Export: ${session.title}")
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (fallbackRecords != null && fallbackRecords.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        context,
+                        if (isCs) "Žádné záznamy k exportu v této relaci" else "No records to export in this session",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "Sdílet / Uložit export"))
-            } catch (e: Exception) {
-                Toast.makeText(context, "Export uložen do: ${file.name}", Toast.LENGTH_LONG).show()
+                return@withContext
+            }
+
+            val exportDir = File(context.cacheDir, "exports").apply { if (!exists()) mkdirs() }
+            val cleanTitle = session.title.replace("[^a-zA-Z0-9_.-]".toRegex(), "_")
+            val ext = when (format) {
+                "CSV" -> "csv"
+                "KML" -> "kml"
+                "GPX" -> "gpx"
+                else -> "geojson"
+            }
+            val file = File(exportDir, "${cleanTitle}_${session.id}.$ext")
+            FileOutputStream(file).use { fos ->
+                if (telemetryDao != null) {
+                    writePagedSessionStream(format, session, telemetryDao, fos)
+                } else {
+                    writeSessionStream(format, session, fallbackRecords!!, fos)
+                }
+            }
+
+            withContext(Dispatchers.Main) {
+                try {
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = when (format) {
+                            "CSV" -> "text/csv"
+                            "KML" -> "application/vnd.google-earth.kml+xml"
+                            "GPX" -> "application/gpx+xml"
+                            else -> "application/geo+json"
+                        }
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, "GNSS & Net Logger Export: ${session.title}")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(
+                        Intent.createChooser(
+                            shareIntent,
+                            if (isCs) "Sdílet / Uložit export" else "Share / Save export"
+                        )
+                    )
+                } catch (_: Exception) {
+                    Toast.makeText(
+                        context,
+                        if (isCs) "Export uložen do: ${file.name}" else "Export saved to: ${file.name}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    context,
+                    (if (isCs) "Chyba exportu: " else "Export error: ") + (e.localizedMessage ?: "IO"),
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }
@@ -963,38 +1163,49 @@ private suspend fun exportSessionFile(
 
 private suspend fun saveSessionFileToDownloads(
     context: Context,
+    isCs: Boolean,
     session: LogSession,
     format: String,
+    telemetryDao: TelemetryDao?,
     loadRecords: suspend (Long) -> List<TelemetryRecord>
 ) {
     withContext(Dispatchers.IO) {
-        val records = loadRecords(session.id)
-        if (records.isEmpty()) {
-            withContext(Dispatchers.Main) {
-                Toast.makeText(context, "Žádné záznamy k exportu v této relaci", Toast.LENGTH_SHORT).show()
-            }
-            return@withContext
-        }
-
-        val cleanTitle = session.title.replace("[^a-zA-Z0-9_.-]".toRegex(), "_")
-        val ext = when (format) {
-            "CSV" -> "csv"
-            "KML" -> "kml"
-            "GPX" -> "gpx"
-            else -> "geojson"
-        }
-        val filename = "${cleanTitle}_${session.id}.$ext"
-        val mimeType = when (format) {
-            "CSV" -> "text/csv"
-            "KML" -> "application/vnd.google-earth.kml+xml"
-            "GPX" -> "application/gpx+xml"
-            else -> "application/geo+json"
-        }
-
-        var savedPath = ""
-        var success = false
-
+        var insertedUri: Uri? = null
         try {
+            val fallbackRecords = if (telemetryDao != null) {
+                if (telemetryDao.getRecordsPage(session.id, 0L, 1).isEmpty()) emptyList() else null
+            } else {
+                loadRecords(session.id)
+            }
+            if (fallbackRecords != null && fallbackRecords.isEmpty()) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(
+                        context,
+                        if (isCs) "Žádné záznamy k exportu v této relaci" else "No records to export in this session",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                return@withContext
+            }
+
+            val cleanTitle = session.title.replace("[^a-zA-Z0-9_.-]".toRegex(), "_")
+            val ext = when (format) {
+                "CSV" -> "csv"
+                "KML" -> "kml"
+                "GPX" -> "gpx"
+                else -> "geojson"
+            }
+            val filename = "${cleanTitle}_${session.id}.$ext"
+            val mimeType = when (format) {
+                "CSV" -> "text/csv"
+                "KML" -> "application/vnd.google-earth.kml+xml"
+                "GPX" -> "application/gpx+xml"
+                else -> "application/geo+json"
+            }
+
+            var savedPath = ""
+            var success = false
+
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 val resolver = context.contentResolver
                 val values = android.content.ContentValues().apply {
@@ -1005,12 +1216,20 @@ private suspend fun saveSessionFileToDownloads(
                 }
                 val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 if (uri != null) {
-                    resolver.openOutputStream(uri)?.use { os ->
-                        writeSessionStream(format, session, records, os)
+                    insertedUri = uri
+                    val os = resolver.openOutputStream(uri)
+                        ?: throw IOException("Unable to open MediaStore output stream")
+                    os.use { out ->
+                        if (telemetryDao != null) {
+                            writePagedSessionStream(format, session, telemetryDao, out)
+                        } else {
+                            writeSessionStream(format, session, fallbackRecords!!, out)
+                        }
                     }
                     values.clear()
                     values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
                     resolver.update(uri, values, null, null)
+                    insertedUri = null
                     success = true
                     savedPath = "Download/GNSS_Net_Logger/$filename"
                 }
@@ -1020,19 +1239,35 @@ private suspend fun saveSessionFileToDownloads(
                 val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
                 val appFolder = File(downloadsDir, "GNSS_Net_Logger").apply { if (!exists()) mkdirs() }
                 val targetFile = File(appFolder, filename)
-                FileOutputStream(targetFile).use { fos -> writeSessionStream(format, session, records, fos) }
+                FileOutputStream(targetFile).use { fos ->
+                    if (telemetryDao != null) {
+                        writePagedSessionStream(format, session, telemetryDao, fos)
+                    } else {
+                        writeSessionStream(format, session, fallbackRecords!!, fos)
+                    }
+                }
                 success = true
                 savedPath = targetFile.absolutePath
             }
-        } catch (_: Exception) {
-            success = false
-        }
 
-        withContext(Dispatchers.Main) {
-            if (success) {
-                Toast.makeText(context, "✓ Soubor stažen do: $savedPath", Toast.LENGTH_LONG).show()
-            } else {
-                Toast.makeText(context, "Nepodařilo se uložit soubor do zařízení", Toast.LENGTH_SHORT).show()
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    context,
+                    if (isCs) "✓ Soubor stažen do: $savedPath" else "✓ Saved to: $savedPath",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        } catch (e: CancellationException) {
+            insertedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            throw e
+        } catch (e: Exception) {
+            insertedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    context,
+                    (if (isCs) "Nepodařilo se uložit soubor: " else "Failed to save file: ") + (e.localizedMessage ?: "IO"),
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
     }

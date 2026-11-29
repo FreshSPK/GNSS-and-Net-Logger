@@ -3,11 +3,14 @@ package com.example.bts
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.data.db.AppDatabase
 import com.example.data.db.BtsDao
 import com.example.data.db.BtsTowerEntity
 import com.example.data.db.OperatorBtsStats
 import com.example.model.BtsMatchInfo
 import com.example.model.SimCellInfo
+import com.example.security.BtsDensityResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -17,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.cos
 
 data class BtsImportProgress(
@@ -38,7 +42,8 @@ data class BatchGeocodeSummary(
 
 class BtsRepository(
     private val context: Context,
-    private val btsDao: BtsDao
+    private val btsDao: BtsDao,
+    private val db: AppDatabase? = null
 ) {
     private val prefs = context.getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
 
@@ -48,6 +53,7 @@ class BtsRepository(
     private val _importProgress = MutableStateFlow(BtsImportProgress())
     val importProgress: StateFlow<BtsImportProgress> = _importProgress.asStateFlow()
 
+    private val isGeocodingFlag = AtomicBoolean(false)
     private val _isGeocoding = MutableStateFlow(false)
     val isGeocoding: StateFlow<Boolean> = _isGeocoding.asStateFlow()
 
@@ -61,10 +67,14 @@ class BtsRepository(
         val alreadySeeded = prefs.getBoolean("bts_samples_seeded_v15", false)
         if (alreadySeeded) return@withContext
         val existingCount = btsDao.getTotalCount()
-        if (existingCount == 0) {
-            runCatching { importBundledSamples() }
+        if (existingCount > 0) {
+            prefs.edit().putBoolean("bts_samples_seeded_v15", true).apply()
+            return@withContext
         }
-        prefs.edit().putBoolean("bts_samples_seeded_v15", true).apply()
+        val res = runCatching { importBundledSamples() }.getOrNull()
+        if (res != null && res.importedCount > 0) {
+            prefs.edit().putBoolean("bts_samples_seeded_v15", true).apply()
+        }
     }
 
     suspend fun importBundledSamples(): BtsImportResult = withContext(Dispatchers.IO) {
@@ -82,14 +92,15 @@ class BtsRepository(
                 Triple("bts_samples/o2lte_sample.csv", "23002", "O2 CZ Sample")
             )
             for ((assetPath, plmn, label) in assets) {
-                runCatching {
+                try {
                     context.assets.open(assetPath).use { stream ->
                         val res = BtsCsvImporter.importStream(
                             inputStream = stream,
                             btsDao = btsDao,
                             defaultOperatorPlmn = plmn,
                             fileNameHint = assetPath,
-                            replaceOperator = false
+                            replaceOperator = false,
+                            db = db
                         ) { proc, imp ->
                             _importProgress.value = BtsImportProgress(true, label, totalLines + proc, imported + imp)
                         }
@@ -99,6 +110,9 @@ class BtsRepository(
                         skipped += res.skippedCount
                         ops.addAll(res.operatorsFound)
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
                 }
             }
             btsDao.propagateKnownSiteCoordinates()
@@ -120,7 +134,9 @@ class BtsRepository(
     suspend fun importFromUri(
         uri: Uri,
         operatorPlmnOverride: String? = null,
-        replaceOperator: Boolean = false
+        replaceOperator: Boolean = false,
+        clearedOperators: MutableSet<String> = mutableSetOf(),
+        nrGnbIdLenByPlmn: Map<String, Int> = emptyMap()
     ): BtsImportResult = withContext(Dispatchers.IO) {
         val displayName = resolveDisplayName(uri) ?: "bts_import.csv"
         val resolvedPlmn = operatorPlmnOverride ?: BtsGeoUtils.inferOperatorFromFilename(displayName)
@@ -134,7 +150,10 @@ class BtsRepository(
                     btsDao = btsDao,
                     defaultOperatorPlmn = resolvedPlmn,
                     fileNameHint = displayName,
-                    replaceOperator = replaceOperator
+                    replaceOperator = replaceOperator,
+                    db = db,
+                    clearedOperators = clearedOperators,
+                    nrGnbIdLenByPlmn = nrGnbIdLenByPlmn
                 ) { processed, imported ->
                     _importProgress.value = BtsImportProgress(
                         isImporting = true,
@@ -152,12 +171,66 @@ class BtsRepository(
         }
     }
 
+    suspend fun getDenseCellAndTacStatus(
+        plmnRaw: String,
+        tacRaw: String,
+        ciRaw: String,
+        hasMatch: Boolean,
+        lat: Double,
+        lon: Double
+    ): BtsDensityResult = withContext(Dispatchers.IO) {
+        val plmn = BtsGeoUtils.normalizeCzechOperatorPlmn(plmnRaw) ?: return@withContext BtsDensityResult()
+        if (!BtsGeoUtils.isValidCzechCoord(lat, lon)) return@withContext BtsDensityResult()
+        val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.2)
+        val dLat2 = 2.0 / 111.32
+        val dLon2 = 2.0 / (111.32 * cosLat)
+        val dense2km = btsDao.countDensePlmnCellsInBbox(
+            plmn = plmn,
+            minLat = lat - dLat2,
+            maxLat = lat + dLat2,
+            minLon = lon - dLon2,
+            maxLon = lon + dLon2
+        )
+        val unknownInDenseDb = !hasMatch && ciRaw.isNotBlank() && dense2km >= 3
+
+        val tac = tacRaw.toIntOrNull() ?: 0
+        var tacNotInDbNear5km = false
+        if (tac > 0) {
+            val dLat5 = 5.0 / 111.32
+            val dLon5 = 5.0 / (111.32 * cosLat)
+            val dense5km = btsDao.countDensePlmnCellsInBbox(
+                plmn = plmn,
+                minLat = lat - dLat5,
+                maxLat = lat + dLat5,
+                minLon = lon - dLon5,
+                maxLon = lon + dLon5
+            )
+            if (dense5km >= 3) {
+                val tacCount5km = btsDao.countTacInBbox(
+                    plmn = plmn,
+                    tac = tac,
+                    minLat = lat - dLat5,
+                    maxLat = lat + dLat5,
+                    minLon = lon - dLon5,
+                    maxLon = lon + dLon5
+                )
+                tacNotInDbNear5km = tacCount5km == 0
+            }
+        }
+        BtsDensityResult(
+            unknownInDenseDb = unknownInDenseDb,
+            denseCellCount2km = dense2km,
+            tacNotInDbNear5km = tacNotInDbNear5km
+        )
+    }
+
     suspend fun matchSimCell(
         sim: SimCellInfo,
         ueLat: Double,
         ueLon: Double,
         hasGnssFix: Boolean,
-        isDemoMode: Boolean
+        isDemoMode: Boolean,
+        nrGnbIdLenByPlmn: Map<String, Int> = emptyMap()
     ): BtsMatchInfo? = withContext(Dispatchers.IO) {
         if (!sim.isServing || sim.networkGen == "Searching") return@withContext null
 
@@ -170,6 +243,7 @@ class BtsRepository(
         var matchType = "CI"
         var isMocn = false
 
+        val isLte = sim.networkGen.contains("LTE", ignoreCase = true) || sim.networkGen == "5G NSA"
         if (ciLong != null) {
             matched = btsDao.findByPlmnAndCellId(plmn, ciLong)
             if (matched == null) {
@@ -182,8 +256,8 @@ class BtsRepository(
                     }
                 }
             }
-            // Fallback: match co-located eNodeB/gNodeB tower (supports CellMapper eNB exports & new sectors on known masts)
-            if (matched == null && ciLong > 256L) {
+            // Fallback: match co-located eNodeB tower (LTE only; supports CellMapper eNB exports & new sectors)
+            if (matched == null && isLte && ciLong > 256L) {
                 val enb = ciLong ushr 8
                 val sameOpSiblings = btsDao.findCoLocatedByEnodeb(plmn, enb)
                 if (sameOpSiblings.isNotEmpty()) {
@@ -203,7 +277,7 @@ class BtsRepository(
                     }
                 }
             }
-        } else if (sim.pci > 0) {
+        } else if (sim.pci >= 0) {
             val tacInt = sim.tac.toIntOrNull()?.takeIf { it > 0 }
             if (tacInt != null) {
                 val candidates = btsDao.findByPlmnPciTac(plmn, sim.pci, tacInt)
@@ -267,16 +341,27 @@ class BtsRepository(
         val fsplDb = BtsGeoUtils.calculateFsplDb(freqMhz, distanceMeters)
 
         val isExactSectorMatch = matchType == "CI" || matchType == "MOCN" || matchType == "PCI+TAC"
-        val pciMismatch = isExactSectorMatch && sim.pci > 0 && tower.pci > 0 && sim.pci != tower.pci
+        val pciMismatch = isExactSectorMatch && sim.pci >= 0 && tower.pci >= 0 && sim.pci != tower.pci
         val simTacInt = sim.tac.toIntOrNull()
         val tacMismatch = simTacInt != null && simTacInt > 0 && tower.tac > 0 && simTacInt != tower.tac
+        val fallbackSector = if (ciLong != null) {
+            when {
+                sim.networkGen.contains("5G SA", ignoreCase = true) -> {
+                    val gnbLen = (nrGnbIdLenByPlmn[plmn] ?: 24).coerceIn(22, 32)
+                    val sectorBits = 36 - gnbLen
+                    (ciLong and ((1L shl sectorBits) - 1L)).toInt()
+                }
+                isLte -> (ciLong and 0xFF).toInt()
+                else -> 0
+            }
+        } else tower.sectorId
 
         BtsMatchInfo(
             operatorPlmn = tower.operatorPlmn,
             operatorName = BtsGeoUtils.operatorDisplayName(tower.operatorPlmn),
             cellId = if (isExactSectorMatch) tower.cellId else (ciLong ?: tower.cellId),
             enodebId = tower.enodebId,
-            sectorId = if (isExactSectorMatch || ciLong == null) tower.sectorId else (ciLong and 0xFF).toInt(),
+            sectorId = if (isExactSectorMatch || ciLong == null) tower.sectorId else fallbackSector,
             dbPci = if (isExactSectorMatch) tower.pci else -1,
             dbTac = tower.tac,
             dbBand = tower.band,
@@ -303,7 +388,10 @@ class BtsRepository(
     /**
      * Resolves an unmapped serving cell via BeaconDB Wireless Geolocate API and caches it in Room DB.
      */
-    suspend fun resolveUnknownCellViaBeaconDb(sim: SimCellInfo): BtsGeocodeResult? = withContext(Dispatchers.IO) {
+    suspend fun resolveUnknownCellViaBeaconDb(
+        sim: SimCellInfo,
+        nrGnbIdLenByPlmn: Map<String, Int> = emptyMap()
+    ): BtsGeocodeResult? = withContext(Dispatchers.IO) {
         if (!sim.isServing || sim.networkGen == "Searching") return@withContext null
         val plmn = BtsGeoUtils.normalizeCzechOperatorPlmn(sim.plmn)
             ?: BtsGeoUtils.normalizeCzechOperatorPlmn(sim.operatorAlpha)
@@ -317,11 +405,22 @@ class BtsRepository(
 
         val tac = sim.tac.toIntOrNull() ?: 0
         val res = BtsGeocoder.tryBeaconDbGeolocate(plmn, cellId, tac, sim.band) ?: return@withContext null
+        val isNr = sim.networkGen.contains("5G SA", ignoreCase = true)
+        val isLte = sim.networkGen.contains("LTE", ignoreCase = true) || sim.networkGen == "5G NSA"
+        val (enb, sector) = when {
+            isNr -> {
+                val gnbLen = (nrGnbIdLenByPlmn[plmn] ?: 24).coerceIn(22, 32)
+                val sectorBits = 36 - gnbLen
+                (cellId ushr sectorBits) to (cellId and ((1L shl sectorBits) - 1L)).toInt()
+            }
+            isLte -> (if (cellId > 256L) cellId ushr 8 else 0L) to (cellId and 0xFF).toInt()
+            else -> 0L to 0
+        }
         val entity = BtsTowerEntity(
             operatorPlmn = plmn,
             cellId = cellId,
-            enodebId = if (cellId > 256L) cellId ushr 8 else 0L,
-            sectorId = (cellId and 0xFF).toInt(),
+            enodebId = enb,
+            sectorId = sector,
             pci = sim.pci,
             tac = tac,
             band = sim.band,
@@ -416,7 +515,7 @@ class BtsRepository(
         includeCoarseUpgrade: Boolean = false,
         searchCenterHint: Pair<Double, Double>? = null
     ): BatchGeocodeSummary = withContext(Dispatchers.IO) {
-        if (_isGeocoding.value) return@withContext BatchGeocodeSummary()
+        if (!isGeocodingFlag.compareAndSet(false, true)) return@withContext BatchGeocodeSummary()
         _isGeocoding.value = true
         var resolved = 0
         var propagatedCount = 0
@@ -533,6 +632,7 @@ class BtsRepository(
             )
         } finally {
             _isGeocoding.value = false
+            isGeocodingFlag.set(false)
             _geocodeProgress.value = 0 to 0
         }
     }
@@ -548,62 +648,18 @@ class BtsRepository(
         applyToEntireSite: Boolean = true,
         shareWithMocnPartner: Boolean = false
     ) = withContext(Dispatchers.IO) {
-        val incomingPrio = BtsGeoUtils.coordSourcePriority(source)
-        val isManual = source.equals("MANUAL", ignoreCase = true)
-
-        fun shouldUpgradeRow(row: BtsTowerEntity): Boolean {
-            if (isManual) return true
-            if (!BtsGeoUtils.isValidCzechCoord(row.latitude, row.longitude)) return true
-            val isLegacyUnstreetedRuian = row.coordSource.equals("RUIAN", ignoreCase = true) &&
-                !BtsGeoUtils.hasStreetOrNumberHint(row.locationName)
-            if (isLegacyUnstreetedRuian && source in setOf("OSM_MAST", "BEACONDB")) return true
-            return incomingPrio >= BtsGeoUtils.coordSourcePriority(row.coordSource)
-        }
-
-        val currentTower = btsDao.findByPlmnAndCellId(plmn, cellId)
-        if (currentTower == null || shouldUpgradeRow(currentTower)) {
-            btsDao.updateTowerCoordinates(plmn, cellId, lat, lon, source)
-        }
-
-        if (applyToEntireSite) {
-            if (isManual) {
-                if (enodebId > 0L) {
-                    btsDao.updateSiteCoordinatesByEnodeb(plmn, enodebId, lat, lon, source)
-                }
-                if (locationName.isNotBlank()) {
-                    btsDao.updateSiteCoordinatesByLocation(plmn, locationName, lat, lon, source)
-                }
-            } else {
-                if (enodebId > 0L) {
-                    val siblings = btsDao.findCoLocatedByEnodeb(plmn, enodebId)
-                    for (sib in siblings) {
-                        if (shouldUpgradeRow(sib)) {
-                            btsDao.updateTowerCoordinates(plmn, sib.cellId, lat, lon, source)
-                        }
-                    }
-                }
-                if (locationName.isNotBlank()) {
-                    val sameLoc = btsDao.findCoLocatedByLocation(plmn, locationName)
-                    for (sib in sameLoc) {
-                        if (shouldUpgradeRow(sib)) {
-                            btsDao.updateTowerCoordinates(plmn, sib.cellId, lat, lon, source)
-                        }
-                    }
-                }
-            }
-        }
-
-        if (shareWithMocnPartner) {
-            val partner = BtsGeoUtils.mocnPartnerPlmn(plmn)
-            if (partner != null) {
-                if (enodebId > 0L) {
-                    btsDao.updateSiteCoordinatesByEnodeb(partner, enodebId, lat, lon, source)
-                }
-                if (locationName.isNotBlank()) {
-                    btsDao.updateSiteCoordinatesByLocation(partner, locationName, lat, lon, source)
-                }
-            }
-        }
+        val partner = if (shareWithMocnPartner) BtsGeoUtils.mocnPartnerPlmn(plmn) else null
+        btsDao.saveSiteCoordinates(
+            plmn = plmn,
+            cellId = cellId,
+            enodebId = enodebId,
+            locationName = locationName,
+            lat = lat,
+            lon = lon,
+            source = source,
+            applyToEntireSite = applyToEntireSite,
+            mocnPartnerPlmn = partner
+        )
     }
 
     suspend fun findNearbyTowers(
