@@ -76,10 +76,6 @@ import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
-import org.osmdroid.views.overlay.simplefastpoint.LabelledGeoPoint
-import org.osmdroid.views.overlay.simplefastpoint.SimpleFastPointOverlay
-import org.osmdroid.views.overlay.simplefastpoint.SimpleFastPointOverlayOptions
-import org.osmdroid.views.overlay.simplefastpoint.SimplePointTheme
 import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -646,6 +642,20 @@ fun MapTab(
                 it.value.latitude != 0.0 || it.value.longitude != 0.0
             }
             if (validIndexedRecords.size >= 2) {
+                val selectNearestRecord: (GeoPoint) -> Boolean = { tapPos ->
+                    val nearest = validIndexedRecords.minByOrNull { (_, rec) ->
+                        val dLat = rec.latitude - tapPos.latitude
+                        val dLon = rec.longitude - tapPos.longitude
+                        dLat * dLat + dLon * dLon
+                    }?.value
+                    if (nearest != null) {
+                        selectedBtsSite = null
+                        selectedReplayPoint = nearest
+                        true
+                    } else {
+                        false
+                    }
+                }
                 var curPoints = mutableListOf<GeoPoint>()
                 var curColor = 0
 
@@ -670,10 +680,13 @@ fun MapTab(
                     } else if (segColor == curColor) {
                         curPoints.add(GeoPoint(nextR.latitude, nextR.longitude))
                     } else {
-                        val poly = Polyline().apply {
+                        val poly = Polyline(mv).apply {
                             outlinePaint.strokeWidth = 10f
                             outlinePaint.color = curColor
+                            outlinePaint.strokeCap = Paint.Cap.ROUND
+                            outlinePaint.strokeJoin = Paint.Join.ROUND
                             setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
+                            setOnClickListener { _, _, eventPos -> selectNearestRecord(eventPos) }
                         }
                         routeFolder.add(poly)
 
@@ -683,37 +696,16 @@ fun MapTab(
                 }
 
                 if (curPoints.isNotEmpty()) {
-                    val poly = Polyline().apply {
+                    val poly = Polyline(mv).apply {
                         outlinePaint.strokeWidth = 10f
                         outlinePaint.color = curColor
+                        outlinePaint.strokeCap = Paint.Cap.ROUND
+                        outlinePaint.strokeJoin = Paint.Join.ROUND
                         setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
+                        setOnClickListener { _, _, eventPos -> selectNearestRecord(eventPos) }
                     }
                     routeFolder.add(poly)
                 }
-            }
-
-            // Render all replay points cleanly with one SimpleFastPointOverlay (O(1) overlay count)
-            if (validIndexedRecords.isNotEmpty()) {
-                val fastPts = validIndexedRecords.map { (origIdx, r) ->
-                    LabelledGeoPoint(r.latitude, r.longitude, "#${origIdx + 1}")
-                }
-                val pointPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.FILL
-                    color = Color(0xCC38BDF8).toArgb()
-                }
-                val fastOpt = SimpleFastPointOverlayOptions.getDefaultStyle()
-                    .setAlgorithm(SimpleFastPointOverlayOptions.RenderingAlgorithm.MAXIMUM_OPTIMIZATION)
-                    .setRadius(5f)
-                    .setIsClickable(true)
-                    .setPointStyle(pointPaint)
-                val fastOverlay = SimpleFastPointOverlay(SimplePointTheme(fastPts, false), fastOpt)
-                fastOverlay.setOnClickListener { _, pointIdx ->
-                    validIndexedRecords.getOrNull(pointIdx)?.let { (_, rec) ->
-                        selectedBtsSite = null
-                        selectedReplayPoint = rec
-                    }
-                }
-                routeFolder.add(fastOverlay)
             }
 
             // Start, End, F12 Typed Waypoint, and Focused Point markers using pre-indexed positions (O(N))
@@ -819,9 +811,11 @@ fun MapTab(
                     } else if (segColor == curColor) {
                         curPoints.add(GeoPoint(nextP.latitude, nextP.longitude))
                     } else {
-                        val poly = Polyline().apply {
+                        val poly = Polyline(mv).apply {
                             outlinePaint.strokeWidth = 9f
                             outlinePaint.color = curColor
+                            outlinePaint.strokeCap = Paint.Cap.ROUND
+                            outlinePaint.strokeJoin = Paint.Join.ROUND
                             setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
                         }
                         routeFolder.add(poly)
@@ -832,9 +826,11 @@ fun MapTab(
                 }
 
                 if (curPoints.isNotEmpty()) {
-                    val poly = Polyline().apply {
+                    val poly = Polyline(mv).apply {
                         outlinePaint.strokeWidth = 9f
                         outlinePaint.color = curColor
+                        outlinePaint.strokeCap = Paint.Cap.ROUND
+                        outlinePaint.strokeJoin = Paint.Join.ROUND
                         setPoints(douglasPeuckerGeoPoints(curPoints, dpToleranceDeg))
                     }
                     routeFolder.add(poly)

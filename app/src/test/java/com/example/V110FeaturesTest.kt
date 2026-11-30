@@ -440,4 +440,13 @@ class V110FeaturesTest {
         composeTestRule.onNodeWithTag("settings_db_encryption_switch").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("settings_biometric_lock_switch").performScrollTo().assertIsDisplayed()
     }
+
+    // Regression test: MainActivity extends FragmentActivity and launches ActivityResultContracts permissionLauncher
+    @Test
+    fun testMainActivityStartupPermissionLauncherDoesNotCrash() {
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java)
+        val activity = controller.setup().get()
+        assertNotNull(activity)
+        controller.pause().stop().destroy()
+    }
 }

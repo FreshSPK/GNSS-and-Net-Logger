@@ -87,6 +87,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.osmdroid.android)
   implementation(libs.androidx.biometric)
+  implementation(libs.androidx.fragment.ktx)
   implementation(libs.sqlcipher.android)
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
