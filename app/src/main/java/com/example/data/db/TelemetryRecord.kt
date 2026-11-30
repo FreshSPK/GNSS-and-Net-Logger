@@ -135,5 +135,9 @@ data class TelemetryRecord(
     val sim1TaVsBtsDeltaM: Double? = null,
     val sim1RsrpResidualDb: Int? = null,
     val sim1RssiRsrpGapDb: Int? = null,
-    val securityAlertsSummary: String = ""
+    val securityAlertsSummary: String = "",
+
+    // v1.10 Forensics & Auto-Waypoints (F2, F12)
+    val securityInputsJson: String = "",
+    val waypointType: String = ""
 )

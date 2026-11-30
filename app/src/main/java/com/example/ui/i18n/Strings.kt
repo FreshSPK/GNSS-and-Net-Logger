@@ -83,6 +83,22 @@ object Strings {
             "author_github" -> "https://github.com/FreshSPK/GNSS-and-Net-Logger"
             "author_contact" -> "kufa@vut.cz"
             "language_switch" -> if (isCs) "Jazyk rozhraní" else "App Language"
+
+            // v1.10 Additions
+            "env_profile" -> if (isCs) "Prostředí detekce" else "Detection Environment"
+            "alerts_hysteresis" -> if (isCs) "Hystereze alarmu (s)" else "Alert Hysteresis (s)"
+            "alert_sound_mode" -> if (isCs) "Režim upozornění" else "Alert Mode"
+            "external_gnss" -> if (isCs) "Externí BT GNSS" else "External BT GNSS"
+            "coverage_grid" -> if (isCs) "Mapa pokrytí (50m)" else "Coverage Grid (50m)"
+            "session_analytics" -> if (isCs) "Analytika relace" else "Session Analytics"
+            "compare_mode" -> if (isCs) "Porovnání" else "Compare"
+            "replay_player" -> if (isCs) "Přehrávač relace" else "Session Replay"
+            "raw_gnss_rinex" -> if (isCs) "Surová GNSS / RINEX 3" else "Raw GNSS / RINEX 3"
+            "offline_maps" -> if (isCs) "Offline mapové dlaždice" else "Offline Map Tiles"
+            "backup_restore" -> if (isCs) "Záloha & Obnova ZIP" else "Backup & Restore ZIP"
+            "local_encryption" -> if (isCs) "Šifrování databáze (SQLCipher)" else "Database Encryption (SQLCipher)"
+            "biometric_lock" -> if (isCs) "Biometrický zámek" else "Biometric Lock"
+            "voice_alerts" -> if (isCs) "Hlasová hlášení (TTS)" else "Voice Alerts (TTS)"
             else -> key
         }
     }

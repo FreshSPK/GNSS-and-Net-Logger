@@ -57,7 +57,25 @@ data class SecurityContextSnapshot(
     val sim2UnknownInDenseDb: Boolean = false,
     val sim1TacNotInDbNear5km: Boolean = false,
     val sim2TacNotInDbNear5km: Boolean = false,
-    val dnsChangedWithinPlmn: Boolean = false
+    val dnsChangedWithinPlmn: Boolean = false,
+    // v1.10 additions (F1, F4, F6)
+    val externalGnssDistM: Double? = null,
+    val externalGnssTimeDiffMs: Long? = null,
+    val externalGnssMismatchSustained3Epochs: Boolean = true,
+    val sim1LearnedUnknown: Boolean = false,
+    val sim1LearnedConflict: Boolean = false,
+    val sim2LearnedUnknown: Boolean = false,
+    val sim2LearnedConflict: Boolean = false,
+    val btsSitesWithin2km: Int = 0
+)
+
+private data class ProfileThresholds(
+    val taThreshMult: Double,
+    val cn0JumpDelta: Float,
+    val nmeaThreshMult: Double,
+    val imuStatSecMin: Int,
+    val fsplMarginDb: Double,
+    val disableImuKinematics: Boolean
 )
 
 private data class SimulatedScenarioInput(
@@ -81,12 +99,71 @@ object SecurityAnalyzer {
         return (-72.0 - pathLossOffset - freqPenaltyDb).toInt().coerceIn(-140, -45)
     }
 
+    fun resolveProfile(
+        configured: EnvironmentProfile,
+        speedKmh: Float,
+        uniqueSatCount: Int,
+        btsSitesWithin2km: Int
+    ): EnvironmentProfile {
+        if (configured != EnvironmentProfile.AUTO) return configured
+        return when {
+            speedKmh > 90f -> EnvironmentProfile.HIGHWAY
+            speedKmh >= 7f -> if (btsSitesWithin2km in 1..4) EnvironmentProfile.RURAL else EnvironmentProfile.CITY
+            else -> if (uniqueSatCount in 1 until 8) EnvironmentProfile.INDOOR else EnvironmentProfile.CITY
+        }
+    }
+
+    private fun thresholdsFor(profile: EnvironmentProfile): ProfileThresholds = when (profile) {
+        EnvironmentProfile.CITY, EnvironmentProfile.AUTO -> ProfileThresholds(
+            taThreshMult = 1.0,
+            cn0JumpDelta = 9.0f,
+            nmeaThreshMult = 1.0,
+            imuStatSecMin = 10,
+            fsplMarginDb = 10.0,
+            disableImuKinematics = false
+        )
+        EnvironmentProfile.RURAL -> ProfileThresholds(
+            taThreshMult = 1.4,
+            cn0JumpDelta = 9.0f,
+            nmeaThreshMult = 1.1,
+            imuStatSecMin = 10,
+            fsplMarginDb = 12.0,
+            disableImuKinematics = false
+        )
+        EnvironmentProfile.HIGHWAY -> ProfileThresholds(
+            taThreshMult = 1.6,
+            cn0JumpDelta = 11.0f,
+            nmeaThreshMult = 1.5,
+            imuStatSecMin = 12,
+            fsplMarginDb = 14.0,
+            disableImuKinematics = false
+        )
+        EnvironmentProfile.TRAIN -> ProfileThresholds(
+            taThreshMult = 1.8,
+            cn0JumpDelta = 12.0f,
+            nmeaThreshMult = 1.8,
+            imuStatSecMin = 999,
+            fsplMarginDb = 16.0,
+            disableImuKinematics = true
+        )
+        EnvironmentProfile.INDOOR -> ProfileThresholds(
+            taThreshMult = 1.2,
+            cn0JumpDelta = 10.0f,
+            nmeaThreshMult = 1.6,
+            imuStatSecMin = 10,
+            fsplMarginDb = 10.0,
+            disableImuKinematics = false
+        )
+    }
+
     fun evaluate(
         gnssInput: GnssState,
         cellularInput: CellularState,
         timeDiagInput: TimeSyncDiagnostics,
         ctx: SecurityContextSnapshot,
-        simulatedAttack: SimulatedAttackType = SimulatedAttackType.NONE
+        simulatedAttack: SimulatedAttackType = SimulatedAttackType.NONE,
+        environmentProfile: EnvironmentProfile = EnvironmentProfile.AUTO,
+        disabledCheckIds: Set<String> = emptySet()
     ): SecurityAnalysisState {
         // Apply optional Demo Attack Simulator transformations on copies
         val (gnss, cellular, timeDiag, ctx) = applySimulatedAttackIfActive(
@@ -99,6 +176,13 @@ object SecurityAnalyzer {
         // 1. GNSS ANTI-SPOOFING & JAMMING ANALYSIS
         // =====================================================================
         val uniqueSats = com.example.telemetry.GnssTelemetryEngine.deduplicateSatellites(gnss.satellites)
+        val resolvedProfile = resolveProfile(
+            configured = environmentProfile,
+            speedKmh = gnss.speedKmh,
+            uniqueSatCount = uniqueSats.size,
+            btsSitesWithin2km = ctx.btsSitesWithin2km
+        )
+        val profThresh = thresholdsFor(resolvedProfile)
         val satCn0s = uniqueSats.map { it.cn0DbHz }.filter { it > 0f }
         val avgCn0 = if (satCn0s.isNotEmpty()) satCn0s.average().toFloat() else null
         val cn0StdDev = if (satCn0s.size >= 4) {
@@ -304,8 +388,9 @@ object SecurityAnalyzer {
         )
 
         // 1F. IMU Kinematics & Barometer vs GNSS
-        val gnssVsImuMismatch = ctx.isImuStationaryNow &&
-            ctx.imuStationarySeconds >= 10 &&
+        val gnssVsImuMismatch = !profThresh.disableImuKinematics &&
+            ctx.isImuStationaryNow &&
+            ctx.imuStationarySeconds >= profThresh.imuStatSecMin &&
             gnss.hasFix &&
             gnss.speedKmh > 20f &&
             (ctx.gnssSpeedDeltaWindowMps ?: 0f) > 2f
@@ -318,6 +403,7 @@ object SecurityAnalyzer {
             dopplerSeverity != ThreatSeverity.OK ||
             l1OnlySuspicion
         val kinematicSeverity = when {
+            profThresh.disableImuKinematics -> ThreatSeverity.NOT_EVALUATED
             !gnss.hasFix -> ThreatSeverity.NOT_EVALUATED
             (gnssVsImuMismatch && (preliminaryOtherGnssAnomaly || gnss.jumpsLast120s >= 2)) ||
                 gnss.jumpsLast120s >= 2 -> ThreatSeverity.CRITICAL
@@ -332,6 +418,7 @@ object SecurityAnalyzer {
                 titleCs = "Fúze senzorů: GNSS vs. IMU & Barometr",
                 titleEn = "Sensor Fusion: GNSS vs. IMU & Barometer",
                 summaryCs = when {
+                    profThresh.disableImuKinematics -> "Profil VLAK: IMU kinematika potlačena kvůli hladké jízdě po kolejích."
                     kinematicSeverity == ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — čekání na platný GNSS fix."
                     gnssVsImuMismatch -> "GNSS hlásí rychlost ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h (Δv=${String.format(Locale.US, "%.1f", ctx.gnssSpeedDeltaWindowMps ?: 0f)} m/s), ale IMU potvrzuje klid (${ctx.imuStationarySeconds} s)!"
                     gnss.jumpsLast120s >= 2 -> "Detekovány ${gnss.jumpsLast120s} skoky polohy za posledních 120 s (> 65 m/s) – silný multipath nebo spoofer."
@@ -340,6 +427,7 @@ object SecurityAnalyzer {
                     else -> "Kinematika GNSS odpovídá datům z akcelerometru, gyroskopu i barometru."
                 },
                 summaryEn = when {
+                    profThresh.disableImuKinematics -> "TRAIN profile: IMU kinematics suppressed for rail transit."
                     kinematicSeverity == ThreatSeverity.NOT_EVALUATED -> "Not evaluated — awaiting valid GNSS fix."
                     gnssVsImuMismatch -> "GNSS reports ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h (Δv=${String.format(Locale.US, "%.1f", ctx.gnssSpeedDeltaWindowMps ?: 0f)} m/s) while IMU confirms stationary (${ctx.imuStationarySeconds}s)!"
                     gnss.jumpsLast120s >= 2 -> "Detected ${gnss.jumpsLast120s} abrupt coordinate jumps within 120s (> 65 m/s)."
@@ -347,9 +435,9 @@ object SecurityAnalyzer {
                     baroJump != null && baroJump > 40f -> "GNSS altitude shifted by ${String.format(Locale.US, "%.0f", baroJump)} m with no corresponding barometric pressure change."
                     else -> "GNSS motion aligns consistently with IMU and barometer sensors."
                 },
-                measuredValue = if (gnss.hasFix) {
+                measuredValue = if (kinematicSeverity == ThreatSeverity.NOT_EVALUATED) "—" else {
                     "GNSS ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h • Skoky 120s: ${gnss.jumpsLast120s} (celkem ${gnss.jumpEventsCount})"
-                } else "—",
+                },
                 expectedRange = "Shoda s IMU (Δh < 40 m)",
                 scoreImpact = when (kinematicSeverity) {
                     ThreatSeverity.CRITICAL -> 65
@@ -447,7 +535,7 @@ object SecurityAnalyzer {
 
         // 1I. Raw NMEA vs Android Location Coordinate Consistency (S8)
         val nmeaDistM = gnss.nmeaVsLocationDistM
-        val nmeaThreshM = max(35.0, 3.0 * gnss.horizontalAccuracyM.toDouble())
+        val nmeaThreshM = max(35.0, 3.0 * gnss.horizontalAccuracyM.toDouble()) * profThresh.nmeaThreshMult
         val nmeaOverLimit = gnss.hasFix && nmeaDistM != null && nmeaDistM > nmeaThreshM
         val nmeaMismatch = nmeaOverLimit && (ctx.nmeaMismatchConsecutiveEpochs ?: 3) >= 3
         val nmeaSeverity = when {
@@ -491,7 +579,7 @@ object SecurityAnalyzer {
             gnss.adrValidCount == 0 &&
             ctx.adrMissingSustained15s
         val oppDoppler = ctx.dopplerElevationMismatchCount >= 3
-        val takeoverJump = ctx.cn0TakeoverJumpDb != null && ctx.cn0TakeoverJumpDb >= 9.0f
+        val takeoverJump = ctx.cn0TakeoverJumpDb != null && ctx.cn0TakeoverJumpDb >= profThresh.cn0JumpDelta
         val frozenSky = ctx.frozenConstellationDetected
         val frozenAcc = ctx.frozenAccuracyWithHighHdop
         val rawAdrDopplerAvailable = gnss.hasGnssClockData || gnss.hasEverSeenValidAdr ||
@@ -597,31 +685,85 @@ object SecurityAnalyzer {
         )
 
         // 1L. Walking Step Cadence vs GNSS Speed
-        val walkingHighSpeed = ctx.isWalkingDetected && gnss.hasFix && gnss.speedKmh > 35f
-        val walkingZeroSpeed = ctx.isWalkingDetected && ctx.stepsLast6s >= 8 && gnss.hasFix && gnss.speedKmh < 0.5f && gnss.horizontalAccuracyM < 8f
+        val walkingHighSpeed = !profThresh.disableImuKinematics && ctx.isWalkingDetected && gnss.hasFix && gnss.speedKmh > 35f
+        val walkingZeroSpeed = !profThresh.disableImuKinematics && ctx.isWalkingDetected && ctx.stepsLast6s >= 8 && gnss.hasFix && gnss.speedKmh < 0.5f && gnss.horizontalAccuracyM < 8f
         val walkingMismatch = walkingHighSpeed || walkingZeroSpeed
+        val walkingSeverity = when {
+            profThresh.disableImuKinematics -> ThreatSeverity.NOT_EVALUATED
+            walkingMismatch -> ThreatSeverity.WARNING
+            else -> ThreatSeverity.OK
+        }
         checks.add(
             SecurityCheckResult(
                 id = "imu_step_speed",
                 category = ThreatCategory.GNSS_SPOOFING,
-                severity = if (walkingMismatch) ThreatSeverity.WARNING else ThreatSeverity.OK,
+                severity = walkingSeverity,
                 titleCs = "Fúze kroků (Krokoměr) vs. rychlost GNSS",
                 titleEn = "Walking Cadence vs. GNSS Speed Fusion",
                 summaryCs = when {
+                    profThresh.disableImuKinematics -> "Profil VLAK: Detekce kroků potlačena při železničním cestování."
                     walkingHighSpeed -> "Akcelerometr detekuje chůzi (${ctx.stepsLast6s} kroků/6 s), ale GNSS hlásí rychlost ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h!"
                     walkingZeroSpeed -> "Senzory detekují chůzi (${ctx.stepsLast6s} kroků/6 s), ale poloha GNSS je zmrazená na ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h."
                     ctx.isWalkingDetected -> "Detekovaná chůze (${ctx.stepsLast6s} kroků/6 s) odpovídá rychlosti GNSS (${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h)."
                     else -> "Kadence chůze v normě (bez rozporu s rychlostí GNSS)."
                 },
                 summaryEn = when {
+                    profThresh.disableImuKinematics -> "TRAIN profile: Step cadence check suppressed during train transit."
                     walkingHighSpeed -> "Pedometer detects walking (${ctx.stepsLast6s} steps/6s), yet GNSS reports ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h!"
                     walkingZeroSpeed -> "Walking detected (${ctx.stepsLast6s} steps/6s), yet GNSS coordinates stay frozen at ${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h."
                     ctx.isWalkingDetected -> "Detected walking (${ctx.stepsLast6s} steps/6s) matches GNSS speed (${String.format(Locale.US, "%.1f", gnss.speedKmh)} km/h)."
                     else -> "Step cadence consistent with GNSS velocity."
                 },
-                measuredValue = "Kroky/6s: ${ctx.stepsLast6s} • GNSS: ${String.format(Locale.US, "%.1f km/h", gnss.speedKmh)}",
+                measuredValue = if (profThresh.disableImuKinematics) "—" else "Kroky/6s: ${ctx.stepsLast6s} • GNSS: ${String.format(Locale.US, "%.1f km/h", gnss.speedKmh)}",
                 expectedRange = "Chůze ↔ 1–12 km/h",
                 scoreImpact = if (walkingMismatch) 35 else 0
+            )
+        )
+
+        // 1M. External Bluetooth SPP GNSS Receiver Cross-Check (F6)
+        val extDist = ctx.externalGnssDistM
+        val extTimeDiff = ctx.externalGnssTimeDiffMs
+        val extDistThresh = max(30.0, 3.0 * gnss.horizontalAccuracyM.toDouble())
+        val extPosExceeds = gnss.hasFix && extDist != null && extDist > extDistThresh
+        val extTimeSkew = extTimeDiff != null && abs(extTimeDiff) > 1000L
+        val extSeverity = when {
+            extDist == null && extTimeDiff == null -> ThreatSeverity.NOT_EVALUATED
+            extPosExceeds && ctx.externalGnssMismatchSustained3Epochs -> ThreatSeverity.CRITICAL
+            extTimeSkew -> ThreatSeverity.WARNING
+            extPosExceeds -> ThreatSeverity.INFO
+            else -> ThreatSeverity.OK
+        }
+        checks.add(
+            SecurityCheckResult(
+                id = "gnss_external_ref",
+                category = ThreatCategory.GNSS_SPOOFING,
+                severity = extSeverity,
+                titleCs = "Externí BT GNSS reference (Nezávislý přijímač)",
+                titleEn = "External BT GNSS Reference (Independent Receiver)",
+                summaryCs = when (extSeverity) {
+                    ThreatSeverity.CRITICAL -> "KRITICKÉ: Poloha telefonu se po ≥ 3 epochy liší od externího BT GNSS o ${String.format(Locale.US, "%.1f", extDist)} m (> ${extDistThresh.toInt()} m)!"
+                    ThreatSeverity.WARNING -> "Čas UTC externího GNSS se liší od telefonu o ${extTimeDiff} ms (> 1 000 ms)."
+                    ThreatSeverity.INFO -> "Jednorázová odchylka vůči externímu BT GNSS (${String.format(Locale.US, "%.1f", extDist)} m)."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — nepřipojen externí Bluetooth GNSS přijímač."
+                    else -> "Poloha i UTC čas telefonu přesně souhlasí s nezávislým externím GNSS (${extDist?.let { String.format(Locale.US, "%.1f m", it) } ?: "—"})."
+                },
+                summaryEn = when (extSeverity) {
+                    ThreatSeverity.CRITICAL -> "CRITICAL: Phone GNSS position diverges from external BT GNSS by ${String.format(Locale.US, "%.1f", extDist)} m (> ${extDistThresh.toInt()} m) for ≥ 3 epochs!"
+                    ThreatSeverity.WARNING -> "External BT GNSS UTC timestamp differs from phone by ${extTimeDiff} ms (> 1,000 ms)."
+                    ThreatSeverity.INFO -> "Single-epoch divergence vs. external BT GNSS (${String.format(Locale.US, "%.1f", extDist)} m)."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — no external Bluetooth GNSS receiver connected."
+                    else -> "Phone position and UTC match independent external BT GNSS (${extDist?.let { String.format(Locale.US, "%.1f m", it) } ?: "—"})."
+                },
+                measuredValue = if (extSeverity == ThreatSeverity.NOT_EVALUATED) "—" else buildString {
+                    append("ΔPos: ${extDist?.let { String.format(Locale.US, "%.1f m", it) } ?: "—"}")
+                    append(" • ΔUTC: ${extTimeDiff?.let { "${it} ms" } ?: "—"}")
+                },
+                expectedRange = "ΔPos ≤ ${extDistThresh.toInt()} m, |ΔUTC| ≤ 1000 ms",
+                scoreImpact = when (extSeverity) {
+                    ThreatSeverity.CRITICAL -> 85
+                    ThreatSeverity.WARNING -> 40
+                    else -> 0
+                }
             )
         )
 
@@ -756,6 +898,9 @@ object SecurityAnalyzer {
             rfJamCritSustained5s = ctx.sim1RfJamCriticalSustained5s,
             unknownInDenseDb = ctx.sim1UnknownInDenseDb,
             tacNotInDbNear5km = ctx.sim1TacNotInDbNear5km,
+            learnedUnknown = ctx.sim1LearnedUnknown,
+            learnedConflict = ctx.sim1LearnedConflict,
+            profThresh = profThresh,
             outChecks = checks
         )
         val sim2Metrics = analyzeSimRfSecurity(
@@ -769,6 +914,9 @@ object SecurityAnalyzer {
             rfJamCritSustained5s = ctx.sim2RfJamCriticalSustained5s,
             unknownInDenseDb = ctx.sim2UnknownInDenseDb,
             tacNotInDbNear5km = ctx.sim2TacNotInDbNear5km,
+            learnedUnknown = ctx.sim2LearnedUnknown,
+            learnedConflict = ctx.sim2LearnedConflict,
+            profThresh = profThresh,
             outChecks = checks
         )
 
@@ -884,8 +1032,26 @@ object SecurityAnalyzer {
             )
         )
 
+        // F5: Apply user-disabled checks -> NOT_EVALUATED & zero risk contribution
+        val finalChecks = if (disabledCheckIds.isEmpty()) {
+            checks
+        } else {
+            checks.map { c ->
+                if (c.id in disabledCheckIds) {
+                    c.copy(
+                        severity = ThreatSeverity.NOT_EVALUATED,
+                        scoreImpact = 0,
+                        summaryCs = "Kontrola vypnuta uživatelem v nastavení.",
+                        summaryEn = "Check disabled by user in settings."
+                    )
+                } else {
+                    c
+                }
+            }
+        }
+
         // Compute Category Risk Scores (capped 0..100, excluding NOT_EVALUATED)
-        val evaluatedChecks = checks.filter { it.severity != ThreatSeverity.NOT_EVALUATED }
+        val evaluatedChecks = finalChecks.filter { it.severity != ThreatSeverity.NOT_EVALUATED }
         val gnssRisk = evaluatedChecks
             .filter { it.category == ThreatCategory.GNSS_SPOOFING || it.category == ThreatCategory.GNSS_JAMMING }
             .sumOf { it.scoreImpact }
@@ -953,7 +1119,7 @@ object SecurityAnalyzer {
             gnssRiskScore = gnssRisk,
             rfRiskScore = rfRisk,
             timeRiskScore = timeRisk,
-            checks = checks,
+            checks = finalChecks,
             timeDiagnostics = updatedTimeDiag,
             gnssMetrics = gnssMetrics,
             sim1RfMetrics = sim1Metrics,
@@ -961,7 +1127,9 @@ object SecurityAnalyzer {
             hasVpnActive = ctx.hasVpnActive,
             hasValidatedInternet = ctx.hasValidatedInternet,
             activeSimulatedAttack = simulatedAttack,
-            lastEvaluatedMs = System.currentTimeMillis()
+            lastEvaluatedMs = System.currentTimeMillis(),
+            configuredProfile = environmentProfile,
+            resolvedProfile = resolvedProfile
         )
     }
 
@@ -976,6 +1144,9 @@ object SecurityAnalyzer {
         rfJamCritSustained5s: Boolean,
         unknownInDenseDb: Boolean,
         tacNotInDbNear5km: Boolean,
+        learnedUnknown: Boolean,
+        learnedConflict: Boolean,
+        profThresh: ProfileThresholds,
         outChecks: MutableList<SecurityCheckResult>
     ): SimRfSecurityMetrics {
         val simTag = "sim${sim.slotIndex + 1}"
@@ -991,7 +1162,7 @@ object SecurityAnalyzer {
         val matchType = sim.btsMatch?.matchType.orEmpty()
         val isExactBtsPin = coordSource.isNotBlank() && BtsGeoUtils.isExactMastCoordSource(coordSource)
         val taVsBtsDelta = if (taDist != null && btsDist != null) taDist - btsDist else null
-        val taWarnThreshold = if (isExactBtsPin) 1500.0 else 4500.0
+        val taWarnThreshold = if (isExactBtsPin) 1500.0 * profThresh.taThreshMult else 4500.0
         val taAnomaly = taVsBtsDelta != null && btsDist != null && btsDist < 30_000.0 && abs(taVsBtsDelta) > taWarnThreshold
 
         val freqMhz = sim.dlFreqMhz ?: sim.btsMatch?.let { BtsGeoUtils.bandToApproxFreqMhz(it.dbBand) }
@@ -1005,7 +1176,7 @@ object SecurityAnalyzer {
         val dMinTa = sim.timingAdvance?.let { max(50.0, (it - 1).coerceAtLeast(0) * taStepM) }
         val fMinAtten = (freqMhz ?: 700.0).coerceIn(450.0, 6000.0)
         val taFsplMaxDbm = dMinTa?.let { d -> BtsGeoUtils.calculateFsplDb(fMinAtten, d)?.let { 40.0 - it } }
-        val exceedsTaFspl = sim.rsrp != null && taFsplMaxDbm != null && sim.rsrp > taFsplMaxDbm + 10.0
+        val exceedsTaFspl = sim.rsrp != null && taFsplMaxDbm != null && sim.rsrp > taFsplMaxDbm + profThresh.fsplMarginDb
 
         val powerVsTaAnomalyType: String? = when {
             exceedsTaFspl && fsplOverTaSustained5s -> "IMPOSSIBLE_STRONG_FAR_TA"
@@ -1037,7 +1208,7 @@ object SecurityAnalyzer {
         val dbMismatch = sim.btsMatch?.let { it.pciMismatch || it.tacMismatch } == true
         val pingLossWithStrongRf = sim.isDataActive && pingLossOnData && (sim.rsrp ?: -140) > -85
 
-        // S1: IMSI Catcher scoring
+        // S1 + F1: IMSI Catcher scoring (includes learned cell map mismatch)
         val otherSameOp4g5g = otherSim != null && otherSim.isServing &&
             otherSim.plmn.isNotBlank() && sim.plmn.isNotBlank() &&
             otherSim.plmn == sim.plmn &&
@@ -1046,12 +1217,14 @@ object SecurityAnalyzer {
             (if (sim.btsMatch == null && unknownInDenseDb) 2 else 0) +
             (if (isIsolated) 1 else 0) +
             (if (tacNotInDbNear5km) 1 else 0) +
-            (if (is2g && otherSameOp4g5g) 1 else 0)
+            (if (is2g && otherSameOp4g5g) 1 else 0) +
+            (if (learnedUnknown) 1 else 0) +
+            (if (learnedConflict) 2 else 0)
 
         // Check A: TA vs BTS Distance (ΔTA)
         val taSeverity = when {
             taDist == null || btsDist == null -> ThreatSeverity.NOT_EVALUATED
-            isExactBtsPin && taVsBtsDelta != null && abs(taVsBtsDelta) > 3500.0 && btsDist < 30_000.0 -> ThreatSeverity.CRITICAL
+            isExactBtsPin && taVsBtsDelta != null && abs(taVsBtsDelta) > (3500.0 * profThresh.taThreshMult) && btsDist < 30_000.0 -> ThreatSeverity.CRITICAL
             taAnomaly -> ThreatSeverity.WARNING
             else -> ThreatSeverity.OK
         }
@@ -1239,9 +1412,46 @@ object SecurityAnalyzer {
                 },
                 measuredValue = "${sim.networkGen} • Skóre:$imsiScore • Sousedé:${sim.neighbors.size} • TAC Δ:$tacChanges2Min",
                 expectedRange = "Skóre 0–1, 4G/5G, Shoda DB",
-                scoreImpact = when (catcherSeverity) {
-                    ThreatSeverity.CRITICAL -> 85
-                    ThreatSeverity.WARNING -> 45
+                    scoreImpact = when (catcherSeverity) {
+                        ThreatSeverity.CRITICAL -> 85
+                        ThreatSeverity.WARNING -> 45
+                        else -> 0
+                    }
+                )
+            )
+
+        // Check D2: Self-Learned Cell Map Anomaly (F1)
+        val hasValidCellIdentity = sim.ci.isNotBlank() && sim.ci != "N/A"
+        val learnedCellSeverity = when {
+            !sim.isServing || !hasValidCellIdentity -> ThreatSeverity.NOT_EVALUATED
+            learnedConflict -> ThreatSeverity.CRITICAL
+            learnedUnknown -> ThreatSeverity.WARNING
+            else -> ThreatSeverity.OK
+        }
+        outChecks.add(
+            SecurityCheckResult(
+                id = "${simTag}_unknown_cell",
+                category = ThreatCategory.CELLULAR_SPOOFING,
+                severity = learnedCellSeverity,
+                titleCs = "$simTitlePrefix: Naučená mapa buněk (Lokální historie)",
+                titleEn = "$simTitlePrefix: Learned Cell Map (Local History)",
+                summaryCs = when (learnedCellSeverity) {
+                    ThreatSeverity.CRITICAL -> "KRITICKÉ: Cell ID ${sim.ci} bylo v naučené mapě pozorováno s odlišným PCI/TAC/ARFCN!"
+                    ThreatSeverity.WARNING -> "Buňka (CI ${sim.ci}, PCI ${sim.pci}, ARFCN ${sim.earfcnOrArfcn}) nebyla v tomto geohash gridu ani 8 sousedních nikdy pozorována (při dostatečné historii oblasti)."
+                    ThreatSeverity.NOT_EVALUATED -> "Nelze vyhodnotit — chybí platná identita buňky."
+                    else -> "Buňka odpovídá historicky naučené mapě této lokality."
+                },
+                summaryEn = when (learnedCellSeverity) {
+                    ThreatSeverity.CRITICAL -> "CRITICAL: Cell ID ${sim.ci} observed previously with different PCI/TAC/ARFCN!"
+                    ThreatSeverity.WARNING -> "Cell (CI ${sim.ci}, PCI ${sim.pci}, ARFCN ${sim.earfcnOrArfcn}) never observed in this geohash or its 8 neighbors despite historical area coverage."
+                    ThreatSeverity.NOT_EVALUATED -> "Not evaluated — missing cell identity."
+                    else -> "Cell matches learned regional history."
+                },
+                measuredValue = if (!hasValidCellIdentity) "—" else "CI:${sim.ci} PCI:${sim.pci} TAC:${sim.tac}",
+                expectedRange = "Shoda s naučenou mapou",
+                scoreImpact = when (learnedCellSeverity) {
+                    ThreatSeverity.CRITICAL -> 75
+                    ThreatSeverity.WARNING -> 40
                     else -> 0
                 }
             )

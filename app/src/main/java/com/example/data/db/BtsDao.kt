@@ -322,6 +322,20 @@ interface BtsDao {
     suspend fun countLocatedNonBeaconByPlmn(plmn: String): Int
 
     @Query(
+        "SELECT COUNT(DISTINCT operatorPlmn || '|' || CASE WHEN enodebId > 0 THEN CAST(enodebId AS TEXT) ELSE CAST(cellId AS TEXT) END) " +
+            "FROM bts_towers " +
+            "WHERE latitude IS NOT NULL AND longitude IS NOT NULL " +
+            "AND latitude BETWEEN :minLat AND :maxLat " +
+            "AND longitude BETWEEN :minLon AND :maxLon"
+    )
+    suspend fun countDistinctSitesInBbox(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double
+    ): Int
+
+    @Query(
         "SELECT * FROM bts_towers " +
             "WHERE districtCode = :districtCode " +
             "AND (:plmn IS NULL OR operatorPlmn = :plmn) " +

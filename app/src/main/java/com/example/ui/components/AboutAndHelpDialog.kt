@@ -99,7 +99,7 @@ fun AboutAndHelpDialog(
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = "Release v1.9",
+                                    text = "Release v1.10",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = EmeraldSignal
@@ -355,7 +355,7 @@ fun AboutAndHelpDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Release v1.9 New Features Box
+                // Release v1.10 New Features Box
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
@@ -364,7 +364,7 @@ fun AboutAndHelpDialog(
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(
-                            text = if (isCs) "✨ Novinky verze 1.9 (Release v1.9)" else "✨ What's New in Release v1.9",
+                            text = if (isCs) "✨ Novinky verze 1.10 (Release v1.10)" else "✨ What's New in Release v1.10",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = CyanTertiary
@@ -372,13 +372,13 @@ fun AboutAndHelpDialog(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isCs) {
-                                "• Přesnější RF/GNSS fyzika a detekce spoofingu (S1–S21): skórování 2G IMSI Catcherů proti husté DB BTS, fyzikální strop TA vs. RSRP (výchozí 1× = 78,12 m) a FSPL pro přesné stožáry, 3D projekce gyra vs. GNSS kurz, opravená výška MSL (N odečteno), NMEA vs. Location v jedné epoše (≤ 150 ms), medián 3 SNTP serverů, dynamický práh rušení podle šířky pásma i ochrana soukromí (online dotazy BTS volitelné).\n" +
-                                "• Stabilita, Dual-SIM & výdrž baterie (T1–T16): Room DB v8 se zálohou před migrací a dávkovým zápisem, přesná Dual-SIM registrace bez falešného obsazování sousedem, konfigurovatelná délka NR gNB ID per PLMN, streamovaný export bez OOM i s CSV ochranou, úsporný ping po mobilní síti.\n" +
-                                "• Terénní UI/UX & Režim „Jízda“ (U1–U12): 6 velkých dlaždic (≥ 28 sp) s rychlými značkami, vysoký kontrast a škálování písma 100–150 %, zjednodušení trasy na mapě a shlukování BTS pod zoom 12, stav „Nelze vyhodnotit“ (NOT_EVALUATED) a potvrzení mazání s Undo."
+                                "• Forenzní detekce & profily (F1–F6, F13, F17): Lokální naučená mapa buněk, přehodnocení historie podle profilů prostředí (Město/Venkov/Dálnice/Vlak/Budova), trvalý deník incidentů s anotacemi (FP%) a GeoJSON exportem, hystereze alarmů + TTS hlasové výstrahy, autokalibrace TA a podpora externího Bluetooth NMEA GNSS přijímače.\n" +
+                                "• Analytika, Heatmapy & Replay (F7–F12): Agregovaná 50m heatmapa pokrytí (GeoJSON), hloubková analytika relace (podíly RAT, histogramy RSRP/SINR, handovery, výdrž baterie), porovnání SIM 1 vs. SIM 2 a 2 relací A vs. B v Grafech, synchronní přehrávač trasy (Mapa + Graf), export Raw GNSS (.txt / RINEX 3.03 .obs) a automatické waypointy.\n" +
+                                "• Terén, offline & soukromí (F14–F18): Offline stahování map OSM a čistě offline režim, plná záloha/obnova ZIP (DB + nastavení) s volitelným šifrováním AES-256, import CSV, dlaždice Rychlého nastavení + Widget a volitelné šifrování lokální DB SQLCipher s biometrickým zámkem."
                             } else {
-                                "• Upgraded RF/GNSS Physics & Anti-Spoofing (S1–S21): dense-DB scoring for 2G IMSI catchers, physical TA vs. RSRP ceiling (1× = 78.12 m default) & exact-pin FSPL validation, 3D gravity-projected yaw vs. GNSS course, corrected MSL altitude (minus geoid), epoch-aligned NMEA checks (≤ 150 ms), 3-server median SNTP validation, bandwidth-aware jamming threshold, and opt-in online BTS lookups.\n" +
-                                "• Stability, Dual-SIM & Battery Life (T1–T16): Room v8 with pre-migration backup & batched writes, strict Dual-SIM registration checks, per-PLMN NR gNB ID bit lengths, streaming exports with CSV-injection guard, and cellular-bound configurable ping.\n" +
-                                "• Field UX & Driving Mode (U1–U12): 6 large tiles (≥ 28 sp) + quick waypoint chips, High Contrast & 100–150% font scale, Douglas-Peucker route simplification & zoom < 12 BTS clustering, NOT_EVALUATED security checks, and delete confirmation with Undo."
+                                "• Forensics & Smart Profiles (F1–F6, F13, F17): On-device learned cell map, session security re-evaluation, environment profiles (City/Rural/Highway/Train/Indoor), persistent incident log with verdict/FP% tracking & CSV/GeoJSON export, alert hysteresis + TTS voice alerts, auto TA calibration, and external Bluetooth NMEA GNSS reference.\n" +
+                                "• Analytics, Heatmaps & Synced Replay (F7–F12): 50 m multi-session coverage grid polygons (GeoJSON), rich session analytics (RAT share, RSRP/SINR histograms, handovers, battery %/h), Charts compare mode (SIM1 vs SIM2 & Session A vs B), synced Map+Charts replay player, Raw GNSS / RINEX 3.03 .obs export, and auto-waypoints.\n" +
+                                "• Field Readiness, Offline & Vault (F14–F18): Offline OSM tile downloader & offline-only mode, full ZIP backup/restore with optional AES-256 encryption, CSV import, Quick Settings tile & Home Screen widget, plus optional SQLCipher DB encryption and Biometric app lock."
                             },
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextPrimaryDark

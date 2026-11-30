@@ -353,7 +353,7 @@ class ComprehensiveAppTest {
         writable.close()
         legacyHelper.close()
 
-        // 2. Open with Room v8 and run MIGRATION_5_6 + MIGRATION_6_7 + MIGRATION_7_8 cleanly
+        // 2. Open with Room v9 and run MIGRATION_5_6..MIGRATION_8_9 cleanly
         val roomDb = Room.databaseBuilder(context, AppDatabase::class.java, dbName)
             .addMigrations(
                 AppDatabase.MIGRATION_2_3,
@@ -361,7 +361,8 @@ class ComprehensiveAppTest {
                 AppDatabase.MIGRATION_4_5,
                 AppDatabase.MIGRATION_5_6,
                 AppDatabase.MIGRATION_6_7,
-                AppDatabase.MIGRATION_7_8
+                AppDatabase.MIGRATION_7_8,
+                AppDatabase.MIGRATION_8_9
             )
             .allowMainThreadQueries()
             .build()

@@ -11,10 +11,14 @@ import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.example.bts.BtsGeoUtils
+import com.example.data.db.SecurityIncidentDao
+import com.example.data.db.SecurityIncidentEntity
 import com.example.model.*
 import com.example.telemetry.GnssTelemetryEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,7 +34,13 @@ import kotlin.math.sqrt
 data class BtsDensityResult(
     val unknownInDenseDb: Boolean = false,
     val denseCellCount2km: Int = 0,
-    val tacNotInDbNear5km: Boolean = false
+    val tacNotInDbNear5km: Boolean = false,
+    val btsSitesWithin2km: Int = 0
+)
+
+data class LearnedCellCheckResult(
+    val unknown: Boolean = false,
+    val conflict: Boolean = false
 )
 
 class SecurityMonitorEngine(
@@ -47,6 +57,37 @@ class SecurityMonitorEngine(
 
     @Volatile
     private var btsDensityLookup: ((plmn: String, tac: String, ci: String, hasMatch: Boolean, lat: Double, lon: Double) -> BtsDensityResult)? = null
+
+    @Volatile
+    private var learnedCellLookup: ((sim: SimCellInfo, lat: Double, lon: Double) -> LearnedCellCheckResult)? = null
+
+    @Volatile
+    private var environmentProfile: EnvironmentProfile = EnvironmentProfile.AUTO
+    @Volatile
+    private var disabledCheckIds: Set<String> = emptySet()
+    @Volatile
+    private var alertHysteresisSeconds: Int = 5
+    @Volatile
+    private var alertSoundMode: AlertSoundMode = AlertSoundMode.VIBRATE
+    @Volatile
+    private var isCsLanguage: Boolean = true
+    @Volatile
+    private var externalGnssState: ExternalGnssState = ExternalGnssState()
+    @Volatile
+    private var alertNotifier: SecurityAlertNotifier? = null
+    @Volatile
+    private var incidentDao: SecurityIncidentDao? = null
+    private var incidentObserveJob: Job? = null
+    @Volatile
+    private var activeSessionIdProvider: (() -> Long?)? = null
+    @Volatile
+    private var taCalibrationCallback: ((SimCellInfo, GnssState) -> Unit)? = null
+    @Volatile
+    private var lastCtxSnapshot: SecurityContextSnapshot? = null
+    @Volatile
+    private var lastTimeDiag: TimeSyncDiagnostics = TimeSyncDiagnostics()
+    @Volatile
+    private var lastSecurityInputJson: String = ""
 
     // Rolling NTP state anchored to SystemClock.elapsedRealtime()
     @Volatile
@@ -105,6 +146,8 @@ class SecurityMonitorEngine(
     private val headingWindow = ArrayDeque<HeadingSample>()
     private var gyroMismatchStreak: Int = 0
     private var nmeaMismatchStreak: Int = 0
+    private var extGnssMismatchStreak: Int = 0
+    private var lastTaCalEpochMs: Long = 0L
     private val freezeBaselineMap = HashMap<Pair<Int, Int>, SatTrackSample>()
     private val elevRingBySat = HashMap<Pair<Int, Int>, ArrayDeque<Pair<Long, Float>>>()
     private val cn0History = ArrayDeque<Triple<Long, Float, Int>>() // elapsedMs, avgCn0, satCount
@@ -139,10 +182,77 @@ class SecurityMonitorEngine(
         btsDensityLookup = lookup
     }
 
+    fun setLearnedCellLookup(
+        lookup: ((sim: SimCellInfo, lat: Double, lon: Double) -> LearnedCellCheckResult)?
+    ) {
+        learnedCellLookup = lookup
+    }
+
+    fun configureSettings(
+        profile: EnvironmentProfile,
+        disabledChecks: Set<String>,
+        hysteresisSeconds: Int,
+        soundMode: AlertSoundMode,
+        isCs: Boolean
+    ) {
+        environmentProfile = profile
+        disabledCheckIds = disabledChecks
+        alertHysteresisSeconds = hysteresisSeconds
+        alertSoundMode = soundMode
+        isCsLanguage = isCs
+    }
+
+    fun setExternalGnssState(state: ExternalGnssState) {
+        externalGnssState = state
+        _securityState.update { it.copy(externalGnss = state) }
+    }
+
+    fun setAlertNotifier(notifier: SecurityAlertNotifier?) {
+        alertNotifier = notifier
+    }
+
+    fun setActiveSessionIdProvider(provider: (() -> Long?)?) {
+        activeSessionIdProvider = provider
+    }
+
+    fun setTaCalibrationCallback(cb: ((SimCellInfo, GnssState) -> Unit)?) {
+        taCalibrationCallback = cb
+    }
+
+    fun attachIncidentDao(dao: SecurityIncidentDao?) {
+        incidentDao = dao
+        incidentObserveJob?.cancel()
+        if (dao != null) {
+            incidentObserveJob = scope.launch(Dispatchers.IO) {
+                try {
+                    dao.observeRecent(500).collect { entities ->
+                        val mapped = entities.map { e -> e.toDomainModel() }
+                        synchronized(incidents) {
+                            incidents.clear()
+                            incidents.addAll(mapped)
+                        }
+                        _securityState.update { it.copy(recentIncidents = mapped) }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    fun getLastSecurityInputsJson(): String = lastSecurityInputJson
+
     fun clearIncidents() {
         synchronized(incidents) {
             incidents.clear()
             lastIncidentByCheckId.clear()
+        }
+        val dao = incidentDao
+        if (dao != null) {
+            scope.launch(Dispatchers.IO) {
+                try { dao.deleteAll() } catch (_: Exception) {}
+            }
         }
         _securityState.update { it.copy(recentIncidents = emptyList()) }
     }
@@ -165,7 +275,10 @@ class SecurityMonitorEngine(
             headingWindow.clear()
             gyroMismatchStreak = 0
             nmeaMismatchStreak = 0
+            extGnssMismatchStreak = 0
+            lastTaCalEpochMs = 0L
             freezeBaselineMap.clear()
+            alertNotifier?.resetSessionState()
             elevRingBySat.clear()
             cn0History.clear()
             accFreezeHistory.clear()
@@ -664,6 +777,40 @@ class SecurityMonitorEngine(
             ) ?: BtsDensityResult()
         } else BtsDensityResult()
 
+        // F1: Query learned cell map if GNSS fix is valid
+        val learned1 = if (!isDemoMode && gnss.hasFix && cellular.sim1.isServing) {
+            learnedCellLookup?.invoke(cellular.sim1, gnss.latitude, gnss.longitude) ?: LearnedCellCheckResult()
+        } else LearnedCellCheckResult()
+        val learned2 = if (!isDemoMode && gnss.hasFix && cellular.sim2.isServing) {
+            learnedCellLookup?.invoke(cellular.sim2, gnss.latitude, gnss.longitude) ?: LearnedCellCheckResult()
+        } else LearnedCellCheckResult()
+
+        // F6: External BT GNSS distance & UTC skew
+        val ext = externalGnssState
+        val extFresh = ext.isEnabled && ext.latitude != null && ext.longitude != null &&
+            (nowElapsed - ext.lastUpdateElapsedMs <= 10_000L)
+        val extDistM = if (!isDemoMode && gnss.hasFix && extFresh) {
+            BtsGeoUtils.haversineDistanceMeters(gnss.latitude, gnss.longitude, ext.latitude!!, ext.longitude!!)
+        } else null
+        val extTimeDiffMs = if (!isDemoMode && extFresh && ext.utcMs != null && alignedFixTimeMs != null) {
+            alignedFixTimeMs - ext.utcMs
+        } else null
+        val extThreshM = max(30.0, 3.0 * gnss.horizontalAccuracyM.toDouble())
+        if (extDistM != null && extDistM > extThreshM) {
+            extGnssMismatchStreak++
+        } else {
+            extGnssMismatchStreak = 0
+        }
+
+        // F13: Automatic TA Calibration sampling (throttled every 5s in live mode)
+        if (!isDemoMode && gnss.hasFix && nowElapsed - lastTaCalEpochMs >= 5_000L) {
+            lastTaCalEpochMs = nowElapsed
+            taCalibrationCallback?.let { cb ->
+                if (cellular.sim1.isServing) cb(cellular.sim1, gnss)
+                if (cellular.sim2.isServing) cb(cellular.sim2, gnss)
+            }
+        }
+
         val timeDiag = TimeSyncDiagnostics(
             ntpTimeMs = effectiveNtpMs,
             ntpServer = if (isDemoMode) "demo.ntp.vut.cz" else ntpServerName,
@@ -681,6 +828,8 @@ class SecurityMonitorEngine(
             clockDriftNanosPerSec = gnss.clockDriftNanosPerSec,
             clockBiasUncertaintyNanos = gnss.clockBiasUncertaintyNanos
         )
+
+        val sitesWithin2km = maxOf(density1.btsSitesWithin2km, density2.btsSitesWithin2km, density1.denseCellCount2km, density2.denseCellCount2km)
 
         val ctxSnap = SecurityContextSnapshot(
             imuStationarySeconds = imuStationarySec,
@@ -729,7 +878,15 @@ class SecurityMonitorEngine(
             sim2UnknownInDenseDb = density2.unknownInDenseDb,
             sim1TacNotInDbNear5km = density1.tacNotInDbNear5km,
             sim2TacNotInDbNear5km = density2.tacNotInDbNear5km,
-            dnsChangedWithinPlmn = dnsChangedWithinPlmn
+            dnsChangedWithinPlmn = dnsChangedWithinPlmn,
+            externalGnssDistM = extDistM,
+            externalGnssTimeDiffMs = extTimeDiffMs,
+            externalGnssMismatchSustained3Epochs = extGnssMismatchStreak >= 3,
+            sim1LearnedUnknown = learned1.unknown,
+            sim1LearnedConflict = learned1.conflict,
+            sim2LearnedUnknown = learned2.unknown,
+            sim2LearnedConflict = learned2.conflict,
+            btsSitesWithin2km = sitesWithin2km
         )
 
         val evaluated = SecurityAnalyzer.evaluate(
@@ -737,18 +894,42 @@ class SecurityMonitorEngine(
             cellularInput = cellular,
             timeDiagInput = timeDiag,
             ctx = ctxSnap,
-            simulatedAttack = if (isDemoMode) simulatedAttack else SimulatedAttackType.NONE
+            simulatedAttack = if (isDemoMode) simulatedAttack else SimulatedAttackType.NONE,
+            environmentProfile = environmentProfile,
+            disabledCheckIds = disabledCheckIds
         )
 
-        // Record new WARNING / CRITICAL incidents into timeline (using monotonic cooldown)
-        recordIncidents(evaluated.checks, nowEpoch, nowElapsed)
+        lastCtxSnapshot = ctxSnap
+        lastTimeDiag = timeDiag
+        val serializedJson = SecurityInputSerializer.serialize(gnss, cellular, timeDiag, ctxSnap, evaluated)
+        lastSecurityInputJson = serializedJson
+
+        // F3: Record new WARNING / CRITICAL incidents into timeline + persistent DB
+        recordIncidents(
+            checks = evaluated.checks,
+            nowEpoch = nowEpoch,
+            nowElapsed = nowElapsed,
+            lat = if (gnss.hasFix) gnss.latitude else null,
+            lon = if (gnss.hasFix) gnss.longitude else null,
+            inputsJson = serializedJson
+        )
+
+        // F5: Trigger alert notification with hysteresis & repeat cooldown
+        alertNotifier?.processSecurityEvaluation(
+            checks = evaluated.checks,
+            nowElapsedMs = nowElapsed,
+            hysteresisSeconds = alertHysteresisSeconds,
+            soundMode = alertSoundMode,
+            isCs = isCsLanguage
+        )
 
         val currentIncidents = synchronized(incidents) { incidents.toList() }
         _securityState.update {
             evaluated.copy(
                 recentIncidents = currentIncidents,
                 isDeepScanning = isDeepScanning,
-                lastDeepScanTimeMs = lastDeepScanTimeMs
+                lastDeepScanTimeMs = lastDeepScanTimeMs,
+                externalGnss = ext
             )
         }
     }
@@ -959,32 +1140,80 @@ class SecurityMonitorEngine(
         }
     }
 
-    private fun recordIncidents(checks: List<SecurityCheckResult>, nowEpoch: Long, nowElapsed: Long) {
+    private fun recordIncidents(
+        checks: List<SecurityCheckResult>,
+        nowEpoch: Long,
+        nowElapsed: Long,
+        lat: Double?,
+        lon: Double?,
+        inputsJson: String
+    ) {
+        val activeSessionId = activeSessionIdProvider?.invoke()
+        val dao = incidentDao
+        val toPersist = mutableListOf<SecurityIncidentEntity>()
+
         synchronized(incidents) {
             for (chk in checks) {
                 if (chk.severity == ThreatSeverity.WARNING || chk.severity == ThreatSeverity.CRITICAL) {
                     val lastMs = lastIncidentByCheckId[chk.id] ?: -60_000L
                     if (nowElapsed - lastMs >= 30_000L) {
                         lastIncidentByCheckId[chk.id] = nowElapsed
-                        incidents.add(
-                            0,
-                            SecurityIncident(
-                                id = incidentIdCounter.getAndIncrement(),
-                                timestampMs = nowEpoch,
-                                category = chk.category,
-                                severity = chk.severity,
-                                titleCs = chk.titleCs,
-                                titleEn = chk.titleEn,
-                                detailCs = "${chk.summaryCs} [${chk.measuredValue}]",
-                                detailEn = "${chk.summaryEn} [${chk.measuredValue}]"
-                            )
+                        val entity = SecurityIncidentEntity(
+                            sessionId = activeSessionId,
+                            timestampMs = nowEpoch,
+                            checkId = chk.id,
+                            category = chk.category.name,
+                            severity = chk.severity.name,
+                            titleCs = chk.titleCs,
+                            titleEn = chk.titleEn,
+                            detailCs = "${chk.summaryCs} [${chk.measuredValue}]",
+                            detailEn = "${chk.summaryEn} [${chk.measuredValue}]",
+                            latitude = lat,
+                            longitude = lon,
+                            inputsJson = inputsJson
                         )
-                        if (incidents.size > 100) {
-                            incidents.removeAt(incidents.lastIndex)
+                        if (dao != null) {
+                            toPersist.add(entity)
+                        } else {
+                            incidents.add(
+                                0,
+                                entity.copy(id = incidentIdCounter.getAndIncrement()).toDomainModel()
+                            )
+                            if (incidents.size > 200) {
+                                incidents.removeAt(incidents.lastIndex)
+                            }
                         }
                     }
                 }
             }
         }
+        if (dao != null && toPersist.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    for (e in toPersist) {
+                        dao.insertIncident(e)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
+
+    private fun SecurityIncidentEntity.toDomainModel(): SecurityIncident = SecurityIncident(
+        id = id,
+        timestampMs = timestampMs,
+        category = runCatching { ThreatCategory.valueOf(category) }.getOrDefault(ThreatCategory.INTEGRITY),
+        severity = runCatching { ThreatSeverity.valueOf(severity) }.getOrDefault(ThreatSeverity.WARNING),
+        titleCs = titleCs,
+        titleEn = titleEn,
+        detailCs = detailCs,
+        detailEn = detailEn,
+        sessionId = sessionId,
+        checkId = checkId,
+        latitude = latitude,
+        longitude = longitude,
+        inputsJson = inputsJson,
+        userNote = userNote,
+        userVerdict = userVerdict
+    )
 }

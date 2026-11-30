@@ -12,8 +12,8 @@ android {
     applicationId = "com.aistudio.signallogger.jkfekt"
     minSdk = 26
     targetSdk = 35
-    versionCode = 16
-    versionName = "1.9"
+    versionCode = 17
+    versionName = "1.10"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -86,6 +86,8 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.osmdroid.android)
+  implementation(libs.androidx.biometric)
+  implementation(libs.sqlcipher.android)
 
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

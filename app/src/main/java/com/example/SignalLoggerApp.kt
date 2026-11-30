@@ -2,12 +2,17 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import com.example.analytics.SessionAnalytics
+import com.example.bts.BtsGeoUtils
 import com.example.bts.BtsRepository
 import com.example.data.db.AppDatabase
+import com.example.export.RawGnssLogger
+import com.example.model.AlertSoundMode
 import com.example.model.AnomalySeverity
 import com.example.model.AnomalyType
 import com.example.model.CellularAnomaly
 import com.example.model.ChartPoint
+import com.example.model.EnvironmentProfile
 import com.example.model.GnssState
 import com.example.model.LoggedFieldsSelection
 import com.example.model.LogTriggerMode
@@ -15,11 +20,16 @@ import com.example.model.LoggingSettings
 import com.example.model.MapTrailPoint
 import com.example.model.SimCellInfo
 import com.example.security.BtsDensityResult
+import com.example.security.GeohashUtils
+import com.example.security.LearnedCellCheckResult
+import com.example.security.LearnedCellEvaluator
+import com.example.security.SecurityAlertNotifier
 import com.example.security.SecurityMonitorEngine
 import com.example.service.TelemetryLoggingService
 import com.example.telemetry.CellularTelemetryEngine
 import com.example.telemetry.DemoSimulationEngine
 import com.example.telemetry.EnvironmentSensorEngine
+import com.example.telemetry.ExternalGnssEngine
 import com.example.telemetry.GnssTelemetryEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +67,9 @@ class SignalLoggerApp : Application() {
     val gnssEngine by lazy { GnssTelemetryEngine(this, applicationScope) }
     val environmentEngine by lazy { EnvironmentSensorEngine(this) }
     val securityEngine by lazy { SecurityMonitorEngine(this, applicationScope) }
+    val externalGnssEngine by lazy { ExternalGnssEngine(this, applicationScope) }
+    val securityAlertNotifier by lazy { SecurityAlertNotifier(this) }
+    val rawGnssLogger by lazy { RawGnssLogger(this) }
     val demoEngine by lazy { DemoSimulationEngine() }
 
     private val _settings = MutableStateFlow(LoggingSettings())
@@ -65,6 +78,8 @@ class SignalLoggerApp : Application() {
     private val deepScanActive = AtomicBoolean(false)
     private val btsDensityCache = ConcurrentHashMap<String, BtsDensityResult>()
     private val pendingDensityKeys = ConcurrentHashMap.newKeySet<String>()
+    private val learnedCellCache = ConcurrentHashMap<String, LearnedCellCheckResult>()
+    private val pendingLearnedKeys = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var isUiInForeground: Boolean = false
@@ -122,8 +137,26 @@ class SignalLoggerApp : Application() {
             logNeighbors = sp.getBoolean("field_neighbors", true),
             logBattery = sp.getBoolean("field_battery", true),
             logNmea = sp.getBoolean("field_nmea", false),
-            logSpoofing = sp.getBoolean("field_spoofing", true)
+            logSpoofing = sp.getBoolean("field_spoofing", true),
+            logRawGnssFile = sp.getBoolean("field_raw_gnss", false)
         )
+
+        val envProfile = runCatching {
+            EnvironmentProfile.valueOf(sp.getString("environment_profile", "AUTO") ?: "AUTO")
+        }.getOrDefault(EnvironmentProfile.AUTO)
+        val disabledChecks = sp.getStringSet("disabled_security_checks", emptySet())?.toSet() ?: emptySet()
+        val alertHystSec = sp.getInt("alert_hysteresis_seconds", 5).coerceIn(0, 60)
+        val alertSound = runCatching {
+            AlertSoundMode.valueOf(sp.getString("alert_sound_mode", "VIBRATE") ?: "VIBRATE")
+        }.getOrDefault(AlertSoundMode.VIBRATE)
+        val extGnssEnabled = sp.getBoolean("external_gnss_enabled", false)
+        val extGnssAddr = sp.getString("external_gnss_addr", "") ?: ""
+        val extGnssName = sp.getString("external_gnss_name", "") ?: ""
+        val offlineMapOnly = sp.getBoolean("offline_map_only", false)
+        val voiceAlertsEnabled = sp.getBoolean("voice_alerts_enabled", false)
+        val rawGnssRinex = sp.getBoolean("raw_gnss_rinex_enabled", false)
+        val localEnc = sp.getBoolean("local_encryption_enabled", false)
+        val bioLock = sp.getBoolean("biometric_lock_enabled", false)
 
         val loaded = LoggingSettings(
             triggerMode = triggerMode,
@@ -143,7 +176,19 @@ class SignalLoggerApp : Application() {
             highContrastMode = highContrastMode,
             fontScaleMultiplier = fontScaleMultiplier,
             keepScreenOn = keepScreenOn,
-            fieldsSelection = fields
+            fieldsSelection = fields,
+            environmentProfile = envProfile,
+            disabledSecurityChecks = disabledChecks,
+            alertHysteresisSeconds = alertHystSec,
+            alertSoundMode = alertSound,
+            externalGnssEnabled = extGnssEnabled,
+            externalGnssDeviceAddress = extGnssAddr,
+            externalGnssDeviceName = extGnssName,
+            offlineMapOnly = offlineMapOnly,
+            voiceAlertsEnabled = voiceAlertsEnabled,
+            rawGnssRinexEnabled = rawGnssRinex,
+            localEncryptionEnabled = localEnc,
+            biometricLockEnabled = bioLock
         )
         _settings.value = loaded
         wasDemoMode = loaded.isDemoMode
@@ -205,6 +250,75 @@ class SignalLoggerApp : Application() {
             BtsDensityResult()
         }
 
+        // F1: Provide cached async learned-cell lookup to SecurityMonitorEngine
+        securityEngine.setLearnedCellLookup { sim, lat, lon ->
+            val plmn = BtsGeoUtils.normalizeCzechOperatorPlmn(sim.plmn)
+                ?: BtsGeoUtils.normalizeCzechOperatorPlmn(sim.operatorAlpha)
+                ?: sim.plmn.filter { it.isDigit() }.takeIf { it.length >= 5 }
+                ?: return@setLearnedCellLookup LearnedCellCheckResult()
+            val geohash6 = GeohashUtils.encode(lat, lon, 6)
+            val key = "$plmn|${sim.ci}|${sim.pci}|${sim.tac}|${sim.earfcnOrArfcn}|$geohash6"
+            learnedCellCache[key]?.let { return@setLearnedCellLookup it }
+
+            if (pendingLearnedKeys.add(key)) {
+                applicationScope.launch(Dispatchers.IO) {
+                    try {
+                        val obsDao = database.cellObservationDao()
+                        val grids = GeohashUtils.selfAndNeighbors(lat, lon, 6)
+                        val areaObs = obsDao.findByPlmnInGrids(plmn, grids)
+                        val ciLong = sim.ci.toLongOrNull()
+                        val sameCiObs = if (ciLong != null && ciLong > 0L) {
+                            obsDao.findByPlmnAndCi(plmn, ciLong)
+                        } else emptyList()
+                        val evaluated = LearnedCellEvaluator.evaluate(
+                            plmn = plmn,
+                            ciLong = ciLong,
+                            pci = sim.pci,
+                            tac = sim.tac.toIntOrNull() ?: 0,
+                            arfcn = sim.earfcnOrArfcn,
+                            areaObs = areaObs,
+                            sameCiObs = sameCiObs
+                        )
+                        if (learnedCellCache.size > 400) {
+                            learnedCellCache.clear()
+                        }
+                        learnedCellCache[key] = evaluated
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingLearnedKeys.remove(key)
+                    }
+                }
+            }
+            LearnedCellCheckResult()
+        }
+
+        // F3, F4, F5, F6, F13, F17 wiring into SecurityMonitorEngine
+        securityEngine.setAlertNotifier(securityAlertNotifier)
+        securityEngine.attachIncidentDao(database.securityIncidentDao())
+        securityEngine.setActiveSessionIdProvider { TelemetryLoggingService.activeSessionId.value }
+        securityEngine.setTaCalibrationCallback { sim, gnss ->
+            SessionAnalytics.recordTaCalibrationSampleIfEligible(
+                this@SignalLoggerApp,
+                sim,
+                gnss.hasFix,
+                gnss.horizontalAccuracyM
+            )
+        }
+        securityEngine.configureSettings(
+            profile = loaded.environmentProfile,
+            disabledChecks = loaded.disabledSecurityChecks,
+            hysteresisSeconds = loaded.alertHysteresisSeconds,
+            soundMode = loaded.alertSoundMode,
+            isCs = resolveIsCs(loaded.language)
+        )
+        applicationScope.launch {
+            externalGnssEngine.state.collect { extState ->
+                securityEngine.setExternalGnssState(extState)
+            }
+        }
+
         cellularEngine.setBtsEnricher { sim ->
             enrichSimCell(sim, gnssEngine.gnssState.value, _settings.value.isDemoMode)
         }
@@ -219,6 +333,8 @@ class SignalLoggerApp : Application() {
     fun clearBtsDensityCache() {
         btsDensityCache.clear()
         pendingDensityKeys.clear()
+        learnedCellCache.clear()
+        pendingLearnedKeys.clear()
     }
 
     private suspend fun enrichSimCell(
@@ -317,10 +433,16 @@ class SignalLoggerApp : Application() {
             cellularEngine.start()
             gnssEngine.start()
             environmentEngine.start()
+            externalGnssEngine.configure(
+                enabled = current.externalGnssEnabled,
+                address = current.externalGnssDeviceAddress,
+                deviceName = current.externalGnssDeviceName
+            )
         } else {
             cellularEngine.stop()
             gnssEngine.stop()
             environmentEngine.stop()
+            externalGnssEngine.stop()
         }
         wasLiveTelemetryRunning = isLiveNow
 
@@ -494,12 +616,32 @@ class SignalLoggerApp : Application() {
             .putBoolean("field_ping", newSettings.fieldsSelection.logPing)
             .putBoolean("field_nmea", newSettings.fieldsSelection.logNmea)
             .putBoolean("field_spoofing", newSettings.fieldsSelection.logSpoofing)
+            .putBoolean("field_raw_gnss", newSettings.fieldsSelection.logRawGnssFile)
+            .putString("environment_profile", newSettings.environmentProfile.name)
+            .putStringSet("disabled_security_checks", newSettings.disabledSecurityChecks)
+            .putInt("alert_hysteresis_seconds", newSettings.alertHysteresisSeconds)
+            .putString("alert_sound_mode", newSettings.alertSoundMode.name)
+            .putBoolean("external_gnss_enabled", newSettings.externalGnssEnabled)
+            .putString("external_gnss_addr", newSettings.externalGnssDeviceAddress)
+            .putString("external_gnss_name", newSettings.externalGnssDeviceName)
+            .putBoolean("offline_map_only", newSettings.offlineMapOnly)
+            .putBoolean("voice_alerts_enabled", newSettings.voiceAlertsEnabled)
+            .putBoolean("raw_gnss_rinex_enabled", newSettings.rawGnssRinexEnabled)
+            .putBoolean("local_encryption_enabled", newSettings.localEncryptionEnabled)
+            .putBoolean("biometric_lock_enabled", newSettings.biometricLockEnabled)
             .apply()
 
         environmentEngine.setQnh(newSettings.qnhHpa)
         cellularEngine.setTaMultiplierMode(newSettings.taMultiplierMode)
         cellularEngine.setPingIntervalMs(newSettings.pingIntervalMs)
         cellularEngine.setNrGnbIdLenByPlmn(newSettings.nrGnbIdLenByPlmn)
+        securityEngine.configureSettings(
+            profile = newSettings.environmentProfile,
+            disabledChecks = newSettings.disabledSecurityChecks,
+            hysteresisSeconds = newSettings.alertHysteresisSeconds,
+            soundMode = newSettings.alertSoundMode,
+            isCs = resolveIsCs(newSettings.language)
+        )
         reconcileEngines()
     }
 
@@ -512,6 +654,9 @@ class SignalLoggerApp : Application() {
         cellularEngine.stop()
         gnssEngine.stop()
         environmentEngine.stop()
+        externalGnssEngine.stop()
+        rawGnssLogger.stopSession()
+        securityAlertNotifier.shutdown()
         gnssEngine.resetState()
         cellularEngine.resetState()
         environmentEngine.resetToLiveDefaults()

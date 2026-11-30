@@ -145,6 +145,112 @@ data class SimRfSecurityMetrics(
     val tacNotInDbNear5km: Boolean = false
 )
 
+enum class EnvironmentProfile(val labelCs: String, val labelEn: String) {
+    AUTO("AUTO", "AUTO"),
+    CITY("MĚSTO", "CITY"),
+    RURAL("VENKOV", "RURAL"),
+    HIGHWAY("DÁLNICE", "HIGHWAY"),
+    TRAIN("VLAK", "TRAIN"),
+    INDOOR("BUDOVA", "INDOOR")
+}
+
+enum class AlertSoundMode(val labelCs: String, val labelEn: String) {
+    SOUND("Zvuk", "Sound"),
+    VIBRATE("Vibrace", "Vibrate"),
+    SILENT("Tichý", "Silent")
+}
+
+enum class IncidentVerdict(val code: String, val labelCs: String, val labelEn: String) {
+    NONE("", "Bez verdiktu", "Unreviewed"),
+    TRUE_POSITIVE("TRUE_POSITIVE", "Skutečný", "True Positive"),
+    FALSE_POSITIVE("FALSE_POSITIVE", "Falešný poplach", "False Positive"),
+    UNKNOWN("UNKNOWN", "Nevím", "Uncertain");
+
+    companion object {
+        fun fromCode(code: String?): IncidentVerdict =
+            entries.firstOrNull { it.code == code } ?: NONE
+    }
+}
+
+data class ExternalGnssState(
+    val isEnabled: Boolean = false,
+    val isConnected: Boolean = false,
+    val deviceName: String = "",
+    val deviceAddress: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val utcMs: Long? = null,
+    val hdop: Float? = null,
+    val satellitesUsed: Int = 0,
+    val lastUpdateElapsedMs: Long = 0L,
+    val lastError: String? = null
+)
+
+data class TaCalibrationStats(
+    val sampleCount: Int = 0,
+    val distinctCellCount: Int = 0,
+    val medianRatio: Double? = null,
+    val p05Ratio: Double? = null,
+    val p95Ratio: Double? = null,
+    val suggestMode2: Boolean = false
+)
+
+data class OfflineRegionMetadata(
+    val id: String,
+    val name: String,
+    val minLat: Double,
+    val maxLat: Double,
+    val minLon: Double,
+    val maxLon: Double,
+    val minZoom: Int,
+    val maxZoom: Int,
+    val tileCount: Int,
+    val sizeBytes: Long,
+    val downloadedAtMs: Long
+)
+
+data class SecurityCheckDescriptor(
+    val id: String,
+    val titleCs: String,
+    val titleEn: String
+)
+
+object SecurityCheckCatalog {
+    val ALL: List<SecurityCheckDescriptor> = listOf(
+        SecurityCheckDescriptor("gnss_mock", "Mock Location / Fake GPS", "Mock Location / Fake GPS"),
+        SecurityCheckDescriptor("gnss_agc_jam", "GNSS AGC Zarušení pásma", "GNSS AGC Jamming"),
+        SecurityCheckDescriptor("gnss_cn0_profile", "Profil C/N0 & Inverze elevace", "C/N0 Profile & Elevation Inversion"),
+        SecurityCheckDescriptor("gnss_doppler", "Orbitální Dopplerův rozptyl", "Orbital Doppler Spread"),
+        SecurityCheckDescriptor("gnss_dual_band", "Konzistence L1 vs. L5/E5a", "L1 vs. L5/E5a Consistency"),
+        SecurityCheckDescriptor("gnss_imu_kinematics", "GNSS vs. IMU & Barometr", "GNSS vs. IMU & Barometer"),
+        SecurityCheckDescriptor("gnss_vs_bts_geo", "Prostorová kontrola GNSS vs. BTS", "Spatial GNSS vs. BTS"),
+        SecurityCheckDescriptor("gnss_constellation_drop", "Výpadek vícekonstelačního příjmu", "Multi-Constellation Drop"),
+        SecurityCheckDescriptor("gnss_nmea_vs_location", "NMEA vs. Location API", "NMEA vs. Location API"),
+        SecurityCheckDescriptor("gnss_adr_doppler_freeze", "ADR, opačný Doppler & zamrzlé nebe", "ADR, Opposite Doppler & Sky Freeze"),
+        SecurityCheckDescriptor("gnss_gyro_heading", "Gyroskop vs. kurz & Magnetometr", "Gyro Yaw vs. Bearing & Mag"),
+        SecurityCheckDescriptor("imu_step_speed", "Krokoměr vs. rychlost GNSS", "Step Cadence vs. GNSS Speed"),
+        SecurityCheckDescriptor("gnss_external_ref", "Externí BT GNSS reference", "External BT GNSS Reference"),
+        SecurityCheckDescriptor("time_triple_sync", "Čas GNSS vs. OS/NITZ vs. NTP", "Clock Skew: GNSS vs. OS/NITZ vs. NTP"),
+        SecurityCheckDescriptor("gnss_hw_clock", "Stabilita hodin GnssClock", "GNSS Hardware Clock Stability"),
+        SecurityCheckDescriptor("sim1_ta_vs_bts", "SIM 1: TA vs. poloha BTS", "SIM 1: TA vs. BTS Distance"),
+        SecurityCheckDescriptor("sim1_power_vs_ta", "SIM 1: Výkon RSRP vs. TA", "SIM 1: RSRP Power vs. TA"),
+        SecurityCheckDescriptor("sim1_rf_jamming", "SIM 1: RF Rušení (RSSI−RSRP)", "SIM 1: RF Jamming (RSSI−RSRP)"),
+        SecurityCheckDescriptor("sim1_imsi_catcher", "SIM 1: IMSI Catcher & 2G", "SIM 1: IMSI Catcher & 2G"),
+        SecurityCheckDescriptor("sim1_unknown_cell", "SIM 1: Naučená mapa buněk", "SIM 1: Learned Cell Map"),
+        SecurityCheckDescriptor("sim1_fspl_and_cqi", "SIM 1: FSPL, CQI & Test ID", "SIM 1: FSPL, CQI & Test IDs"),
+        SecurityCheckDescriptor("sim1_imu_ta_drop", "SIM 1: Pokles TA v klidu", "SIM 1: Stationary TA Drop"),
+        SecurityCheckDescriptor("sim2_ta_vs_bts", "SIM 2: TA vs. poloha BTS", "SIM 2: TA vs. BTS Distance"),
+        SecurityCheckDescriptor("sim2_power_vs_ta", "SIM 2: Výkon RSRP vs. TA", "SIM 2: RSRP Power vs. TA"),
+        SecurityCheckDescriptor("sim2_rf_jamming", "SIM 2: RF Rušení (RSSI−RSRP)", "SIM 2: RF Jamming (RSSI−RSRP)"),
+        SecurityCheckDescriptor("sim2_imsi_catcher", "SIM 2: IMSI Catcher & 2G", "SIM 2: IMSI Catcher & 2G"),
+        SecurityCheckDescriptor("sim2_unknown_cell", "SIM 2: Naučená mapa buněk", "SIM 2: Learned Cell Map"),
+        SecurityCheckDescriptor("sim2_fspl_and_cqi", "SIM 2: FSPL, CQI & Test ID", "SIM 2: FSPL, CQI & Test IDs"),
+        SecurityCheckDescriptor("sim2_imu_ta_drop", "SIM 2: Pokles TA v klidu", "SIM 2: Stationary TA Drop"),
+        SecurityCheckDescriptor("dual_sim_cross_check", "Křížová korelace Dual-SIM", "Dual-SIM Cross-Check"),
+        SecurityCheckDescriptor("net_integrity", "Integrita dat, DNS & VPN", "Network, DNS & VPN Integrity")
+    )
+}
+
 data class SecurityIncident(
     val id: Long,
     val timestampMs: Long,
@@ -153,7 +259,14 @@ data class SecurityIncident(
     val titleCs: String,
     val titleEn: String,
     val detailCs: String,
-    val detailEn: String
+    val detailEn: String,
+    val sessionId: Long? = null,
+    val checkId: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val inputsJson: String = "",
+    val userNote: String = "",
+    val userVerdict: String = ""
 )
 
 data class SecurityAnalysisState(
@@ -173,5 +286,9 @@ data class SecurityAnalysisState(
     val activeSimulatedAttack: SimulatedAttackType = SimulatedAttackType.NONE,
     val lastEvaluatedMs: Long = System.currentTimeMillis(),
     val isDeepScanning: Boolean = false,
-    val lastDeepScanTimeMs: Long? = null
+    val lastDeepScanTimeMs: Long? = null,
+    // v1.10 additions
+    val configuredProfile: EnvironmentProfile = EnvironmentProfile.AUTO,
+    val resolvedProfile: EnvironmentProfile = EnvironmentProfile.CITY,
+    val externalGnss: ExternalGnssState = ExternalGnssState()
 )

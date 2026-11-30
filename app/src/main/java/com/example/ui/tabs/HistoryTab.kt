@@ -13,6 +13,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -20,6 +23,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -30,10 +34,17 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.R
 import com.example.SignalLoggerApp
+import com.example.analytics.SessionAnalytics
 import com.example.data.db.LogSession
 import com.example.data.db.TelemetryDao
 import com.example.data.db.TelemetryRecord
 import com.example.export.Exporter
+import com.example.export.RawGnssLogger
+import com.example.model.LoggingSettings
+import com.example.model.WaypointType
+import com.example.security.SecurityInputSerializer
+import com.example.security.SessionReEvaluationSummary
+import com.example.ui.components.SessionAnalyticsPanel
 import com.example.ui.theme.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -58,7 +69,13 @@ fun HistoryTab(
     onRenameSession: (Long, String) -> Unit,
     onDeleteSession: (LogSession) -> Unit,
     onDeleteRecord: (TelemetryRecord) -> Unit,
-    loadRecords: suspend (Long) -> List<TelemetryRecord>
+    loadRecords: suspend (Long) -> List<TelemetryRecord>,
+    currentSettings: LoggingSettings = LoggingSettings(),
+    onStartSyncedReplay: (LogSession, List<TelemetryRecord>) -> Unit = { _, _ -> },
+    onShowHandoversOnMap: (List<TelemetryRecord>, List<SessionAnalytics.HandoverPoint>) -> Unit = { _, _ -> },
+    onExportAllSummariesCsv: () -> Unit = {},
+    onImportCsvSession: () -> Unit = {},
+    onExportRawFile: (File, String) -> Unit = { _, _ -> }
 ) {
     val isCs = lang != "EN"
     val context = LocalContext.current
@@ -149,6 +166,7 @@ fun HistoryTab(
                 session = inspectedSession!!,
                 records = inspectedRecords!!,
                 lang = lang,
+                currentSettings = currentSettings,
                 onBack = {
                     inspectedSession = null
                     inspectedRecords = null
@@ -171,7 +189,21 @@ fun HistoryTab(
                     inspectedSession = null
                     inspectedRecords = null
                     onSelectPointOnMap(list, record)
-                }
+                },
+                onStartSyncedReplay = {
+                    val target = inspectedSession!!
+                    val list = inspectedRecords ?: emptyList()
+                    inspectedSession = null
+                    inspectedRecords = null
+                    onStartSyncedReplay(target, list)
+                },
+                onShowHandoversOnMap = { handovers ->
+                    val list = inspectedRecords ?: emptyList()
+                    inspectedSession = null
+                    inspectedRecords = null
+                    onShowHandoversOnMap(list, handovers)
+                },
+                onExportRawFile = onExportRawFile
             )
         } else {
             val filtered = remember(sessions, searchQuery, pendingDeleteSession) {
@@ -218,7 +250,50 @@ fun HistoryTab(
                     shape = RoundedCornerShape(12.dp)
                 )
 
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onExportAllSummariesCsv,
+                        enabled = sessions.isNotEmpty(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("export_summaries_csv_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Icon(imageVector = Icons.Default.Analytics, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanTertiary)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isCs) "Export souhrnů (CSV)" else "Export Summaries (CSV)",
+                            fontSize = 11.sp,
+                            maxLines = 1
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onImportCsvSession,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("import_csv_session_button"),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Icon(imageVector = Icons.Default.FileOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = EmeraldSignal)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isCs) "Import CSV" else "Import CSV",
+                            fontSize = 11.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
 
                 if (filtered.isEmpty()) {
                     Box(
@@ -651,44 +726,99 @@ fun SessionDetailInspector(
     session: LogSession,
     records: List<TelemetryRecord>,
     lang: String,
+    currentSettings: LoggingSettings = LoggingSettings(),
     onBack: () -> Unit,
     onExportCsv: () -> Unit,
     onOpenCharts: () -> Unit,
     onDeletePoint: (TelemetryRecord) -> Unit,
-    onOpenPointOnMap: (TelemetryRecord) -> Unit = {}
+    onOpenPointOnMap: (TelemetryRecord) -> Unit = {},
+    onStartSyncedReplay: () -> Unit = {},
+    onShowHandoversOnMap: (List<SessionAnalytics.HandoverPoint>) -> Unit = {},
+    onExportRawFile: (File, String) -> Unit = { _, _ -> }
 ) {
     val isCs = lang != "EN"
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val timeFormat = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()) }
 
-    // Computed session analytics summary
-    val stats = remember(records) {
-        val r1Vals = records.mapNotNull { it.sim1Rsrp }
-        val r2Vals = records.mapNotNull { it.sim2Rsrp }
-        val pdopVals = records.filter { it.satellitesUsedInFix >= 4 && it.pdop > 0f && it.pdop < 9f }.map { it.pdop }
-        val waypoints = records.count { !it.waypointNote.isNullOrBlank() }
-        val nrCount1 = records.count { it.sim1NetworkGen.contains("5G") }
-        val lteCount1 = records.count { it.sim1NetworkGen.contains("4G") || it.sim1NetworkGen.contains("LTE") }
-        val nrCount2 = records.count { it.sim2NetworkGen.contains("5G") }
-        val lteCount2 = records.count { it.sim2NetworkGen.contains("4G") || it.sim2NetworkGen.contains("LTE") }
-        val totalRec = records.size.coerceAtLeast(1)
-        val riskScores = records.mapNotNull { it.securityRiskScore }
-        val secAlertsCount = records.count { it.securityStatus == "WARNING" || it.securityStatus == "CRITICAL" }
+    val analyticsSummary = remember(session.id, records) {
+        SessionAnalytics.computeSessionAnalytics(session, records)
+    }
+    val rawFiles = remember(session.id) {
+        RawGnssLogger.findSessionFiles(context, session.id)
+    }
+    var showDeepAnalytics by remember { mutableStateOf(false) }
+    var isReEvaluating by remember { mutableStateOf(false) }
+    var reEvalSummary by remember { mutableStateOf<SessionReEvaluationSummary?>(null) }
+    var selectedWaypointFilter by remember { mutableStateOf<WaypointType?>(null) }
 
-        mapOf(
-            "r1Avg" to r1Vals.takeIf { it.isNotEmpty() }?.average()?.toInt(),
-            "r1Min" to r1Vals.minOrNull(),
-            "r1Max" to r1Vals.maxOrNull(),
-            "r2Avg" to r2Vals.takeIf { it.isNotEmpty() }?.average()?.toInt(),
-            "r2Min" to r2Vals.minOrNull(),
-            "r2Max" to r2Vals.maxOrNull(),
-            "pdopAvg" to pdopVals.takeIf { it.isNotEmpty() }?.average(),
-            "waypoints" to waypoints,
-            "pct5g1" to (nrCount1 * 100 / totalRec),
-            "pct4g1" to (lteCount1 * 100 / totalRec),
-            "pct5g2" to (nrCount2 * 100 / totalRec),
-            "pct4g2" to (lteCount2 * 100 / totalRec),
-            "secMaxRisk" to riskScores.maxOrNull(),
-            "secAlertsCount" to secAlertsCount
+    val filteredRecords = remember(records, selectedWaypointFilter) {
+        val wpFilter = selectedWaypointFilter ?: return@remember records
+        records.filter { r ->
+            val wt = WaypointType.fromCode(r.waypointType)
+                ?: if (!r.waypointNote.isNullOrBlank()) WaypointType.MANUAL else null
+            wt == wpFilter
+        }
+    }
+
+    reEvalSummary?.let { summary ->
+        AlertDialog(
+            onDismissRequest = { reEvalSummary = null },
+            containerColor = DarkSlate800,
+            title = {
+                Text(
+                    text = if (isCs) "Přepočet detekce (${currentSettings.environmentProfile.labelCs})" else "Re-evaluation (${currentSettings.environmentProfile.labelEn})",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = if (isCs) {
+                            "Vyhodnoceno záznamů s uloženými vstupy: ${summary.evaluatedRecords}"
+                        } else {
+                            "Evaluated records with stored inputs: ${summary.evaluatedRecords}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextPrimaryDark
+                    )
+                    Text(
+                        text = if (isCs) {
+                            "Nové alarmy: +${summary.addedAlarmsCount}  |  Odstraněné: -${summary.removedAlarmsCount}  |  Nezměněné: ${summary.unchangedAlarmsCount}"
+                        } else {
+                            "Added alarms: +${summary.addedAlarmsCount}  |  Removed: -${summary.removedAlarmsCount}  |  Unchanged: ${summary.unchangedAlarmsCount}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                        color = CyanTertiary
+                    )
+                    if (summary.addedByCheck.isNotEmpty() || summary.removedByCheck.isNotEmpty()) {
+                        HorizontalDivider(color = DarkSlate700)
+                        val allIds = (summary.addedByCheck.keys + summary.removedByCheck.keys).distinct()
+                        allIds.take(8).forEach { id ->
+                            val title = summary.checkTitles[id]?.let { if (isCs) it.first else it.second } ?: id
+                            val add = summary.addedByCheck[id] ?: 0
+                            val rem = summary.removedByCheck[id] ?: 0
+                            Text(
+                                text = "• $title: +$add / -$rem",
+                                fontSize = 11.sp,
+                                color = TextSecondaryDark
+                            )
+                        }
+                    } else if (summary.evaluatedRecords == 0) {
+                        Text(
+                            text = if (isCs) "Tato relace neobsahuje serializovaná vstupní data (vytvořena před v1.10)." else "This session was logged before v1.10 and has no saved input snapshots.",
+                            fontSize = 11.sp,
+                            color = AmberWarning
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { reEvalSummary = null }) {
+                    Text(if (isCs) "Zavřít" else "Close")
+                }
+            }
         )
     }
 
@@ -706,7 +836,7 @@ fun SessionDetailInspector(
                 modifier = Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = onBack) {
+                IconButton(onClick = onBack, modifier = Modifier.minimumInteractiveComponentSize()) {
                     Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = if (isCs) "Zpět" else "Back", tint = TextPrimaryDark)
                 }
                 Spacer(modifier = Modifier.width(4.dp))
@@ -729,7 +859,8 @@ fun SessionDetailInspector(
                 OutlinedButton(
                     onClick = onOpenCharts,
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Icon(imageVector = Icons.Default.ShowChart, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanTertiary)
                     Spacer(modifier = Modifier.width(4.dp))
@@ -739,7 +870,8 @@ fun SessionDetailInspector(
                     onClick = onExportCsv,
                     colors = ButtonDefaults.buttonColors(containerColor = CyanPrimary),
                     shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) {
                     Icon(imageVector = Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp), tint = DarkSlate900)
                     Spacer(modifier = Modifier.width(4.dp))
@@ -748,7 +880,104 @@ fun SessionDetailInspector(
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(6.dp))
+
+        // F2, F8, F10, F11 quick action strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilledTonalButton(
+                onClick = onStartSyncedReplay,
+                enabled = records.isNotEmpty(),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("start_synced_replay_button")
+            ) {
+                Icon(imageVector = Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp), tint = EmeraldSignal)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(text = if (isCs) "Přehrát (Mapa + Graf)" else "Replay (Map + Chart)", fontSize = 11.sp)
+            }
+
+            OutlinedButton(
+                onClick = { showDeepAnalytics = !showDeepAnalytics },
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("toggle_deep_analytics_button")
+            ) {
+                Icon(imageVector = Icons.Default.Analytics, contentDescription = null, modifier = Modifier.size(16.dp), tint = CyanTertiary)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = if (isCs) {
+                        if (showDeepAnalytics) "Skrýt analytiku" else "Analytika"
+                    } else {
+                        if (showDeepAnalytics) "Hide Analytics" else "Analytics"
+                    },
+                    fontSize = 11.sp
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    if (isReEvaluating) return@OutlinedButton
+                    isReEvaluating = true
+                    scope.launch {
+                        val res = withContext(Dispatchers.Default) {
+                            SecurityInputSerializer.reEvaluateSession(
+                                records = records,
+                                profile = currentSettings.environmentProfile,
+                                disabledCheckIds = currentSettings.disabledSecurityChecks
+                            )
+                        }
+                        isReEvaluating = false
+                        reEvalSummary = res
+                    }
+                },
+                enabled = !isReEvaluating && records.isNotEmpty(),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("re_evaluate_session_button")
+            ) {
+                Icon(imageVector = Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp), tint = AmberWarning)
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(text = if (isCs) "Znovu vyhodnotit" else "Re-evaluate", fontSize = 11.sp)
+            }
+
+            rawFiles.gnssLoggerFile?.let { file ->
+                OutlinedButton(
+                    onClick = { onExportRawFile(file, "text/plain") },
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("export_raw_gnss_button")
+                ) {
+                    Text(text = "Raw .txt", fontSize = 11.sp, color = CyanTertiary)
+                }
+            }
+
+            rawFiles.rinexObsFile?.let { file ->
+                OutlinedButton(
+                    onClick = { onExportRawFile(file, "text/plain") },
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("export_rinex_button")
+                ) {
+                    Text(text = "RINEX .obs", fontSize = 11.sp, color = EmeraldSignal)
+                }
+            }
+        }
+
+        if (showDeepAnalytics) {
+            Spacer(modifier = Modifier.height(8.dp))
+            SessionAnalyticsPanel(
+                summary = analyticsSummary,
+                isCs = isCs,
+                onShowHandoversOnMap = onShowHandoversOnMap
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         // Session Analytics Summary Card
         Card(
@@ -767,66 +996,108 @@ fun SessionDetailInspector(
                 Row(modifier = Modifier.fillMaxWidth()) {
                     HistoryMetricItem(
                         label = "SIM 1 RSRP",
-                        value = (stats["r1Avg"] as? Int)?.let { "$it dBm" } ?: "—",
+                        value = records.mapNotNull { it.sim1Rsrp }.takeIf { it.isNotEmpty() }?.average()?.toInt()?.let { "$it dBm" } ?: "—",
                         modifier = Modifier.weight(1f)
                     )
                     HistoryMetricItem(
                         label = "SIM 2 RSRP",
-                        value = (stats["r2Avg"] as? Int)?.let { "$it dBm" } ?: "—",
+                        value = records.mapNotNull { it.sim2Rsrp }.takeIf { it.isNotEmpty() }?.average()?.toInt()?.let { "$it dBm" } ?: "—",
                         modifier = Modifier.weight(1f)
                     )
                     HistoryMetricItem(
                         label = if (isCs) "Prům. PDOP" else "Avg PDOP",
-                        value = (stats["pdopAvg"] as? Double)?.let { String.format(Locale.US, "%.2f", it) } ?: "—",
+                        value = records.filter { it.satellitesUsedInFix >= 4 && it.pdop > 0f && it.pdop < 9f }
+                            .map { it.pdop }.takeIf { it.isNotEmpty() }?.average()
+                            ?.let { String.format(Locale.US, "%.2f", it) } ?: "—",
                         modifier = Modifier.weight(1f)
                     )
                     HistoryMetricItem(
                         label = "S1 5G/4G",
-                        value = "${stats["pct5g1"]}%/${stats["pct4g1"]}%",
+                        value = run {
+                            val tot = records.size.coerceAtLeast(1)
+                            val nr = records.count { it.sim1NetworkGen.contains("5G") } * 100 / tot
+                            val lte = records.count { it.sim1NetworkGen.contains("4G") || it.sim1NetworkGen.contains("LTE") } * 100 / tot
+                            "$nr%/$lte%"
+                        },
                         modifier = Modifier.weight(1f)
                     )
                 }
-                val r1Min = stats["r1Min"] as? Int
-                val r1Max = stats["r1Max"] as? Int
-                val r2Min = stats["r2Min"] as? Int
-                val r2Max = stats["r2Max"] as? Int
-                val pct5g2 = stats["pct5g2"] as? Int ?: 0
-                val pct4g2 = stats["pct4g2"] as? Int ?: 0
-                val wpCount = stats["waypoints"] as? Int ?: 0
-                val secMaxRisk = stats["secMaxRisk"] as? Int
-                val secAlertsCount = stats["secAlertsCount"] as? Int ?: 0
-                if (r1Min != null || r2Min != null || wpCount > 0 || secMaxRisk != null) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    val s2Part = if (r2Min != null || pct5g2 > 0 || pct4g2 > 0) {
-                        " • S2: ${r2Min ?: "—"}..${r2Max ?: "—"} dBm (5G/4G: $pct5g2%/$pct4g2%)"
-                    } else ""
-                    val secPart = secMaxRisk?.let { maxR ->
-                        if (isCs) " • Max riziko: $maxR% (výstrah: $secAlertsCount)"
-                        else " • Max risk: $maxR% (alerts: $secAlertsCount)"
-                    } ?: ""
+                val secRecords = records.filter { it.securityRiskScore != null }
+                if (secRecords.isNotEmpty()) {
+                    val maxRisk = secRecords.maxOf { it.securityRiskScore ?: 0 }
+                    val alertCount = secRecords.count { it.securityStatus == "WARNING" || it.securityStatus == "CRITICAL" }
+                    val secSummaryColor = when {
+                        maxRisk >= 65 || secRecords.any { it.securityStatus == "CRITICAL" } -> RoseCritical
+                        maxRisk >= 25 || alertCount > 0 -> AmberWarning
+                        else -> EmeraldSignal
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = if (isCs) {
-                            "S1 rozsah: ${r1Min ?: "—"} až ${r1Max ?: "—"} dBm$s2Part • Značky: $wpCount$secPart"
+                            "Max riziko: $maxRisk% (výstrah: $alertCount)"
                         } else {
-                            "S1 range: ${r1Min ?: "—"} to ${r1Max ?: "—"} dBm$s2Part • Waypoints: $wpCount$secPart"
+                            "Max risk: $maxRisk% (alerts: $alertCount)"
                         },
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
-                        color = if (secAlertsCount > 0) AmberWarning else TextSecondaryDark
+                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        color = secSummaryColor
                     )
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
+        // F12: Waypoint filter bar when waypoints exist
+        val waypointCount = remember(records) {
+            records.count { !it.waypointNote.isNullOrBlank() || it.waypointType.isNotBlank() }
+        }
+        if (waypointCount > 0) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = selectedWaypointFilter == null,
+                    onClick = { selectedWaypointFilter = null },
+                    modifier = Modifier.testTag("wp_filter_all"),
+                    label = { Text(if (isCs) "Vše (${records.size})" else "All (${records.size})", fontSize = 10.sp) }
+                )
+                WaypointType.entries.forEach { wt ->
+                    val cnt = records.count {
+                        (WaypointType.fromCode(it.waypointType) ?: if (!it.waypointNote.isNullOrBlank()) WaypointType.MANUAL else null) == wt
+                    }
+                    if (cnt > 0) {
+                        FilterChip(
+                            selected = selectedWaypointFilter == wt,
+                            onClick = { selectedWaypointFilter = if (selectedWaypointFilter == wt) null else wt },
+                            modifier = Modifier.testTag("wp_filter_${wt.code.lowercase()}"),
+                            label = { Text("${if (isCs) wt.labelCs else wt.labelEn} ($cnt)", fontSize = 10.sp) }
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            itemsIndexed(records, key = { _, r -> r.id }) { index, r ->
+            itemsIndexed(filteredRecords, key = { _, r -> r.id }) { index, r ->
                 val timeStr = timeFormat.format(Date(r.timestampMs))
                 val hasDop = r.satellitesUsedInFix >= 4 && r.pdop > 0f && r.pdop < 9.0f
                 val hasCoords = r.latitude != 0.0 || r.longitude != 0.0
+                val wpType = WaypointType.fromCode(r.waypointType)
+                    ?: if (!r.waypointNote.isNullOrBlank()) WaypointType.MANUAL else null
+                val wpBadgeColor = when (wpType) {
+                    WaypointType.AUTO_NO_SERVICE, WaypointType.AUTO_ALARM -> RoseCritical
+                    WaypointType.AUTO_2G, WaypointType.AUTO_GNSS_LOSS -> AmberWarning
+                    WaypointType.AUTO_TAC -> Purple5G
+                    WaypointType.MANUAL, null -> CyanTertiary
+                }
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -850,18 +1121,21 @@ fun SessionDetailInspector(
                                     fontWeight = FontWeight.Bold,
                                     color = TextPrimaryDark
                                 )
-                                if (!r.waypointNote.isNullOrBlank()) {
+                                if (wpType != null || !r.waypointNote.isNullOrBlank()) {
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Box(
                                         modifier = Modifier
-                                            .background(AmberWarning.copy(alpha = 0.25f), RoundedCornerShape(4.dp))
+                                            .background(wpBadgeColor.copy(alpha = 0.25f), RoundedCornerShape(4.dp))
                                             .padding(horizontal = 6.dp, vertical = 2.dp)
                                     ) {
+                                        val prefix = if (wpType == WaypointType.MANUAL || wpType == null) "★ " else "● "
+                                        val txt = r.waypointNote?.takeIf { it.isNotBlank() }
+                                            ?: wpType?.let { if (isCs) it.labelCs else it.labelEn }.orEmpty()
                                         Text(
-                                            text = "★ ${r.waypointNote}",
+                                            text = "$prefix$txt",
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
-                                            color = AmberWarning
+                                            color = wpBadgeColor
                                         )
                                     }
                                 }

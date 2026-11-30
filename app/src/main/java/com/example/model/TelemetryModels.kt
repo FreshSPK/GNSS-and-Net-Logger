@@ -263,6 +263,19 @@ enum class LogTriggerMode {
     HYBRID
 }
 
+enum class WaypointType(val code: String, val labelCs: String, val labelEn: String) {
+    MANUAL("MANUAL", "Ruční značka", "Manual Waypoint"),
+    AUTO_NO_SERVICE("AUTO_NO_SERVICE", "Ztráta služby >10s", "No Service >10s"),
+    AUTO_2G("AUTO_2G", "Pád na 2G", "2G Downgrade"),
+    AUTO_GNSS_LOSS("AUTO_GNSS_LOSS", "Ztráta GNSS >10s", "GNSS Loss >10s"),
+    AUTO_ALARM("AUTO_ALARM", "CRITICAL alarm", "CRITICAL Alarm"),
+    AUTO_TAC("AUTO_TAC", "Handover + TAC", "Handover + TAC");
+
+    companion object {
+        fun fromCode(code: String?): WaypointType? = entries.firstOrNull { it.code == code }
+    }
+}
+
 data class LoggedFieldsSelection(
     val logGnss: Boolean = true,
     val logCellularRf: Boolean = true,
@@ -271,7 +284,8 @@ data class LoggedFieldsSelection(
     val logNeighbors: Boolean = true,
     val logBattery: Boolean = true,
     val logNmea: Boolean = true,
-    val logSpoofing: Boolean = true
+    val logSpoofing: Boolean = true,
+    val logRawGnssFile: Boolean = false
 )
 
 data class LoggingSettings(
@@ -294,5 +308,18 @@ data class LoggingSettings(
     val drivingMode: Boolean = false,
     val highContrastMode: Boolean = false,
     val fontScaleMultiplier: Float = 1.0f, // 1.0f, 1.25f, 1.5f
-    val keepScreenOn: Boolean = false
+    val keepScreenOn: Boolean = false,
+    // v1.10 New Settings (F4, F5, F6, F11, F14, F17, F18)
+    val environmentProfile: EnvironmentProfile = EnvironmentProfile.AUTO,
+    val disabledSecurityChecks: Set<String> = emptySet(),
+    val alertHysteresisSeconds: Int = 5,
+    val alertSoundMode: AlertSoundMode = AlertSoundMode.VIBRATE,
+    val externalGnssEnabled: Boolean = false,
+    val externalGnssDeviceAddress: String = "",
+    val externalGnssDeviceName: String = "",
+    val offlineMapOnly: Boolean = false,
+    val voiceAlertsEnabled: Boolean = false,
+    val rawGnssRinexEnabled: Boolean = false,
+    val localEncryptionEnabled: Boolean = false,
+    val biometricLockEnabled: Boolean = false
 )

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CellTower
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.GpsFixed
@@ -47,12 +48,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.analytics.SessionAnalytics
 import com.example.bts.BtsGeoUtils
 import com.example.data.db.BtsTowerEntity
+import com.example.data.db.CoverageGridEntity
 import com.example.data.db.TelemetryRecord
+import com.example.map.OfflineMapManager
 import com.example.model.CellularState
 import com.example.model.GnssState
 import com.example.model.MapTrailPoint
+import com.example.model.SecurityIncident
+import com.example.model.WaypointType
+import com.example.ui.components.SessionReplayPlayerBar
+import com.example.ui.components.SessionReplayState
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
 import org.osmdroid.events.DelayedMapListener
@@ -85,6 +93,8 @@ import kotlin.math.sqrt
 
 enum class MapVisualizationMode {
     RSRP_SIGNAL,
+    DELTA_S1_S2,
+    COVERAGE,
     SPEED,
     SATELLITES,
     PDOP,
@@ -138,6 +148,16 @@ private fun computeSegmentColor(
                 else -> AndroidColor.parseColor("#F43F5E")
             }
         }
+        MapVisualizationMode.DELTA_S1_S2 -> {
+            val delta = if (sim1Rsrp != null && sim2Rsrp != null) sim1Rsrp - sim2Rsrp else null
+            when {
+                delta == null -> AndroidColor.parseColor("#64748B")
+                delta > 5 -> AndroidColor.parseColor("#10B981")
+                delta >= -5 -> AndroidColor.parseColor("#06B6D4")
+                else -> AndroidColor.parseColor("#EC4899")
+            }
+        }
+        MapVisualizationMode.COVERAGE -> AndroidColor.TRANSPARENT
         MapVisualizationMode.SPEED -> {
             when {
                 speedKmh < 10f -> AndroidColor.parseColor("#3B82F6")
@@ -306,7 +326,22 @@ fun MapTab(
     loadSiteCells: suspend (plmn: String, enodebId: Long, cellId: Long) -> List<BtsTowerEntity> = { _, _, _ -> emptyList() },
     onInspectBtsInDb: (query: String) -> Unit = {},
     focusedBts: Triple<Double, Double, String>? = null,
-    onClearFocusedBts: () -> Unit = {}
+    onClearFocusedBts: () -> Unit = {},
+    coverageCells: List<CoverageGridEntity> = emptyList(),
+    isRebuildingCoverage: Boolean = false,
+    coverageScanProgress: Int = 0,
+    onRebuildCoverage: () -> Unit = {},
+    onExportCoverageGeoJson: () -> Unit = {},
+    offlineMapOnly: Boolean = false,
+    replayState: SessionReplayState? = null,
+    onToggleReplayPlay: () -> Unit = {},
+    onSeekReplay: (Int) -> Unit = {},
+    onCycleReplaySpeed: () -> Unit = {},
+    onCloseReplay: () -> Unit = {},
+    focusedIncident: SecurityIncident? = null,
+    onClearFocusedIncident: () -> Unit = {},
+    handoverMarkers: List<SessionAnalytics.HandoverPoint> = emptyList(),
+    onClearHandoverMarkers: () -> Unit = {}
 ) {
     val isCs = lang != "EN"
     val context = LocalContext.current
@@ -314,11 +349,20 @@ fun MapTab(
     var mapViewInstance by remember { mutableStateOf<MapView?>(null) }
     var locationMarker by remember { mutableStateOf<Marker?>(null) }
     var selectedPointMarker by remember { mutableStateOf<Marker?>(null) }
+    var replayCursorMarker by remember { mutableStateOf<Marker?>(null) }
     var accuracyCircleOverlay by remember { mutableStateOf<Polygon?>(null) }
     var activeMode by remember { mutableStateOf(MapVisualizationMode.RSRP_SIGNAL) }
     var mapRsrpSimSlot by remember {
         mutableStateOf(if (cellular.sim2.isDataActive && !cellular.sim1.isDataActive) 2 else 1)
     }
+    var covSimFilter by remember { mutableStateOf(1) }
+    var covPlmnFilter by remember { mutableStateOf<String?>(null) }
+    var covRatFilter by remember { mutableStateOf<String?>(null) }
+    var showOfflineDownloadDialog by remember { mutableStateOf(false) }
+    var offlineRegionName by remember { mutableStateOf("") }
+    var offlineDownloadProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var offlineDownloadStatus by remember { mutableStateOf<String?>(null) }
+
     var autoFollow by remember { mutableStateOf(true) }
     var showBtsLayer by remember { mutableStateOf(true) }
     var selectedReplayPoint by remember { mutableStateOf<TelemetryRecord?>(null) }
@@ -332,6 +376,7 @@ fun MapTab(
     val latestContext by rememberUpdatedState(context)
 
     val btsDrawableCache = remember { HashMap<String, BitmapDrawable>() }
+    val coverageFolder = remember { FolderOverlay() }
     val accuracyFolder = remember { FolderOverlay() }
     val routeFolder = remember { FolderOverlay() }
     val btsFolder = remember { FolderOverlay() }
@@ -374,6 +419,12 @@ fun MapTab(
         }
     }
 
+    // Enforce F14 offlineMapOnly on MapView
+    LaunchedEffect(mapViewInstance, offlineMapOnly) {
+        val mv = mapViewInstance ?: return@LaunchedEffect
+        mv.setUseDataConnection(!offlineMapOnly)
+    }
+
     // Apply dark or light tile color filter when darkMapMode or MapView changes
     LaunchedEffect(mapViewInstance, darkMapMode) {
         val mv = mapViewInstance ?: return@LaunchedEffect
@@ -399,7 +450,7 @@ fun MapTab(
         if (replayRecords == null && activeMode != MapVisualizationMode.BTS_ONLY && gnss.hasFix && (gnss.latitude != 0.0 || gnss.longitude != 0.0)) {
             val point = GeoPoint(gnss.latitude, gnss.longitude)
             locationMarker?.position = point
-            if (autoFollow && focusedReplayPoint == null && focusedBts == null) {
+            if (autoFollow && focusedReplayPoint == null && focusedBts == null && focusedIncident == null) {
                 mv.controller.animateTo(point)
             }
             mv.invalidate()
@@ -414,6 +465,106 @@ fun MapTab(
         showBtsLayer = true
         mv.controller.setZoom(16.5)
         mv.controller.setCenter(GeoPoint(target.first, target.second))
+        mv.invalidate()
+    }
+
+    // Center camera on F3 focusedIncident
+    LaunchedEffect(focusedIncident, mapViewInstance) {
+        val mv = mapViewInstance ?: return@LaunchedEffect
+        val inc = focusedIncident ?: return@LaunchedEffect
+        val lat = inc.latitude ?: return@LaunchedEffect
+        val lon = inc.longitude ?: return@LaunchedEffect
+        if (lat == 0.0 && lon == 0.0) return@LaunchedEffect
+        autoFollow = false
+        mv.controller.setZoom(16.5)
+        mv.controller.setCenter(GeoPoint(lat, lon))
+        mv.invalidate()
+    }
+
+    // F10: Moving replay cursor marker & subtle camera follow
+    LaunchedEffect(replayState?.currentIndex, replayState?.records, mapViewInstance) {
+        val mv = mapViewInstance ?: return@LaunchedEffect
+        replayCursorMarker?.let { markersFolder.remove(it) }
+        replayCursorMarker = null
+        val rs = replayState
+        if (rs != null && rs.records.isNotEmpty()) {
+            val rec = rs.records.getOrNull(rs.currentIndex.coerceIn(0, rs.records.lastIndex))
+            if (rec != null && (rec.latitude != 0.0 || rec.longitude != 0.0)) {
+                val pt = GeoPoint(rec.latitude, rec.longitude)
+                val marker = Marker(mv).apply {
+                    position = pt
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    icon = createBtsMarkerDrawableCached(
+                        context = context,
+                        cache = btsDrawableCache,
+                        fillArgb = EmeraldSignal.toArgb(),
+                        strokeArgb = AndroidColor.WHITE,
+                        label = "▶",
+                        isServing = true
+                    )
+                    title = "#${rs.currentIndex + 1} (${rec.sim1Rsrp ?: "—"} dBm)"
+                }
+                markersFolder.add(marker)
+                replayCursorMarker = marker
+                if (rs.isPlaying) {
+                    mv.controller.animateTo(pt)
+                }
+            }
+        }
+        mv.invalidate()
+    }
+
+    // F7: Render 50m Coverage Grid Polygons when MapVisualizationMode.COVERAGE is active
+    LaunchedEffect(activeMode, coverageCells, covSimFilter, covPlmnFilter, covRatFilter, mapViewportCenter, mapZoomLevel, mapViewInstance) {
+        val mv = mapViewInstance ?: return@LaunchedEffect
+        coverageFolder.items?.clear()
+        if (activeMode == MapVisualizationMode.COVERAGE) {
+            val centerLat = mv.mapCenter.latitude
+            val centerLon = mv.mapCenter.longitude
+            val filtered = coverageCells
+                .filter {
+                    it.sampleCount >= 3 &&
+                        it.simSlot == covSimFilter &&
+                        (covPlmnFilter == null || it.plmn == covPlmnFilter) &&
+                        (covRatFilter == null || it.rat == covRatFilter)
+                }
+                .sortedBy {
+                    val dLat = it.centerLat - centerLat
+                    val dLon = it.centerLon - centerLon
+                    dLat * dLat + dLon * dLon
+                }
+                .take(500)
+
+            for (c in filtered) {
+                val baseArgb = computeSegmentColor(
+                    mode = MapVisualizationMode.RSRP_SIGNAL,
+                    simSlot = 1,
+                    sim1Rsrp = c.medianRsrp.toInt(),
+                    sim2Rsrp = null,
+                    speedKmh = 0f,
+                    satellitesUsed = 10,
+                    pdop = 1f
+                )
+                val poly = Polygon(mv).apply {
+                    points = listOf(
+                        GeoPoint(c.minLat, c.minLon),
+                        GeoPoint(c.minLat, c.maxLon),
+                        GeoPoint(c.maxLat, c.maxLon),
+                        GeoPoint(c.maxLat, c.minLon)
+                    )
+                    fillPaint.color = AndroidColor.argb(
+                        115,
+                        AndroidColor.red(baseArgb),
+                        AndroidColor.green(baseArgb),
+                        AndroidColor.blue(baseArgb)
+                    )
+                    outlinePaint.color = baseArgb
+                    outlinePaint.strokeWidth = 1.2f
+                    title = "${c.rat} (${c.plmn}) • ${c.medianRsrp.toInt()} dBm (n=${c.sampleCount})"
+                }
+                coverageFolder.add(poly)
+            }
+        }
         mv.invalidate()
     }
 
@@ -474,13 +625,13 @@ fun MapTab(
         mv.invalidate()
     }
 
-    // Unified colored polyline renderer for BOTH Live trail AND Historical Replay (suppressed in BTS_ONLY)
+    // Unified colored polyline renderer for BOTH Live trail AND Historical Replay (suppressed in BTS_ONLY / COVERAGE)
     val zoomBucket = remember(mapZoomLevel) { floor(mapZoomLevel * 2.0) / 2.0 }
-    LaunchedEffect(replayRecords, liveTrail, activeMode, mapRsrpSimSlot, focusedReplayPoint, zoomBucket, mapViewInstance) {
+    LaunchedEffect(replayRecords, liveTrail, activeMode, mapRsrpSimSlot, focusedReplayPoint, focusedIncident, handoverMarkers, zoomBucket, mapViewInstance) {
         val mv = mapViewInstance ?: return@LaunchedEffect
         routeFolder.items?.clear()
 
-        if (activeMode == MapVisualizationMode.BTS_ONLY) {
+        if (activeMode == MapVisualizationMode.BTS_ONLY || activeMode == MapVisualizationMode.COVERAGE) {
             locationMarker?.let { markersFolder.remove(it) }
             mv.invalidate()
             return@LaunchedEffect
@@ -565,9 +716,10 @@ fun MapTab(
                 routeFolder.add(fastOverlay)
             }
 
-            // Start, End, Waypoint, and Focused Point markers using pre-indexed positions (O(N))
+            // Start, End, F12 Typed Waypoint, and Focused Point markers using pre-indexed positions (O(N))
             validIndexedRecords.forEachIndexed { posIdx, (origIdx, r) ->
-                val isWaypoint = !r.waypointNote.isNullOrBlank()
+                val wpType = WaypointType.fromCode(r.waypointType)
+                val isWaypoint = wpType != null || !r.waypointNote.isNullOrBlank()
                 val isFocused = focusedReplayPoint != null && r.id == focusedReplayPoint.id
                 val sessionIdx = origIdx + 1
                 if (isFocused || isWaypoint || posIdx == 0 || posIdx == validIndexedRecords.lastIndex) {
@@ -575,16 +727,64 @@ fun MapTab(
                         position = GeoPoint(r.latitude, r.longitude)
                         title = when {
                             isFocused -> if (isCs) "Vybraný bod #$sessionIdx" else "Selected #$sessionIdx"
+                            wpType != null -> "${if (wpType == WaypointType.MANUAL) "★" else "●"} ${r.waypointNote?.takeIf { it.isNotBlank() } ?: if (isCs) wpType.labelCs else wpType.labelEn}"
                             isWaypoint -> "★ ${r.waypointNote}"
                             posIdx == 0 -> "Start"
                             else -> if (isCs) "Konec" else "End"
                         }
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                        if (isWaypoint && !isFocused) {
+                            val badgeFill = when (wpType) {
+                                WaypointType.AUTO_NO_SERVICE, WaypointType.AUTO_ALARM -> RoseCritical.toArgb()
+                                WaypointType.AUTO_2G, WaypointType.AUTO_GNSS_LOSS -> AmberWarning.toArgb()
+                                WaypointType.AUTO_TAC -> Purple5G.toArgb()
+                                else -> CyanTertiary.toArgb()
+                            }
+                            val badgeTag = when (wpType) {
+                                WaypointType.AUTO_NO_SERVICE -> "NO"
+                                WaypointType.AUTO_2G -> "2G"
+                                WaypointType.AUTO_GNSS_LOSS -> "GN"
+                                WaypointType.AUTO_ALARM -> "AL"
+                                WaypointType.AUTO_TAC -> "HO"
+                                else -> "WP"
+                            }
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                            icon = createBtsMarkerDrawableCached(
+                                context = context,
+                                cache = btsDrawableCache,
+                                fillArgb = badgeFill,
+                                strokeArgb = AndroidColor.WHITE,
+                                label = badgeTag,
+                                isServing = false
+                            )
+                        } else {
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                        }
                         setOnMarkerClickListener { _, _ ->
                             selectedBtsSite = null
                             selectedReplayPoint = r
                             true
                         }
+                    }
+                    routeFolder.add(m)
+                }
+            }
+
+            // F8 Handover pins when navigated from Session Analytics
+            handoverMarkers.forEach { ho ->
+                if (ho.latitude != 0.0 || ho.longitude != 0.0) {
+                    val m = Marker(mv).apply {
+                        position = GeoPoint(ho.latitude, ho.longitude)
+                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                        icon = createBtsMarkerDrawableCached(
+                            context = context,
+                            cache = btsDrawableCache,
+                            fillArgb = Purple5G.toArgb(),
+                            strokeArgb = AndroidColor.WHITE,
+                            label = "HO${ho.simSlot}",
+                            isServing = true
+                        )
+                        title = "SIM ${ho.simSlot} Handover"
+                        snippet = "${ho.fromCell} → ${ho.toCell}"
                     }
                     routeFolder.add(m)
                 }
@@ -645,6 +845,29 @@ fun MapTab(
                 if (markersFolder.items?.contains(marker) != true) {
                     markersFolder.add(marker)
                 }
+            }
+        }
+
+        // F3 Focused Incident Pin
+        focusedIncident?.let { inc ->
+            val lat = inc.latitude
+            val lon = inc.longitude
+            if (lat != null && lon != null && (lat != 0.0 || lon != 0.0)) {
+                val incMarker = Marker(mv).apply {
+                    position = GeoPoint(lat, lon)
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    icon = createBtsMarkerDrawableCached(
+                        context = context,
+                        cache = btsDrawableCache,
+                        fillArgb = RoseCritical.toArgb(),
+                        strokeArgb = AndroidColor.WHITE,
+                        label = "!",
+                        isServing = true
+                    )
+                    title = if (isCs) inc.titleCs else inc.titleEn
+                    snippet = if (isCs) inc.detailCs else inc.detailEn
+                }
+                routeFolder.add(incMarker)
             }
         }
         mv.invalidate()
@@ -1091,10 +1314,11 @@ fun MapTab(
                         override fun longPressHelper(p: GeoPoint?): Boolean = false
                     })
                     overlays.add(0, tapEventsOverlay)
-                    overlays.add(1, accuracyFolder)
-                    overlays.add(2, routeFolder)
-                    overlays.add(3, btsFolder)
-                    overlays.add(4, markersFolder)
+                    overlays.add(1, coverageFolder)
+                    overlays.add(2, accuracyFolder)
+                    overlays.add(3, routeFolder)
+                    overlays.add(4, btsFolder)
+                    overlays.add(5, markersFolder)
 
                     val marker = Marker(this).apply {
                         position = initPos
@@ -1127,9 +1351,11 @@ fun MapTab(
                 }
                 locationMarker = null
                 selectedPointMarker = null
+                replayCursorMarker = null
                 accuracyCircleOverlay = null
                 sim1LinkPolyline = null
                 sim2LinkPolyline = null
+                coverageFolder.items?.clear()
                 accuracyFolder.items?.clear()
                 routeFolder.items?.clear()
                 btsFolder.items?.clear()
@@ -1164,6 +1390,18 @@ fun MapTab(
                         label = "RSRP",
                         selected = activeMode == MapVisualizationMode.RSRP_SIGNAL,
                         onClick = { activeMode = MapVisualizationMode.RSRP_SIGNAL }
+                    )
+                    ModeButton(
+                        label = "S1−S2 Δ",
+                        selected = activeMode == MapVisualizationMode.DELTA_S1_S2,
+                        modifier = Modifier.testTag("map_mode_delta_button"),
+                        onClick = { activeMode = MapVisualizationMode.DELTA_S1_S2 }
+                    )
+                    ModeButton(
+                        label = if (isCs) "Pokrytí" else "Coverage",
+                        selected = activeMode == MapVisualizationMode.COVERAGE,
+                        modifier = Modifier.testTag("map_mode_coverage_button"),
+                        onClick = { activeMode = MapVisualizationMode.COVERAGE }
                     )
                     ModeButton(
                         label = if (isCs) "Rychlost" else "Speed",
@@ -1201,13 +1439,34 @@ fun MapTab(
                 }
             }
 
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
 
-            // Top-right quick toggles: BTS Layer + Dark/Light map
+            // Top-right quick toggles: Offline Tiles + BTS Layer + Dark/Light map
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = DarkSlate800.copy(alpha = 0.95f))
+                ) {
+                    IconButton(
+                        onClick = {
+                            offlineDownloadStatus = null
+                            offlineDownloadProgress = null
+                            showOfflineDownloadDialog = true
+                        },
+                        modifier = Modifier.size(48.dp).testTag("download_offline_area_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CloudDownload,
+                            contentDescription = if (isCs) "Stáhnout offline dlaždice" else "Download Offline Tiles",
+                            tint = if (offlineMapOnly) EmeraldSignal else CyanTertiary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
                 Card(
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(
@@ -1283,6 +1542,105 @@ fun MapTab(
                         LegendRow(color = Color(0xFF84CC16), text = if (isCs) "-80 až -90 dBm" else "-80 to -90 dBm")
                         LegendRow(color = AmberWarning, text = if (isCs) "-90 až -105 dBm" else "-90 to -105 dBm")
                         LegendRow(color = RoseCritical, text = if (isCs) "< -105 dBm (Slabý)" else "< -105 dBm (Poor)")
+                    }
+                    MapVisualizationMode.DELTA_S1_S2 -> {
+                        Text(text = if (isCs) "ROZDÍL SIM 1 − SIM 2" else "SIM 1 − SIM 2 DELTA", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = TextSecondaryDark)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LegendRow(color = EmeraldSignal, text = if (isCs) "SIM 1 silnější (> +5 dB)" else "SIM 1 stronger (> +5 dB)")
+                        LegendRow(color = CyanTertiary, text = if (isCs) "Vyrovnané (−5 až +5 dB)" else "Balanced (−5 to +5 dB)")
+                        LegendRow(color = Color(0xFFEC4899), text = if (isCs) "SIM 2 silnější (< −5 dB)" else "SIM 2 stronger (< −5 dB)")
+                    }
+                    MapVisualizationMode.COVERAGE -> {
+                        Text(text = if (isCs) "MAPA POKRYTÍ (50m MŘÍŽKA)" else "COVERAGE GRID (50m CELLS)", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = CyanTertiary)
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            FilterChip(
+                                selected = covSimFilter == 1,
+                                onClick = { covSimFilter = 1 },
+                                label = { Text("S1", fontSize = 9.sp) },
+                                modifier = Modifier.height(24.dp)
+                            )
+                            FilterChip(
+                                selected = covSimFilter == 2,
+                                onClick = { covSimFilter = 2 },
+                                label = { Text("S2", fontSize = 9.sp) },
+                                modifier = Modifier.height(24.dp)
+                            )
+                        }
+                        val plmns = remember(coverageCells) { coverageCells.map { it.plmn }.distinct().sorted() }
+                        if (plmns.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.widthIn(max = 200.dp).horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                FilterChip(
+                                    selected = covPlmnFilter == null,
+                                    onClick = { covPlmnFilter = null },
+                                    label = { Text(if (isCs) "Vše" else "All", fontSize = 9.sp) },
+                                    modifier = Modifier.height(24.dp)
+                                )
+                                plmns.forEach { p ->
+                                    FilterChip(
+                                        selected = covPlmnFilter == p,
+                                        onClick = { covPlmnFilter = if (covPlmnFilter == p) null else p },
+                                        label = { Text(p, fontSize = 9.sp) },
+                                        modifier = Modifier.height(24.dp)
+                                    )
+                                }
+                            }
+                        }
+                        val rats = remember(coverageCells) { coverageCells.map { it.rat }.distinct().sorted() }
+                        if (rats.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Row(
+                                modifier = Modifier.widthIn(max = 200.dp).horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                FilterChip(
+                                    selected = covRatFilter == null,
+                                    onClick = { covRatFilter = null },
+                                    label = { Text(if (isCs) "Vše RAT" else "All RAT", fontSize = 9.sp) },
+                                    modifier = Modifier.height(24.dp)
+                                )
+                                rats.forEach { rat ->
+                                    FilterChip(
+                                        selected = covRatFilter == rat,
+                                        onClick = { covRatFilter = if (covRatFilter == rat) null else rat },
+                                        label = { Text(rat, fontSize = 9.sp) },
+                                        modifier = Modifier.height(24.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (isCs) "Buňky ≥3 vzorky: ${coverageCells.count { it.sampleCount >= 3 }}" else "Cells ≥3 pts: ${coverageCells.count { it.sampleCount >= 3 }}",
+                            fontSize = 9.sp,
+                            color = TextSecondaryDark
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            OutlinedButton(
+                                onClick = onRebuildCoverage,
+                                enabled = !isRebuildingCoverage,
+                                modifier = Modifier.heightIn(min = 36.dp).testTag("rebuild_coverage_button"),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = if (isRebuildingCoverage) "$coverageScanProgress" else if (isCs) "Přepočítat" else "Rebuild",
+                                    fontSize = 10.sp
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onExportCoverageGeoJson,
+                                enabled = coverageCells.any { it.sampleCount >= 3 },
+                                modifier = Modifier.heightIn(min = 36.dp).testTag("export_coverage_geojson_button"),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(text = "GeoJSON", fontSize = 10.sp)
+                            }
+                        }
                     }
                     MapVisualizationMode.SPEED -> {
                         Text(text = if (isCs) "LEGENDA RYCHLOST" else "SPEED LEGEND", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = TextSecondaryDark)
@@ -1811,7 +2169,43 @@ fun MapTab(
             }
         }
 
-        if (focusedBts != null && selectedBtsSite == null && selectedReplayPoint == null) {
+        if (focusedIncident != null && selectedBtsSite == null && selectedReplayPoint == null) {
+            Card(
+                modifier = Modifier
+                    .padding(start = 12.dp, bottom = if (hasBottomBanner) 78.dp else 24.dp, end = 76.dp)
+                    .align(Alignment.BottomStart)
+                    .testTag("focused_incident_card"),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = DarkSlate800.copy(alpha = 0.96f)),
+                border = BorderStroke(1.2.dp, RoseCritical)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f, fill = false)) {
+                        Text(
+                            text = if (isCs) focusedIncident.titleCs else focusedIncident.titleEn,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold,
+                            color = RoseCritical
+                        )
+                        Text(
+                            text = if (isCs) focusedIncident.detailCs else focusedIncident.detailEn,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = TextSecondaryDark,
+                            maxLines = 2
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    IconButton(onClick = onClearFocusedIncident, modifier = Modifier.minimumInteractiveComponentSize()) {
+                        Icon(imageVector = Icons.Default.Close, contentDescription = if (isCs) "Zavřít" else "Close", tint = TextSecondaryDark)
+                    }
+                }
+            }
+        }
+
+        if (handoverMarkers.isNotEmpty() && selectedBtsSite == null && selectedReplayPoint == null && focusedIncident == null) {
             Card(
                 modifier = Modifier
                     .padding(start = 12.dp, bottom = if (hasBottomBanner) 78.dp else 24.dp, end = 76.dp)
@@ -1823,22 +2217,171 @@ fun MapTab(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(imageVector = Icons.Default.CellTower, contentDescription = null, tint = AmberWarning, modifier = Modifier.size(16.dp))
+                    Text(
+                        text = if (isCs) "Piny předání (HO): ${handoverMarkers.size}" else "Handover pins: ${handoverMarkers.size}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Purple5G
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    IconButton(onClick = onClearHandoverMarkers, modifier = Modifier.minimumInteractiveComponentSize()) {
+                        Icon(imageVector = Icons.Default.Close, contentDescription = "Close", tint = TextSecondaryDark)
+                    }
+                }
+            }
+        }
+
+        if (focusedBts != null && selectedBtsSite == null && selectedReplayPoint == null && focusedIncident == null && handoverMarkers.isEmpty()) {
+            Card(
+                modifier = Modifier
+                    .padding(start = 12.dp, bottom = if (hasBottomBanner) 78.dp else 24.dp, end = 76.dp)
+                    .align(Alignment.BottomStart)
+                    .testTag("focused_bts_card"),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = DarkSlate800.copy(alpha = 0.96f)),
+                border = BorderStroke(1.dp, CyanTertiary)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(imageVector = Icons.Default.CellTower, contentDescription = null, tint = CyanTertiary, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = focusedBts.third,
                         style = MaterialTheme.typography.bodySmall,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimaryDark,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    IconButton(onClick = onClearFocusedBts, modifier = Modifier.size(24.dp)) {
-                        Icon(imageVector = Icons.Default.Close, contentDescription = if (isCs) "Zavřít" else "Close", tint = TextSecondaryDark, modifier = Modifier.size(14.dp))
+                    IconButton(onClick = onClearFocusedBts, modifier = Modifier.minimumInteractiveComponentSize()) {
+                        Icon(imageVector = Icons.Default.Close, contentDescription = if (isCs) "Zavřít" else "Close", tint = TextSecondaryDark)
                     }
                 }
             }
         }
+
+        // F10: Synced Session Replay Player overlay at bottom
+        if (replayState != null && replayState.records.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(start = 12.dp, end = 72.dp, bottom = 16.dp)
+            ) {
+                SessionReplayPlayerBar(
+                    state = replayState,
+                    isCs = isCs,
+                    onTogglePlay = onToggleReplayPlay,
+                    onSeek = onSeekReplay,
+                    onCycleSpeed = onCycleReplaySpeed,
+                    onClose = onCloseReplay
+                )
+            }
+        }
+    }
+
+    // F14: Offline Tile Download Dialog
+    if (showOfflineDownloadDialog) {
+        val bbox = mapViewInstance?.boundingBox
+        val est = remember(bbox) {
+            if (bbox != null) {
+                OfflineMapManager.estimateTileCount(bbox.latSouth, bbox.latNorth, bbox.lonWest, bbox.lonEast)
+            } else null
+        }
+        AlertDialog(
+            onDismissRequest = { if (offlineDownloadProgress == null) showOfflineDownloadDialog = false },
+            containerColor = DarkSlate800,
+            title = {
+                Text(
+                    text = if (isCs) "Stáhnout offline mapu výřezu" else "Download Offline Map Area",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = offlineRegionName,
+                        onValueChange = { offlineRegionName = it },
+                        label = { Text(if (isCs) "Název oblasti (např. Brno FEKT)" else "Region name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("offline_region_name_input")
+                    )
+                    if (est != null) {
+                        val sizeMb = est.estimatedBytes / (1024.0 * 1024.0)
+                        Text(
+                            text = if (isCs) {
+                                "Zoom ${OfflineMapManager.OFFLINE_MIN_ZOOM}–${OfflineMapManager.OFFLINE_MAX_ZOOM}: ${est.tileCount} dlaždic (~${String.format(Locale.US, "%.1f", sizeMb)} MB)"
+                            } else {
+                                "Zoom ${OfflineMapManager.OFFLINE_MIN_ZOOM}–${OfflineMapManager.OFFLINE_MAX_ZOOM}: ${est.tileCount} tiles (~${String.format(Locale.US, "%.1f", sizeMb)} MB)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (est.exceedsLimit) RoseCritical else CyanTertiary
+                        )
+                        if (est.exceedsLimit) {
+                            Text(
+                                text = if (isCs) {
+                                    "Překročen limit ${OfflineMapManager.MAX_TILES_PER_REGION} dlaždic! Přibližte mapu na menší výřez."
+                                } else {
+                                    "Exceeds ${OfflineMapManager.MAX_TILES_PER_REGION} tile limit! Zoom in to select a smaller area."
+                                },
+                                fontSize = 11.sp,
+                                color = RoseCritical
+                            )
+                        }
+                    }
+                    offlineDownloadProgress?.let { (cur, tot) ->
+                        val frac = if (tot > 0) (cur.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else 0f
+                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
+                        Text(text = "$cur / $tot", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    offlineDownloadStatus?.let { st ->
+                        Text(text = st, fontSize = 11.sp, color = EmeraldSignal, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = bbox != null && est != null && !est.exceedsLimit && offlineDownloadProgress == null && !offlineMapOnly,
+                    modifier = Modifier.testTag("confirm_download_offline_button"),
+                    onClick = {
+                        val mv = mapViewInstance ?: return@Button
+                        val box = mv.boundingBox
+                        val rName = offlineRegionName.trim().ifBlank { "Offline ${SimpleDateFormat("MMdd_HHmm", Locale.US).format(Date())}" }
+                        offlineDownloadProgress = 0 to (est?.tileCount ?: 1)
+                        OfflineMapManager.downloadBoundingBox(
+                            context = context,
+                            mapView = mv,
+                            regionName = rName,
+                            bbox = box,
+                            onProgress = { d, t -> offlineDownloadProgress = d to t },
+                            onComplete = { res ->
+                                offlineDownloadProgress = null
+                                offlineDownloadStatus = res.fold(
+                                    onSuccess = { meta ->
+                                        if (isCs) "✓ Oblast „${meta.name}“ uložena (${meta.tileCount} dlaždic)"
+                                        else "✓ Region \"${meta.name}\" cached (${meta.tileCount} tiles)"
+                                    },
+                                    onFailure = { e -> e.message ?: "Error" }
+                                )
+                            }
+                        )
+                    }
+                ) {
+                    Text(if (isCs) "Stáhnout" else "Download")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = offlineDownloadProgress == null,
+                    onClick = { showOfflineDownloadDialog = false }
+                ) {
+                    Text(if (isCs) "Zavřít" else "Close")
+                }
+            }
+        )
     }
 }
 

@@ -3,13 +3,13 @@ package com.example.ui.tabs
 import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -607,13 +607,19 @@ private fun PhysicsMetricRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun IncidentTimelineSubView(
     incidents: List<SecurityIncident>,
     isCs: Boolean,
-    onClearIncidents: () -> Unit
+    onClearIncidents: () -> Unit,
+    onUpdateIncidentAnnotation: (Long, String, String) -> Unit = { _, _, _ -> },
+    onShowIncidentOnMap: (SecurityIncident) -> Unit = {},
+    onExportIncidentsCsv: () -> Unit = {},
+    onExportIncidentsGeoJson: () -> Unit = {}
 ) {
     val fmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+    var editingIncident by remember { mutableStateOf<SecurityIncident?>(null) }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -625,16 +631,38 @@ fun IncidentTimelineSubView(
                 text = if (isCs) "ZACHYCENÉ BEZPEČNOSTNÍ UDÁLOSTI (${incidents.size})" else "RECORDED SECURITY INCIDENTS (${incidents.size})",
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
-                color = TextSecondaryDark
+                color = TextSecondaryDark,
+                modifier = Modifier.weight(1f)
             )
             if (incidents.isNotEmpty()) {
-                TextButton(
-                    onClick = onClearIncidents,
-                    modifier = Modifier.heightIn(min = 48.dp)
-                ) {
-                    Icon(imageVector = Icons.Default.DeleteSweep, contentDescription = null, tint = RoseCritical, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(text = if (isCs) "Vymazat" else "Clear", fontSize = 11.sp, color = RoseCritical)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = onExportIncidentsCsv,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("export_incidents_csv_button"),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        Text(text = "CSV", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = CyanTertiary)
+                    }
+                    TextButton(
+                        onClick = onExportIncidentsGeoJson,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("export_incidents_geojson_button"),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        Text(text = "GeoJSON", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = CyanTertiary)
+                    }
+                    TextButton(
+                        onClick = onClearIncidents,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        Icon(imageVector = Icons.Default.DeleteSweep, contentDescription = null, tint = RoseCritical, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(text = if (isCs) "Vymazat" else "Clear", fontSize = 11.sp, color = RoseCritical)
+                    }
                 }
             }
         }
@@ -685,8 +713,20 @@ fun IncidentTimelineSubView(
                     ThreatSeverity.OK -> EmeraldSignal
                     ThreatSeverity.NOT_EVALUATED -> TextSecondaryDark
                 }
+                val verdict = IncidentVerdict.fromCode(inc.userVerdict)
+                val verdictColor = when (verdict) {
+                    IncidentVerdict.TRUE_POSITIVE -> RoseCritical
+                    IncidentVerdict.FALSE_POSITIVE -> EmeraldSignal
+                    IncidentVerdict.UNKNOWN -> AmberWarning
+                    IncidentVerdict.NONE -> TextSecondaryDark
+                }
+
                 Card(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clickable { editingIncident = inc }
+                        .testTag("incident_card_${inc.id}"),
                     shape = RoundedCornerShape(12.dp),
                     colors = CardDefaults.cardColors(containerColor = sevColor.copy(alpha = 0.12f)),
                     border = BorderStroke(1.dp, sevColor.copy(alpha = 0.5f))
@@ -697,7 +737,7 @@ fun IncidentTimelineSubView(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                                 Box(
                                     modifier = Modifier
                                         .background(sevColor, RoundedCornerShape(4.dp))
@@ -715,15 +755,34 @@ fun IncidentTimelineSubView(
                                     text = inc.category.name.replace('_', ' '),
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = sevColor
+                                    color = sevColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Text(
-                                text = fmt.format(Date(inc.timestampMs)),
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = TextSecondaryDark
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (verdict != IncidentVerdict.NONE) {
+                                    Box(
+                                        modifier = Modifier
+                                            .background(verdictColor.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isCs) verdict.labelCs else verdict.labelEn,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = verdictColor
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = fmt.format(Date(inc.timestampMs)),
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = TextSecondaryDark
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
@@ -738,9 +797,116 @@ fun IncidentTimelineSubView(
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextSecondaryDark
                         )
+                        if (inc.userNote.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Note: ${inc.userNote}",
+                                fontSize = 11.sp,
+                                color = CyanTertiary,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
                 }
             }
         }
+    }
+
+    editingIncident?.let { inc ->
+        var noteText by remember(inc.id) { mutableStateOf(inc.userNote) }
+        var selectedVerdict by remember(inc.id) { mutableStateOf(IncidentVerdict.fromCode(inc.userVerdict)) }
+        AlertDialog(
+            onDismissRequest = { editingIncident = null },
+            containerColor = DarkSlate800,
+            title = {
+                Text(
+                    text = if (isCs) inc.titleCs else inc.titleEn,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (isCs) inc.detailCs else inc.detailEn,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondaryDark
+                    )
+                    if (inc.latitude != null && inc.longitude != null) {
+                        Text(
+                            text = String.format(Locale.US, "GPS: %.5f, %.5f", inc.latitude, inc.longitude),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = CyanTertiary
+                        )
+                    }
+                    Text(
+                        text = if (isCs) "Klasifikace události:" else "Classification:",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(
+                            IncidentVerdict.TRUE_POSITIVE,
+                            IncidentVerdict.FALSE_POSITIVE,
+                            IncidentVerdict.UNKNOWN
+                        ).forEach { v ->
+                            FilterChip(
+                                selected = selectedVerdict == v,
+                                onClick = {
+                                    selectedVerdict = if (selectedVerdict == v) IncidentVerdict.NONE else v
+                                },
+                                label = { Text(if (isCs) v.labelCs else v.labelEn, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = noteText,
+                        onValueChange = { noteText = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("incident_note_input"),
+                        label = { Text(if (isCs) "Poznámka k incidentu" else "Incident note") },
+                        minLines = 2,
+                        maxLines = 4
+                    )
+                    if (inc.latitude != null && inc.longitude != null) {
+                        OutlinedButton(
+                            onClick = {
+                                editingIncident = null
+                                onShowIncidentOnMap(inc)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("incident_show_on_map_button")
+                        ) {
+                            Icon(imageVector = Icons.Default.Map, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isCs) "Ukázat na mapě" else "Show on Map")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onUpdateIncidentAnnotation(inc.id, noteText.trim(), selectedVerdict.code)
+                        editingIncident = null
+                    },
+                    modifier = Modifier.testTag("incident_save_annotation_button")
+                ) {
+                    Text(if (isCs) "Uložit" else "Save")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingIncident = null }) {
+                    Text(if (isCs) "Zrušit" else "Cancel")
+                }
+            }
+        )
     }
 }

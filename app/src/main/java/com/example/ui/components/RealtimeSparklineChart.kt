@@ -40,6 +40,9 @@ fun RealtimeSparklineChart(
     lineColor: Color = CyanTertiary,
     minY: Float? = null,
     maxY: Float? = null,
+    externalCursorIndex: Int? = null,
+    xStartLabel: String? = null,
+    xEndLabel: String? = null,
     modifier: Modifier = Modifier
 ) {
     val nonNulls = remember(values) { values.filterNotNull().filter { it.isFinite() } }
@@ -53,6 +56,7 @@ fun RealtimeSparklineChart(
 
     var inspectedIndex by remember { mutableStateOf<Int?>(null) }
     val activeInspectedIdx = inspectedIndex?.takeIf { it in values.indices }
+        ?: externalCursorIndex?.takeIf { it in values.indices }
     val currentValues by rememberUpdatedState(values)
     val tf = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
@@ -216,7 +220,16 @@ fun RealtimeSparklineChart(
             }
         }
 
-        if (timestampsMs.size >= 2) {
+        if (xStartLabel != null && xEndLabel != null) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 28.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(text = xStartLabel, fontSize = 9.sp, fontFamily = FontFamily.Monospace, color = TextSecondaryDark)
+                Text(text = xEndLabel, fontSize = 9.sp, fontFamily = FontFamily.Monospace, color = TextSecondaryDark)
+            }
+        } else if (timestampsMs.size >= 2) {
             Spacer(modifier = Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth().padding(start = 28.dp),
@@ -244,6 +257,9 @@ fun DualRealtimeSparklineChart(
     unit: String = "dBm",
     minY: Float = -125f,
     maxY: Float = -65f,
+    externalCursorIndex: Int? = null,
+    xStartLabel: String? = null,
+    xEndLabel: String? = null,
     modifier: Modifier = Modifier
 ) {
     val allNonNull = remember(values1, values2) { (values1 + values2).filterNotNull().filter { it.isFinite() } }
@@ -254,6 +270,7 @@ fun DualRealtimeSparklineChart(
     val maxCount = maxOf(values1.size, values2.size)
     var inspectedIndex by remember { mutableStateOf<Int?>(null) }
     val activeInspectedIdx = inspectedIndex?.takeIf { it in 0 until maxCount }
+        ?: externalCursorIndex?.takeIf { it in 0 until maxCount }
     val currentMaxCount by rememberUpdatedState(maxCount)
     val tf = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
 
@@ -433,7 +450,16 @@ fun DualRealtimeSparklineChart(
             }
         }
 
-        if (timestampsMs.size >= 2) {
+        if (xStartLabel != null && xEndLabel != null) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = 28.dp),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(text = xStartLabel, fontSize = 9.sp, fontFamily = FontFamily.Monospace, color = TextSecondaryDark)
+                Text(text = xEndLabel, fontSize = 9.sp, fontFamily = FontFamily.Monospace, color = TextSecondaryDark)
+            }
+        } else if (timestampsMs.size >= 2) {
             Spacer(modifier = Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth().padding(start = 28.dp),

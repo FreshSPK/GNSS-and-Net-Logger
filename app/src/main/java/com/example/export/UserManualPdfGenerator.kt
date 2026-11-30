@@ -63,7 +63,7 @@ object UserManualPdfGenerator {
     private val COLOR_VUT_RED = Color.parseColor("#E4002B")
 
     fun manualFilename(isCs: Boolean): String =
-        if (isCs) "GNSS_Net_Logger_v1.9_Manual_CS.pdf" else "GNSS_Net_Logger_v1.9_Manual_EN.pdf"
+        if (isCs) "GNSS_Net_Logger_v1.10_Manual_CS.pdf" else "GNSS_Net_Logger_v1.10_Manual_EN.pdf"
 
     fun createShareableOrViewableManualFile(context: Context, lang: String): File {
         val isCs = lang != "EN"
@@ -178,7 +178,7 @@ object UserManualPdfGenerator {
 
         val textLeft = MARGIN + 82f
         val titlePaint = textPaint(19f, Color.WHITE, bold = true)
-        c.drawText("GNSS & Net Logger v1.9", textLeft, 44f, titlePaint)
+        c.drawText("GNSS & Net Logger v1.10", textLeft, 44f, titlePaint)
 
         val subtitlePaint = textPaint(11.5f, Color.parseColor("#38BDF8"), bold = true)
         c.drawText(
@@ -986,7 +986,7 @@ object UserManualPdfGenerator {
         c.drawRect(0f, 0f, PAGE_WIDTH.toFloat(), 32f, fillPaint(COLOR_DARK_NAVY))
         c.drawRect(0f, 32f, PAGE_WIDTH.toFloat(), 34.5f, fillPaint(COLOR_CYAN))
         c.drawText(text, MARGIN, 21f, textPaint(8.8f, Color.WHITE, bold = true))
-        c.drawText("v1.9", PAGE_WIDTH - MARGIN - 20f, 21f, textPaint(8.8f, Color.parseColor("#38BDF8"), bold = true))
+        c.drawText("v1.10", PAGE_WIDTH - MARGIN - 24f, 21f, textPaint(8.8f, Color.parseColor("#38BDF8"), bold = true))
     }
 
     private fun drawPageFooter(c: Canvas, pageNum: Int, totalPages: Int, isCs: Boolean) {
@@ -994,7 +994,7 @@ object UserManualPdfGenerator {
         c.drawLine(MARGIN, y - 8f, PAGE_WIDTH - MARGIN, y - 8f, strokePaint(COLOR_CARD_BORDER, 0.8f))
         val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         c.drawText(
-            "GNSS & Net Logger v1.9 • Ing. Jan Kufa, Ph.D. (VUT FEKT UREL) • $dateStr",
+            "GNSS & Net Logger v1.10 • Ing. Jan Kufa, Ph.D. (VUT FEKT UREL) • $dateStr",
             MARGIN, y + 4f, textPaint(7.5f, COLOR_MUTED)
         )
         val pageLabel = if (isCs) "Strana $pageNum / $totalPages" else "Page $pageNum / $totalPages"

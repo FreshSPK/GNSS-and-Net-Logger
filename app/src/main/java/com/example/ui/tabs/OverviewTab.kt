@@ -846,6 +846,12 @@ fun OverviewTab(
                         onChecked = { onUpdateFieldsSelection(fieldsSelection.copy(logSpoofing = it)) },
                         testTag = "field_checkbox_spoofing"
                     )
+                    FieldCheckbox(
+                        label = if (isCs) "Surový GNSS & RINEX 3 (.txt/.obs soubor)" else "Raw GNSS & RINEX 3 (.txt/.obs file)",
+                        checked = fieldsSelection.logRawGnssFile,
+                        onChecked = { onUpdateFieldsSelection(fieldsSelection.copy(logRawGnssFile = it)) },
+                        testTag = "field_checkbox_raw_gnss"
+                    )
                 }
             },
             confirmButton = {

@@ -4,6 +4,8 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.location.GnssMeasurementsEvent
+import android.location.GnssStatus
 import android.location.Location
 import android.media.AudioManager
 import android.media.ToneGenerator
@@ -14,6 +16,9 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
 import com.example.SignalLoggerApp
+import com.example.analytics.SessionAnalytics
+import com.example.bts.BtsGeoUtils
+import com.example.data.db.CellObservationEntity
 import com.example.data.db.LogSession
 import com.example.data.db.TelemetryDao
 import com.example.data.db.TelemetryRecord
@@ -23,6 +28,10 @@ import com.example.model.LogTriggerMode
 import com.example.model.LoggingSettings
 import com.example.model.MapTrailPoint
 import com.example.model.ThreatSeverity
+import com.example.model.WaypointType
+import com.example.security.GeohashUtils
+import com.example.telemetry.GnssTelemetryEngine
+import com.example.widget.TelemetryWidgetProvider
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,9 +68,22 @@ class TelemetryLoggingService : Service() {
     private var rsrpCount = 0
     private var lastSim1Pci: Int = -1
     private var lastSim1CellId: String = ""
+    private var lastSim1Tac: String = ""
+    private var lastSim1TechGroup: String = ""
     private var lastSim2Pci: Int = -1
     private var lastSim2CellId: String = ""
+    private var lastSim2Tac: String = ""
     private var lastAnomalyAlertMs: Long = 0L
+    private var lastLearnedCellUpsertElapsedMs: Long = 0L
+
+    // F12: Auto-waypoint trackers
+    private var noServiceSinceElapsedMs: Long? = null
+    private var noServiceWaypointFired: Boolean = false
+    private var wasSim12g: Boolean = false
+    private var hadGnssFixInSession: Boolean = false
+    private var gnssLostSinceElapsedMs: Long? = null
+    private var gnssLossWaypointFired: Boolean = false
+    private var prevCriticalCheckIds: Set<String> = emptySet()
 
     companion object {
         const val ACTION_START = "ACTION_START_LOGGING"
@@ -70,6 +92,7 @@ class TelemetryLoggingService : Service() {
         const val ACTION_STOP = "ACTION_STOP_LOGGING"
         const val ACTION_ADD_WAYPOINT = "ACTION_ADD_WAYPOINT"
         const val EXTRA_WAYPOINT_NOTE = "EXTRA_WAYPOINT_NOTE"
+        const val EXTRA_WAYPOINT_TYPE = "EXTRA_WAYPOINT_TYPE"
         const val ACTION_SHUTDOWN = "ACTION_SHUTDOWN"
 
         const val NOTIFICATION_CHANNEL_ID = "channel_field_logger_service"
@@ -243,7 +266,8 @@ class TelemetryLoggingService : Service() {
             ACTION_STOP -> stopLogging(andStopSelf = true, andShutdownApp = false)
             ACTION_ADD_WAYPOINT -> {
                 val note = intent.getStringExtra(EXTRA_WAYPOINT_NOTE) ?: "Waypoint"
-                insertWaypointRecord(note)
+                val wType = intent.getStringExtra(EXTRA_WAYPOINT_TYPE) ?: WaypointType.MANUAL.code
+                insertWaypointRecord(note, wType)
             }
             ACTION_SHUTDOWN -> stopLogging(andStopSelf = true, andShutdownApp = true)
         }
@@ -335,8 +359,19 @@ class TelemetryLoggingService : Service() {
                 rsrpCount = 0
                 lastSim1Pci = -1
                 lastSim1CellId = ""
+                lastSim1Tac = ""
+                lastSim1TechGroup = ""
                 lastSim2Pci = -1
                 lastSim2CellId = ""
+                lastSim2Tac = ""
+                lastLearnedCellUpsertElapsedMs = 0L
+                noServiceSinceElapsedMs = null
+                noServiceWaypointFired = false
+                wasSim12g = false
+                hadGnssFixInSession = false
+                gnssLostSinceElapsedMs = null
+                gnssLossWaypointFired = false
+                prevCriticalCheckIds = emptySet()
                 lastLoggedLocation = null
                 lastLogTimestampMs = 0L
 
@@ -363,6 +398,26 @@ class TelemetryLoggingService : Service() {
                 currentSession = newSession.copy(id = id)
                 _activeSessionId.value = id
 
+                // F11: Start streaming Raw GNSS logger if enabled
+                val curSettings = app.settings.value
+                if (curSettings.fieldsSelection.logRawGnssFile && !curSettings.isDemoMode) {
+                    app.rawGnssLogger.startSession(id, curSettings.rawGnssRinexEnabled)
+                    app.gnssEngine.setRawGnssSink(object : GnssTelemetryEngine.RawGnssSink {
+                        override fun onLocation(location: Location) = app.rawGnssLogger.onLocation(location)
+                        override fun onGnssStatus(status: GnssStatus) = app.rawGnssLogger.onGnssStatus(status)
+                        override fun onGnssMeasurements(
+                            event: GnssMeasurementsEvent,
+                            approxLat: Double,
+                            approxLon: Double,
+                            approxAlt: Double
+                        ) = app.rawGnssLogger.onGnssMeasurements(event, approxLat, approxLon, approxAlt)
+                    })
+                } else {
+                    app.gnssEngine.setRawGnssSink(null)
+                }
+
+                QuickLogTileService.requestTileUpdate(this@TelemetryLoggingService)
+                TelemetryWidgetProvider.updateWidgetsIfDue(this@TelemetryLoggingService, force = true)
                 startLoop()
             }
         }
@@ -376,6 +431,8 @@ class TelemetryLoggingService : Service() {
             updateNotification(
                 if (isCs) "Záznam POZASTAVEN – čeká na obnovení" else "Logging PAUSED - samples on hold"
             )
+            QuickLogTileService.requestTileUpdate(this)
+            TelemetryWidgetProvider.updateWidgetsIfDue(this, force = true)
             serviceScope.launch {
                 sessionMutex.withLock {
                     val sId = currentSessionId ?: return@withLock
@@ -394,16 +451,23 @@ class TelemetryLoggingService : Service() {
             updateNotification(
                 if (isCs) "Záznam OBNOVEN – ukládání vzorků" else "Logging RESUMED - collecting samples"
             )
+            QuickLogTileService.requestTileUpdate(this)
+            TelemetryWidgetProvider.updateWidgetsIfDue(this, force = true)
         }
     }
 
-    private fun insertWaypointRecord(note: String) {
+    private fun insertWaypointRecord(note: String, waypointTypeCode: String = WaypointType.MANUAL.code) {
         if (!_isLogging.value) return
         serviceScope.launch {
             sessionMutex.withLock {
                 val sId = currentSessionId ?: return@withLock
                 if (!_isLogging.value) return@withLock
-                recordSampleLocked(sId, waypointNote = note.ifBlank { "Waypoint" }, forceNow = true)
+                recordSampleLocked(
+                    sessionId = sId,
+                    waypointNote = note.ifBlank { "Waypoint" },
+                    waypointTypeCode = waypointTypeCode,
+                    forceNow = true
+                )
             }
         }
     }
@@ -447,7 +511,7 @@ class TelemetryLoggingService : Service() {
 
                         val sId = currentSessionId
                         if (decision.shouldLog && sId != null) {
-                            recordSampleLocked(sId, waypointNote = null, forceNow = false)
+                            recordSampleLocked(sId, waypointNote = null, waypointTypeCode = "", forceNow = false)
                         }
                     }
                 }
@@ -456,7 +520,12 @@ class TelemetryLoggingService : Service() {
         }
     }
 
-    private suspend fun recordSampleLocked(sessionId: Long, waypointNote: String?, forceNow: Boolean) {
+    private suspend fun recordSampleLocked(
+        sessionId: Long,
+        waypointNote: String?,
+        waypointTypeCode: String = if (waypointNote != null) WaypointType.MANUAL.code else "",
+        forceNow: Boolean
+    ) {
         val app = application as SignalLoggerApp
         val currentSettings = app.settings.value
         val gnss = app.gnssEngine.gnssState.value
@@ -503,16 +572,21 @@ class TelemetryLoggingService : Service() {
             rsrpCount++
         }
 
-        // Handover detection on SIM 1 and SIM 2 independently (real cell change, T16: pci >= 0)
+        // Handover & TAC change detection on SIM 1 and SIM 2 independently (T16: pci >= 0)
+        var handoverTacChanged = false
         val validSim1Ci = sim1.ci.isNotBlank() && sim1.ci != "N/A" && sim1.ci != "Na příjmu"
         if (validSim1Ci && sim1.pci >= 0) {
             if (lastSim1Pci >= 0 && lastSim1CellId.isNotBlank() &&
                 (lastSim1Pci != sim1.pci || lastSim1CellId != sim1.ci)
             ) {
                 _handoverCountSim1.value = _handoverCountSim1.value + 1
+                if (lastSim1Tac.isNotBlank() && sim1.tac.isNotBlank() && sim1.tac != "N/A" && lastSim1Tac != sim1.tac) {
+                    handoverTacChanged = true
+                }
             }
             lastSim1Pci = sim1.pci
             lastSim1CellId = sim1.ci
+            if (sim1.tac.isNotBlank() && sim1.tac != "N/A") lastSim1Tac = sim1.tac
         }
 
         val validSim2Ci = sim2.ci.isNotBlank() && sim2.ci != "N/A" && sim2.ci != "Na příjmu"
@@ -521,11 +595,157 @@ class TelemetryLoggingService : Service() {
                 (lastSim2Pci != sim2.pci || lastSim2CellId != sim2.ci)
             ) {
                 _handoverCountSim2.value = _handoverCountSim2.value + 1
+                if (lastSim2Tac.isNotBlank() && sim2.tac.isNotBlank() && sim2.tac != "N/A" && lastSim2Tac != sim2.tac) {
+                    handoverTacChanged = true
+                }
             }
             lastSim2Pci = sim2.pci
             lastSim2CellId = sim2.ci
+            if (sim2.tac.isNotBlank() && sim2.tac != "N/A") lastSim2Tac = sim2.tac
         }
         _handoverCount.value = _handoverCountSim1.value + _handoverCountSim2.value
+
+        val isCs = isCsLang()
+        val curSim1TechGroup = SessionAnalytics.normalizeRatGroup(sim1.networkGen)
+        val sim1NoServiceNow = curSim1TechGroup == "No Service"
+        if (sim1NoServiceNow) {
+            if (noServiceSinceElapsedMs == null) noServiceSinceElapsedMs = elapsedNow
+        } else {
+            noServiceSinceElapsedMs = null
+            noServiceWaypointFired = false
+        }
+        val noServiceOver10s = sim1NoServiceNow && !noServiceWaypointFired &&
+            (noServiceSinceElapsedMs?.let { elapsedNow - it >= 10_000L } == true)
+
+        val sim1Is2gNow = curSim1TechGroup == "2G"
+        val entered2g = sim1Is2gNow && !wasSim12g
+        wasSim12g = sim1Is2gNow
+
+        if (gnss.hasFix) {
+            hadGnssFixInSession = true
+            gnssLostSinceElapsedMs = null
+            gnssLossWaypointFired = false
+        } else if (hadGnssFixInSession) {
+            if (gnssLostSinceElapsedMs == null) gnssLostSinceElapsedMs = elapsedNow
+        }
+        val gnssLossOver10s = !gnss.hasFix && hadGnssFixInSession && !gnssLossWaypointFired &&
+            (gnssLostSinceElapsedMs?.let { elapsedNow - it >= 10_000L } == true)
+
+        val curCriticalIds = sec.checks.filter { it.severity == ThreatSeverity.CRITICAL }.map { it.id }.toSet()
+        val newCriticalCheck = curCriticalIds.firstOrNull { it !in prevCriticalCheckIds }
+        prevCriticalCheckIds = curCriticalIds
+
+        // F17: Optional TextToSpeech driving voice announcements (max 1 / 20s)
+        if (currentSettings.voiceAlertsEnabled && !_isPaused.value) {
+            val prevTech = lastSim1TechGroup
+            if (newCriticalCheck != null) {
+                val chkTitle = sec.checks.firstOrNull { it.id == newCriticalCheck }?.let {
+                    if (isCs) it.titleCs else it.titleEn
+                } ?: newCriticalCheck
+                app.securityAlertNotifier.speakIfAllowed(
+                    if (isCs) "Kritický alarm: $chkTitle" else "Critical alert: $chkTitle",
+                    elapsedNow,
+                    isCs
+                )
+            } else if (prevTech.isNotBlank() && prevTech != curSim1TechGroup) {
+                val spoken = if (curSim1TechGroup == "No Service") {
+                    if (isCs) "Ztráta mobilního signálu na SIM 1" else "SIM 1 mobile service lost"
+                } else {
+                    if (isCs) "SIM 1 přepnuto na $curSim1TechGroup" else "SIM 1 switched to $curSim1TechGroup"
+                }
+                app.securityAlertNotifier.speakIfAllowed(spoken, elapsedNow, isCs)
+            }
+        }
+        lastSim1TechGroup = curSim1TechGroup
+
+        // F12: Automatic event waypoint resolution (when user did not manually supply a waypoint)
+        var effectiveWaypointNote = waypointNote
+        var effectiveWaypointType = waypointTypeCode
+        if (effectiveWaypointNote == null && !currentSettings.isDemoMode) {
+            val autoTrigger: Pair<WaypointType, String>? = when {
+                newCriticalCheck != null -> WaypointType.AUTO_ALARM to (if (isCs) "Alarm: $newCriticalCheck" else "Alarm: $newCriticalCheck")
+                entered2g -> WaypointType.AUTO_2G to (if (isCs) "Auto: Pád na 2G (${sim1.networkGen})" else "Auto: 2G downgrade (${sim1.networkGen})")
+                noServiceOver10s -> {
+                    noServiceWaypointFired = true
+                    WaypointType.AUTO_NO_SERVICE to (if (isCs) "Auto: Bez služby >10s" else "Auto: No service >10s")
+                }
+                gnssLossOver10s -> {
+                    gnssLossWaypointFired = true
+                    WaypointType.AUTO_GNSS_LOSS to (if (isCs) "Auto: Ztráta GNSS >10s" else "Auto: GNSS loss >10s")
+                }
+                handoverTacChanged -> WaypointType.AUTO_TAC to (if (isCs) "Auto: Změna TAC (${sim1.tac})" else "Auto: TAC change (${sim1.tac})")
+                else -> null
+            }
+            if (autoTrigger != null) {
+                effectiveWaypointType = autoTrigger.first.code
+                effectiveWaypointNote = autoTrigger.second
+            }
+        }
+
+        // F1: Upsert learned cells into Room (throttled ~3s) when GNSS fix is valid
+        if (!currentSettings.isDemoMode && gnss.hasFix && (gnss.latitude != 0.0 || gnss.longitude != 0.0) &&
+            elapsedNow - lastLearnedCellUpsertElapsedMs >= 3_000L
+        ) {
+            lastLearnedCellUpsertElapsedMs = elapsedNow
+            val gridId = GeohashUtils.encode(gnss.latitude, gnss.longitude, 6)
+            val obsList = buildList {
+                fun collectSimObs(sim: com.example.model.SimCellInfo) {
+                    if (!sim.isServing || sim.networkGen == "Searching") return
+                    val plmn = BtsGeoUtils.normalizeCzechOperatorPlmn(sim.plmn)
+                        ?: BtsGeoUtils.normalizeCzechOperatorPlmn(sim.operatorAlpha)
+                        ?: sim.plmn.filter { it.isDigit() }.takeIf { it.length >= 5 }
+                        ?: return
+                    val rat = SessionAnalytics.normalizeRatGroup(sim.networkGen)
+                    val ciLong = sim.ci.toLongOrNull() ?: -1L
+                    val tacInt = sim.tac.toIntOrNull() ?: 0
+                    if (ciLong > 0L || sim.pci >= 0) {
+                        add(
+                            CellObservationEntity(
+                                plmn = plmn,
+                                rat = rat,
+                                ci = if (ciLong > 0L) ciLong else -1L,
+                                pci = sim.pci,
+                                tac = tacInt,
+                                arfcn = sim.earfcnOrArfcn,
+                                gridId = gridId,
+                                firstSeenMs = now,
+                                lastSeenMs = now,
+                                seenCount = 1,
+                                maxRsrp = sim.rsrp
+                            )
+                        )
+                    }
+                    sim.neighbors.forEach { n ->
+                        if (n.pci >= 0 && n.earfcn > 0) {
+                            add(
+                                CellObservationEntity(
+                                    plmn = plmn,
+                                    rat = SessionAnalytics.normalizeRatGroup(n.tech.ifBlank { rat }),
+                                    ci = -1L,
+                                    pci = n.pci,
+                                    tac = 0,
+                                    arfcn = n.earfcn,
+                                    gridId = gridId,
+                                    firstSeenMs = now,
+                                    lastSeenMs = now,
+                                    seenCount = 1,
+                                    maxRsrp = n.rsrp
+                                )
+                            )
+                        }
+                    }
+                }
+                collectSimObs(sim1)
+                collectSimObs(sim2)
+            }
+            if (obsList.isNotEmpty()) {
+                serviceScope.launch(Dispatchers.IO) {
+                    try {
+                        app.database.cellObservationDao().upsertObservations(obsList)
+                    } catch (_: Exception) {}
+                }
+            }
+        }
 
         // Acoustic alert for critical jamming / 2G downgrade / spoofing
         if (currentSettings.audioAnomalyAlerts) {
@@ -554,6 +774,7 @@ class TelemetryLoggingService : Service() {
                 .filter { it.severity == ThreatSeverity.WARNING || it.severity == ThreatSeverity.CRITICAL }
                 .joinToString("; ") { "${it.id}:${it.severity.name}(${it.measuredValue})" }
         } else ""
+        val secInputsJson = if (fields.logSpoofing) app.securityEngine.getLastSecurityInputsJson() else ""
 
         val record = TelemetryRecord(
             sessionId = sessionId,
@@ -624,7 +845,8 @@ class TelemetryLoggingService : Service() {
             batteryLevelPct = if (fields.logBattery) env.battery.levelPct else null,
             nmeaSentence = if (fields.logNmea) gnss.latestNmeaSentence else null,
             rawDopplerHz = if (fields.logGnss) gnss.rawDopplerHz else null,
-            waypointNote = waypointNote,
+            waypointNote = effectiveWaypointNote,
+            waypointType = effectiveWaypointType,
             uniqueSatellitesInView = if (fields.logGnss) gnss.uniqueSatellitesInView else 0,
             uniqueSatellitesUsed = if (fields.logGnss) gnss.uniqueSatellitesUsedInFix else 0,
             usedSatellitesDetail = usedSatsDetail,
@@ -646,7 +868,8 @@ class TelemetryLoggingService : Service() {
             sim1TaVsBtsDeltaM = if (fields.logSpoofing) sec.sim1RfMetrics.taVsBtsDeltaM else null,
             sim1RsrpResidualDb = if (fields.logSpoofing) sec.sim1RfMetrics.rsrpVsTaResidualDb else null,
             sim1RssiRsrpGapDb = if (fields.logSpoofing) sec.sim1RfMetrics.rssiMinusRsrpGapDb else null,
-            securityAlertsSummary = secAlertsSummary
+            securityAlertsSummary = secAlertsSummary,
+            securityInputsJson = secInputsJson
         )
 
         // T12: Buffer telemetry records and flush every 10s, >= 20 rows, or on waypoint
@@ -655,9 +878,10 @@ class TelemetryLoggingService : Service() {
         val shouldFlush = pendingRecords.size >= 20 ||
             elapsedNow - lastBufferFlushElapsedMs >= 10_000L ||
             forceNow ||
-            waypointNote != null
+            effectiveWaypointNote != null
         if (shouldFlush) {
             flushPendingRecordsLocked(dao, sessionId, now)
+            app.rawGnssLogger.flush()
         }
 
         addChartPoint(
@@ -699,11 +923,14 @@ class TelemetryLoggingService : Service() {
             )
         }
 
-        if (loggedCount % 5 == 0 || waypointNote != null) {
-            val isCs = isCsLang()
-            val wpPrefix = if (waypointNote != null) "★ $waypointNote | " else ""
+        if (loggedCount % 5 == 0 || effectiveWaypointNote != null) {
+            val wpPrefix = if (effectiveWaypointNote != null) "★ $effectiveWaypointNote | " else ""
             val ptsLabel = if (isCs) "Bodů" else "Pts"
             updateNotification("${wpPrefix}$ptsLabel: $loggedCount | Sat: ${gnss.satellitesUsedInFix}/${gnss.satellitesInView} | RSRP: ${sim1.rsrp ?: "N/A"} dBm")
+            TelemetryWidgetProvider.updateWidgetsIfDue(this, force = false)
+            if (loggedCount % 15 == 0) {
+                QuickLogTileService.requestTileUpdate(this)
+            }
         }
     }
 
@@ -813,6 +1040,9 @@ class TelemetryLoggingService : Service() {
                         }
                     }
 
+                    app.gnssEngine.setRawGnssSink(null)
+                    app.rawGnssLogger.stopSession()
+
                     currentSessionId = null
                     currentSession = null
                     _activeSessionId.value = null
@@ -824,6 +1054,8 @@ class TelemetryLoggingService : Service() {
                         app.reconcileEngines()
                     }
 
+                    QuickLogTileService.requestTileUpdate(this@TelemetryLoggingService)
+                    TelemetryWidgetProvider.updateWidgetsIfDue(this@TelemetryLoggingService, force = true)
                     releaseWakeLockQuietly()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     if (andStopSelf) stopSelf()
@@ -883,6 +1115,21 @@ class TelemetryLoggingService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        fun waypointAction(reqCode: Int, label: String): NotificationCompat.Action {
+            val wpIntent = Intent(this, TelemetryLoggingService::class.java).apply {
+                action = ACTION_ADD_WAYPOINT
+                putExtra(EXTRA_WAYPOINT_NOTE, label)
+                putExtra(EXTRA_WAYPOINT_TYPE, WaypointType.MANUAL.code)
+            }
+            val wpPi = PendingIntent.getService(
+                this,
+                reqCode,
+                wpIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            return NotificationCompat.Action(android.R.drawable.ic_input_add, label, wpPi)
+        }
+
         val pauseLabel = when {
             _isPaused.value && isCs -> "Pokračovat"
             _isPaused.value -> "Resume"
@@ -890,8 +1137,13 @@ class TelemetryLoggingService : Service() {
             else -> "Pause"
         }
         val stopLabel = if (isCs) "Zastavit" else "Stop"
+        val presets = if (isCs) {
+            listOf("Tunel", "Rušení", "BTS", "Bez signálu")
+        } else {
+            listOf("Tunnel", "Jamming", "BTS", "No Signal")
+        }
 
-        return NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(content)
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
@@ -903,7 +1155,10 @@ class TelemetryLoggingService : Service() {
                 pausePendingIntent
             )
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, stopLabel, stopPendingIntent)
-            .build()
+        presets.forEachIndexed { idx, presetLabel ->
+            builder.addAction(waypointAction(10 + idx, presetLabel))
+        }
+        return builder.build()
     }
 
     private fun updateNotification(content: String) {

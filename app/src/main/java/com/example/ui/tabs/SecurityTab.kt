@@ -52,13 +52,19 @@ fun SecurityTab(
     onSyncNtpNow: () -> Unit,
     onRunDeepScan: () -> Unit,
     onClearIncidents: () -> Unit,
-    onSelectSimulatedAttack: (SimulatedAttackType) -> Unit
+    onSelectSimulatedAttack: (SimulatedAttackType) -> Unit,
+    onUpdateIncidentAnnotation: (Long, String, String) -> Unit = { _, _, _ -> },
+    onShowIncidentOnMap: (SecurityIncident) -> Unit = {},
+    onExportIncidentsCsv: () -> Unit = {},
+    onExportIncidentsGeoJson: () -> Unit = {},
+    onSelectProfile: ((EnvironmentProfile) -> Unit)? = null
 ) {
     val isCs = lang != "EN"
     var activeSubTab by remember { mutableStateOf(SecuritySubTab.CHECKS) }
     var checkFilter by remember { mutableStateOf("ALL") }
     var showMethodologyDialog by remember { mutableStateOf(false) }
     var selectedCheckId by remember { mutableStateOf<String?>(null) }
+    var showProfileMenu by remember { mutableStateOf(false) }
 
     val statusColor = when (security.overallStatus) {
         ThreatSeverity.CRITICAL -> RoseCritical
@@ -112,6 +118,94 @@ fun SecurityTab(
                     contentDescription = if (isCs) "Metodika detekce" else "Detection Methodology",
                     tint = CyanTertiary
                 )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        // F4 Active Environment Profile & F6 External BT GNSS status badges
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box {
+                val cfgLabel = if (isCs) security.configuredProfile.labelCs else security.configuredProfile.labelEn
+                val resLabel = if (isCs) security.resolvedProfile.labelCs else security.resolvedProfile.labelEn
+                val profileText = if (security.configuredProfile == EnvironmentProfile.AUTO) {
+                    if (isCs) "Profil: AUTO → $resLabel" else "Profile: AUTO → $resLabel"
+                } else {
+                    if (isCs) "Profil: $cfgLabel" else "Profile: $cfgLabel"
+                }
+                FilterChip(
+                    selected = true,
+                    onClick = { if (onSelectProfile != null) showProfileMenu = true },
+                    enabled = onSelectProfile != null,
+                    modifier = Modifier.testTag("security_profile_chip"),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text(profileText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold) }
+                )
+                DropdownMenu(
+                    expanded = showProfileMenu,
+                    onDismissRequest = { showProfileMenu = false }
+                ) {
+                    EnvironmentProfile.entries.forEach { prof ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (isCs) prof.labelCs else prof.labelEn,
+                                    fontWeight = if (prof == security.configuredProfile) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                showProfileMenu = false
+                                onSelectProfile?.invoke(prof)
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (security.externalGnss.isEnabled) {
+                val ext = security.externalGnss
+                val btColor = if (ext.isConnected) EmeraldSignal else AmberWarning
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = btColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, btColor.copy(alpha = 0.45f)),
+                    modifier = Modifier.testTag("security_bt_gnss_badge")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.BluetoothConnected,
+                            contentDescription = null,
+                            tint = btColor,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        val dev = ext.deviceName.ifBlank { "BT GNSS" }
+                        val stateStr = if (ext.isConnected) {
+                            "${ext.satellitesUsed} sat"
+                        } else {
+                            if (isCs) "čekám..." else "waiting..."
+                        }
+                        Text(
+                            text = "$dev ($stateStr)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = btColor
+                        )
+                    }
+                }
             }
         }
 
@@ -525,7 +619,11 @@ fun SecurityTab(
                 IncidentTimelineSubView(
                     incidents = security.recentIncidents,
                     isCs = isCs,
-                    onClearIncidents = onClearIncidents
+                    onClearIncidents = onClearIncidents,
+                    onUpdateIncidentAnnotation = onUpdateIncidentAnnotation,
+                    onShowIncidentOnMap = onShowIncidentOnMap,
+                    onExportIncidentsCsv = onExportIncidentsCsv,
+                    onExportIncidentsGeoJson = onExportIncidentsGeoJson
                 )
             }
         }

@@ -1,8 +1,14 @@
 package com.example.export
 
+import com.example.analytics.SessionAnalytics
+import com.example.data.db.CoverageGridEntity
 import com.example.data.db.LogSession
+import com.example.data.db.SecurityIncidentEntity
 import com.example.data.db.TelemetryDao
 import com.example.data.db.TelemetryRecord
+import com.example.model.SecurityCheckCatalog
+import com.example.model.ThreatSeverity
+import com.example.security.SecurityInputSerializer
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
@@ -73,12 +79,12 @@ object Exporter {
     }
 
     private fun writeCsvHeader(writer: BufferedWriter, session: LogSession, isoFormat: SimpleDateFormat) {
-        writer.append("# Signal & GNSS Field Logger - Session Export (v1.9)\n")
+        writer.append("# Signal & GNSS Field Logger - Session Export (v1.10)\n")
         writer.append("# Author: Ing. Jan Kufa, Ph.D. (VUT FEKT UREL)\n")
         writer.append("# Session: ${cleanHeaderTitle(session.title)} (ID: ${session.id})\n")
         writer.append("# Start: ${isoFormat.format(Date(session.startTimeMs))}\n")
         writer.append(
-            "TimestampIso,TimestampMs,WaypointNote,Latitude,Longitude,AltMsl_m,AltWgs84_m,Speed_kmh,Speed_ms,Bearing_deg,HAcc_m,VAcc_m," +
+            "TimestampIso,TimestampMs,WaypointNote,WaypointType,Latitude,Longitude,AltMsl_m,AltWgs84_m,Speed_kmh,Speed_ms,Bearing_deg,HAcc_m,VAcc_m," +
                 "SatsInView,SatsUsed,PDOP,HDOP,VDOP,DualFreqPct,AgcScore,Constellations,RawDoppler_Hz," +
                 "Sim1Operator,Sim1PLMN,Sim1Tech,Sim1TAC,Sim1CellId,Sim1eNodeB_gNodeB,Sim1Sector,Sim1PCI,Sim1ARFCN,Sim1Band," +
                 "Sim1RSRP_dBm,Sim1RSRQ_dB,Sim1RSSI_dBm,Sim1SINR_dB,Sim1SS_RSRP,Sim1SS_SINR,Sim1TA,Sim1EstDist_m," +
@@ -87,8 +93,12 @@ object Exporter {
                 "BestNeighborRSRP,NeighborDelta_dB,Pressure_hPa,SeaLevelPressure_hPa,BaroAlt_m,BatteryTemp_C,BatteryLevel_pct,Ping_ms,NmeaSentence," +
                 "UniqueSatsInView,UniqueSatsUsed,UsedSatellites,VisibleSatellites,Sim1CA,Sim2CA," +
                 "Sim1BtsLocation,Sim1BtsDistance_m,Sim1BtsAzimuth_deg,Sim2BtsLocation,Sim2BtsDistance_m,Sim2BtsAzimuth_deg," +
-                "SecurityRiskScore,SecurityStatus,GnssRiskScore,RfRiskScore,TimeRiskScore,GnssMinusNtpMs,Sim1TaVsBtsDelta_m,Sim1RsrpResidual_dB,Sim1RssiRsrpGap_dB,SecurityAlertsSummary\n"
+                "SecurityRiskScore,SecurityStatus,GnssRiskScore,RfRiskScore,TimeRiskScore,GnssMinusNtpMs,Sim1TaVsBtsDelta_m,Sim1RsrpResidual_dB,Sim1RssiRsrpGap_dB,SecurityAlertsSummary"
         )
+        for (chk in SecurityCheckCatalog.ALL) {
+            writer.append(",sec_${chk.id}")
+        }
+        writer.append("\n")
     }
 
     private fun writeCsvRow(writer: BufferedWriter, r: TelemetryRecord, isoFormat: SimpleDateFormat) {
@@ -96,6 +106,7 @@ object Exporter {
         writer.append("${isoFormat.format(Date(r.timestampMs))},")
         writer.append("${r.timestampMs},")
         writer.append("\"${escapeCsv(r.waypointNote ?: "")}\",")
+        writer.append("\"${escapeCsv(r.waypointType)}\",")
         writer.append("${safeNum(r.latitude) ?: ""},")
         writer.append("${safeNum(r.longitude) ?: ""},")
         writer.append("${safeNum(r.altitudeMsl) ?: ""},")
@@ -178,7 +189,35 @@ object Exporter {
         writer.append("${safeNum(r.sim1TaVsBtsDeltaM) ?: ""},")
         writer.append("${r.sim1RsrpResidualDb ?: ""},")
         writer.append("${r.sim1RssiRsrpGapDb ?: ""},")
-        writer.append("\"${escapeCsv(r.securityAlertsSummary)}\"\n")
+        writer.append("\"${escapeCsv(r.securityAlertsSummary)}\"")
+
+        val checkSevMap = SecurityInputSerializer.parseCheckSeverities(r.securityInputsJson)
+        val fallbackAlertMap = if (checkSevMap.isEmpty() && r.securityAlertsSummary.isNotBlank()) {
+            parseAlertSummarySeverities(r.securityAlertsSummary)
+        } else {
+            emptyMap()
+        }
+        val effectiveMap = if (checkSevMap.isNotEmpty()) checkSevMap else fallbackAlertMap
+        for (chk in SecurityCheckCatalog.ALL) {
+            val sevStr = effectiveMap[chk.id]?.name ?: ""
+            writer.append(",$sevStr")
+        }
+        writer.append("\n")
+    }
+
+    private fun parseAlertSummarySeverities(summary: String): Map<String, ThreatSeverity> {
+        val map = HashMap<String, ThreatSeverity>()
+        for (token in summary.split(";")) {
+            val trimmed = token.trim()
+            if (trimmed.isBlank()) continue
+            val colonIdx = trimmed.indexOf(':')
+            if (colonIdx > 0) {
+                val id = trimmed.substring(0, colonIdx).trim()
+                val sev = runCatching { ThreatSeverity.valueOf(trimmed.substring(colonIdx + 1).trim()) }.getOrNull()
+                if (id.isNotBlank() && sev != null) map[id] = sev
+            }
+        }
+        return map
     }
 
     private fun isValidExportCoord(r: TelemetryRecord): Boolean {
@@ -246,10 +285,11 @@ object Exporter {
             forEachPagedRecord(telemetryDao, session.id) { r ->
                 if (isValidExportCoord(r) && !r.waypointNote.isNullOrBlank()) {
                     val alt = safeNum(r.altitudeMsl) ?: 0.0
+                    val wpTypeLabel = r.waypointType.takeIf { it.isNotBlank() } ?: "MANUAL"
                     append("    <Placemark>\n")
                     append("      <name>${escapeXml(r.waypointNote)}</name>\n")
                     append(
-                        "      <description>${escapeXml("Time: ${isoFormat.format(Date(r.timestampMs))} | SIM1 RSRP: ${r.sim1Rsrp ?: "N/A"} dBm | SIM2 RSRP: ${r.sim2Rsrp ?: "N/A"} dBm")}</description>\n"
+                        "      <description>${escapeXml("Type: $wpTypeLabel | Time: ${isoFormat.format(Date(r.timestampMs))} | SIM1 RSRP: ${r.sim1Rsrp ?: "N/A"} dBm | SIM2 RSRP: ${r.sim2Rsrp ?: "N/A"} dBm")}</description>\n"
                     )
                     append("      <Point><coordinates>${r.longitude},${r.latitude},$alt</coordinates></Point>\n")
                     append("    </Placemark>\n")
@@ -304,10 +344,11 @@ object Exporter {
             for (r in validRecords) {
                 if (!r.waypointNote.isNullOrBlank()) {
                     val alt = safeNum(r.altitudeMsl) ?: 0.0
+                    val wpTypeLabel = r.waypointType.takeIf { it.isNotBlank() } ?: "MANUAL"
                     append("    <Placemark>\n")
                     append("      <name>${escapeXml(r.waypointNote)}</name>\n")
                     append(
-                        "      <description>${escapeXml("Time: ${isoFormat.format(Date(r.timestampMs))} | SIM1 RSRP: ${r.sim1Rsrp ?: "N/A"} dBm | SIM2 RSRP: ${r.sim2Rsrp ?: "N/A"} dBm")}</description>\n"
+                        "      <description>${escapeXml("Type: $wpTypeLabel | Time: ${isoFormat.format(Date(r.timestampMs))} | SIM1 RSRP: ${r.sim1Rsrp ?: "N/A"} dBm | SIM2 RSRP: ${r.sim2Rsrp ?: "N/A"} dBm")}</description>\n"
                     )
                     append("      <Point><coordinates>${r.longitude},${r.latitude},$alt</coordinates></Point>\n")
                     append("    </Placemark>\n")
@@ -325,7 +366,7 @@ object Exporter {
 <kml xmlns="http://www.opengis.net/kml/2.2">
   <Document>
     <name>${escapeXml(session.title)}</name>
-    <description>Recorded by GNSS &amp; Net Logger v1.9 (Ing. Jan Kufa, Ph.D. - VUT Brno FEKT UREL)</description>
+    <description>Recorded by GNSS &amp; Net Logger v1.10 (Ing. Jan Kufa, Ph.D. - VUT Brno FEKT UREL)</description>
     <Style id="rsrpStrong"><LineStyle><color>ff81b910</color><width>5</width></LineStyle></Style>
     <Style id="rsrpGood"><LineStyle><color>ff16cc84</color><width>5</width></LineStyle></Style>
     <Style id="rsrpFair"><LineStyle><color>ff0b9ef5</color><width>5</width></LineStyle></Style>
@@ -385,7 +426,7 @@ object Exporter {
     private fun writeGpxHeader(writer: BufferedWriter, session: LogSession, isoFormat: SimpleDateFormat) {
         writer.append(
             """<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="GNSS &amp; Net Logger v1.9 - VUT FEKT UREL" xmlns="http://www.topografix.com/GPX/1/1">
+<gpx version="1.1" creator="GNSS &amp; Net Logger v1.10 - VUT FEKT UREL" xmlns="http://www.topografix.com/GPX/1/1">
   <metadata>
     <name>${escapeXml(session.title)}</name>
     <time>${isoFormat.format(Date(session.startTimeMs))}</time>
@@ -396,11 +437,13 @@ object Exporter {
 
     private fun writeGpxWaypoint(writer: BufferedWriter, r: TelemetryRecord, isoFormat: SimpleDateFormat) {
         val alt = safeNum(r.altitudeMsl) ?: 0.0
+        val wpTypeLabel = r.waypointType.takeIf { it.isNotBlank() } ?: "MANUAL"
         writer.append("  <wpt lat=\"${r.latitude}\" lon=\"${r.longitude}\">\n")
         writer.append("    <ele>$alt</ele>\n")
         writer.append("    <time>${isoFormat.format(Date(r.timestampMs))}</time>\n")
         writer.append("    <name>${escapeXml(r.waypointNote.orEmpty())}</name>\n")
-        writer.append("    <desc>${escapeXml("SIM1: ${r.sim1Rsrp ?: "N/A"} dBm (${r.sim1Band}) | SIM2: ${r.sim2Rsrp ?: "N/A"} dBm")}</desc>\n")
+        writer.append("    <type>${escapeXml(wpTypeLabel)}</type>\n")
+        writer.append("    <desc>${escapeXml("[$wpTypeLabel] SIM1: ${r.sim1Rsrp ?: "N/A"} dBm (${r.sim1Band}) | SIM2: ${r.sim2Rsrp ?: "N/A"} dBm")}</desc>\n")
         writer.append("  </wpt>\n")
     }
 
@@ -504,6 +547,7 @@ object Exporter {
         writer.append("      \"properties\": {\n")
         writer.append("        \"timestampMs\": ${r.timestampMs},\n")
         writer.append("        \"waypointNote\": ${if (r.waypointNote != null) "\"${escapeJson(r.waypointNote)}\"" else "null"},\n")
+        writer.append("        \"waypointType\": \"${escapeJson(r.waypointType)}\",\n")
         writer.append("        \"speedKmh\": ${safeNum(r.speedKmh) ?: "null"},\n")
         writer.append("        \"bearingDeg\": ${safeNum(r.bearingDeg) ?: "null"},\n")
         writer.append("        \"satellitesUsed\": ${r.satellitesUsedInFix},\n")
@@ -572,6 +616,156 @@ object Exporter {
 
     fun exportToGeoJson(session: LogSession, records: List<TelemetryRecord>): String =
         ByteArrayOutputStream().also { writeGeoJsonToStream(session, records, it) }.toString("UTF-8")
+
+    // =========================================================================
+    // F3: Security Incidents Export (CSV + GeoJSON)
+    // =========================================================================
+
+    fun writeIncidentsCsvToStream(incidents: List<SecurityIncidentEntity>, outputStream: OutputStream) {
+        val isoFormat = createIsoFormat()
+        val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
+        writer.apply {
+            append("# GNSS & Net Logger v1.10 - Security Incidents Export\n")
+            append("Id,TimestampMs,TimestampIso,SessionId,CheckId,Category,Severity,TitleCs,TitleEn,DetailCs,Latitude,Longitude,UserVerdict,UserNote\n")
+            for (inc in incidents) {
+                append("${inc.id},")
+                append("${inc.timestampMs},")
+                append("${isoFormat.format(Date(inc.timestampMs))},")
+                append("${inc.sessionId ?: ""},")
+                append("\"${escapeCsv(inc.checkId)}\",")
+                append("\"${escapeCsv(inc.category)}\",")
+                append("\"${escapeCsv(inc.severity)}\",")
+                append("\"${escapeCsv(inc.titleCs)}\",")
+                append("\"${escapeCsv(inc.titleEn)}\",")
+                append("\"${escapeCsv(inc.detailCs)}\",")
+                append("${safeNum(inc.latitude) ?: ""},")
+                append("${safeNum(inc.longitude) ?: ""},")
+                append("\"${escapeCsv(inc.userVerdict)}\",")
+                append("\"${escapeCsv(inc.userNote)}\"\n")
+            }
+            flush()
+        }
+    }
+
+    fun writeIncidentsGeoJsonToStream(incidents: List<SecurityIncidentEntity>, outputStream: OutputStream) {
+        val isoFormat = createIsoFormat()
+        val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
+        writer.apply {
+            append("{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n")
+            var first = true
+            for (inc in incidents) {
+                val lat = safeNum(inc.latitude) ?: continue
+                val lon = safeNum(inc.longitude) ?: continue
+                if (lat == 0.0 && lon == 0.0) continue
+                if (!first) append(",\n") else first = false
+                append("    {\n")
+                append("      \"type\": \"Feature\",\n")
+                append("      \"geometry\": { \"type\": \"Point\", \"coordinates\": [$lon, $lat] },\n")
+                append("      \"properties\": {\n")
+                append("        \"id\": ${inc.id},\n")
+                append("        \"timestampMs\": ${inc.timestampMs},\n")
+                append("        \"isoTime\": \"${isoFormat.format(Date(inc.timestampMs))}\",\n")
+                append("        \"sessionId\": ${inc.sessionId ?: "null"},\n")
+                append("        \"checkId\": \"${escapeJson(inc.checkId)}\",\n")
+                append("        \"category\": \"${escapeJson(inc.category)}\",\n")
+                append("        \"severity\": \"${escapeJson(inc.severity)}\",\n")
+                append("        \"titleCs\": \"${escapeJson(inc.titleCs)}\",\n")
+                append("        \"titleEn\": \"${escapeJson(inc.titleEn)}\",\n")
+                append("        \"detailCs\": \"${escapeJson(inc.detailCs)}\",\n")
+                append("        \"userVerdict\": \"${escapeJson(inc.userVerdict)}\",\n")
+                append("        \"userNote\": \"${escapeJson(inc.userNote)}\"\n")
+                append("      }\n")
+                append("    }")
+            }
+            if (!first) append("\n")
+            append("  ]\n}\n")
+            flush()
+        }
+    }
+
+    // =========================================================================
+    // F7: Coverage Grid 50 m Polygons GeoJSON Export
+    // =========================================================================
+
+    fun writeCoverageGeoJsonToStream(cells: List<CoverageGridEntity>, outputStream: OutputStream) {
+        val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
+        writer.apply {
+            append("{\n  \"type\": \"FeatureCollection\",\n  \"features\": [\n")
+            var first = true
+            for (c in cells) {
+                if (c.sampleCount < 3) continue
+                if (!first) append(",\n") else first = false
+                append("    {\n")
+                append("      \"type\": \"Feature\",\n")
+                append("      \"geometry\": {\n")
+                append("        \"type\": \"Polygon\",\n")
+                append("        \"coordinates\": [[[${c.minLon}, ${c.minLat}], [${c.maxLon}, ${c.minLat}], [${c.maxLon}, ${c.maxLat}], [${c.minLon}, ${c.maxLat}], [${c.minLon}, ${c.minLat}]]]\n")
+                append("      },\n")
+                append("      \"properties\": {\n")
+                append("        \"gridKey\": \"${escapeJson(c.gridKey)}\",\n")
+                append("        \"simSlot\": ${c.simSlot},\n")
+                append("        \"plmn\": \"${escapeJson(c.plmn)}\",\n")
+                append("        \"rat\": \"${escapeJson(c.rat)}\",\n")
+                append("        \"medianRsrp\": ${safeNum(c.medianRsrp) ?: "null"},\n")
+                append("        \"medianSinr\": ${safeNum(c.medianSinr) ?: "null"},\n")
+                append("        \"sampleCount\": ${c.sampleCount}\n")
+                append("      }\n")
+                append("    }")
+            }
+            if (!first) append("\n")
+            append("  ]\n}\n")
+            flush()
+        }
+    }
+
+    // =========================================================================
+    // F8: Session Analytics 1-row-per-session CSV Export
+    // =========================================================================
+
+    fun writeSessionSummariesCsvToStream(
+        rows: List<SessionAnalytics.SessionAnalyticsSummary>,
+        outputStream: OutputStream
+    ) {
+        val isoFormat = createIsoFormat()
+        val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
+        writer.apply {
+            append("# GNSS & Net Logger v1.10 - Session Analytics Summary Export\n")
+            append("SessionId,Title,StartIso,StartMs,DurationSec,DistanceKm,PointCount,Sim1_5GSA_pct,Sim1_5GNSA_pct,Sim1_4G_pct,Sim1_3G_pct,Sim1_2G_pct,Sim1_NoService_pct,Sim2_TechShares,Sim1Handovers,Sim2Handovers,LongestNoServiceSim1Sec,LongestNoServiceSim2Sec,AvgGnssHAcc_m,WorstGnssHAcc_m,BatteryDrain_pct_h,MaxRiskScore,AlertsCount\n")
+            for (s in rows) {
+                fun sim1Pct(tech: String): String {
+                    val v = s.sim1TechShares.firstOrNull { it.tech == tech }?.sharePct ?: 0f
+                    return String.format(Locale.US, "%.1f", v)
+                }
+                val sim2Summary = s.sim2TechShares.joinToString("; ") {
+                    "${it.tech}:${String.format(Locale.US, "%.1f", it.sharePct)}%"
+                }
+                append("${s.sessionId},")
+                append("\"${escapeCsv(s.sessionTitle)}\",")
+                append("${isoFormat.format(Date(s.startTimeMs))},")
+                append("${s.startTimeMs},")
+                append("${String.format(Locale.US, "%.1f", s.durationSec)},")
+                append("${String.format(Locale.US, "%.3f", s.distanceMeters / 1000.0)},")
+                append("${s.pointCount},")
+                append("${sim1Pct("5G SA")},")
+                append("${sim1Pct("5G NSA")},")
+                append("${sim1Pct("4G")},")
+                append("${sim1Pct("3G")},")
+                append("${sim1Pct("2G")},")
+                append("${sim1Pct("No Service")},")
+                append("\"${escapeCsv(sim2Summary)}\",")
+                append("${s.sim1Handovers},")
+                append("${s.sim2Handovers},")
+                append("${String.format(Locale.US, "%.1f", s.longestNoServiceSim1Sec)},")
+                append("${String.format(Locale.US, "%.1f", s.longestNoServiceSim2Sec)},")
+                append("${safeNum(s.avgGnssHAccM)?.let { String.format(Locale.US, "%.2f", it) } ?: ""},")
+                append("${safeNum(s.worstGnssHAccM)?.let { String.format(Locale.US, "%.2f", it) } ?: ""},")
+                append("${safeNum(s.batteryDrainPctPerHour)?.let { String.format(Locale.US, "%.2f", it) } ?: ""},")
+                append("${s.maxRiskScore ?: ""},")
+                append("${s.alertsCount}\n")
+            }
+            flush()
+        }
+    }
 
     private fun escapeXml(input: String): String {
         val sb = StringBuilder(input.length)

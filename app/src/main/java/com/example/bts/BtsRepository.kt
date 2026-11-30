@@ -217,10 +217,17 @@ class BtsRepository(
                 tacNotInDbNear5km = tacCount5km == 0
             }
         }
+        val distinctSites2km = btsDao.countDistinctSitesInBbox(
+            minLat = lat - dLat2,
+            maxLat = lat + dLat2,
+            minLon = lon - dLon2,
+            maxLon = lon + dLon2
+        )
         BtsDensityResult(
             unknownInDenseDb = unknownInDenseDb,
             denseCellCount2km = dense2km,
-            tacNotInDbNear5km = tacNotInDbNear5km
+            tacNotInDbNear5km = tacNotInDbNear5km,
+            btsSitesWithin2km = distinctSites2km
         )
     }
 

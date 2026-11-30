@@ -3,12 +3,12 @@ package com.example
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -32,31 +32,48 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.analytics.SessionAnalytics
+import com.example.backup.AppBackupManager
 import com.example.bts.BtsGeoUtils
+import com.example.data.db.LearnedCellStats
 import com.example.data.db.TelemetryRecord
+import com.example.export.Exporter
+import com.example.map.OfflineMapManager
+import com.example.model.SecurityIncident
 import com.example.model.ThreatSeverity
+import com.example.security.CryptoVaultManager
 import com.example.service.TelemetryLoggingService
 import com.example.ui.components.AboutAndHelpDialog
 import com.example.ui.components.BtsDatabaseDialog
+import com.example.ui.components.SessionReplayState
 import com.example.ui.tabs.*
 import com.example.ui.theme.AmberWarning
+import com.example.ui.theme.CyanTertiary
 import com.example.ui.theme.DarkSlate800
 import com.example.ui.theme.DarkSlate900
+import com.example.ui.theme.EmeraldSignal
 import com.example.ui.theme.RoseCritical
 import com.example.ui.theme.SignalLoggerTheme
+import com.example.ui.theme.TextSecondaryDark
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 enum class AppTab(val title: String, val icon: ImageVector) {
@@ -69,7 +86,7 @@ enum class AppTab(val title: String, val icon: ImageVector) {
     HISTORY("Historie", Icons.Default.History)
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private fun openBatteryOptimizationSettings() {
         try {
@@ -87,6 +104,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val app = application as SignalLoggerApp
+        val initialBioLocked = getSharedPreferences("signal_logger_prefs", MODE_PRIVATE)
+            .getBoolean("biometric_lock_enabled", false) && CryptoVaultManager.canUseBiometrics(this)
 
         setContent {
             val settings by app.settings.collectAsStateWithLifecycle()
@@ -109,6 +128,13 @@ class MainActivity : ComponentActivity() {
 
             val sessions by app.database.telemetryDao().getAllSessions().collectAsStateWithLifecycle(initialValue = emptyList())
             val btsStats by app.btsRepository.operatorStats.collectAsStateWithLifecycle(initialValue = emptyList())
+            val coverageCells by app.database.coverageGridDao().observeAll().collectAsStateWithLifecycle(initialValue = emptyList())
+            val learnedCellStats by app.database.cellObservationDao().observeStats().collectAsStateWithLifecycle(initialValue = LearnedCellStats())
+            val verdictStats by app.database.securityIncidentDao().observeVerdictStats().collectAsStateWithLifecycle(initialValue = emptyList())
+
+            var isAppLocked by rememberSaveable { mutableStateOf(initialBioLocked) }
+            var bioAuthError by remember { mutableStateOf<String?>(null) }
+            val biometricAvailable = remember { CryptoVaultManager.canUseBiometrics(this@MainActivity) }
 
             var currentTab by rememberSaveable { mutableStateOf(AppTab.OVERVIEW) }
             var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
@@ -116,11 +142,31 @@ class MainActivity : ComponentActivity() {
             var showBtsDatabaseDialog by rememberSaveable { mutableStateOf(false) }
             var btsDialogInitialQuery by rememberSaveable { mutableStateOf("") }
             var showExitConfirmDialog by rememberSaveable { mutableStateOf(false) }
+
             var replayRecords by remember { mutableStateOf<List<TelemetryRecord>?>(null) }
+            var replayState by remember { mutableStateOf<SessionReplayState?>(null) }
             var focusedReplayPoint by remember { mutableStateOf<TelemetryRecord?>(null) }
             var focusedBtsCoord by remember { mutableStateOf<Triple<Double, Double, String>?>(null) }
+            var focusedIncident by remember { mutableStateOf<SecurityIncident?>(null) }
+            var handoverMarkers by remember { mutableStateOf<List<SessionAnalytics.HandoverPoint>>(emptyList()) }
             var historicalChartTitle by remember { mutableStateOf<String?>(null) }
             var historicalChartRecords by remember { mutableStateOf<List<TelemetryRecord>?>(null) }
+
+            var isRebuildingCoverage by remember { mutableStateOf(false) }
+            var coverageScanProgress by remember { mutableStateOf(0) }
+
+            // Settings ancillary states (F6, F13, F14, F15/F18)
+            var hasBtPermission by remember { mutableStateOf(app.externalGnssEngine.hasBluetoothConnectPermission()) }
+            var pairedBtDevices by remember { mutableStateOf(app.externalGnssEngine.listPairedDevices()) }
+            var taCalStats by remember { mutableStateOf(SessionAnalytics.getTaCalibrationStats(this@MainActivity)) }
+            var offlineRegions by remember { mutableStateOf(OfflineMapManager.getSavedRegions(this@MainActivity)) }
+            var offlineCacheBytes by remember { mutableStateOf(OfflineMapManager.getTotalCacheSizeBytes(this@MainActivity)) }
+
+            var pendingBackupPassword by remember { mutableStateOf<String?>(null) }
+            var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
+            var showRestorePasswordDialog by remember { mutableStateOf(false) }
+            var restorePasswordInput by remember { mutableStateOf("") }
+            var pendingRawFileToExport by remember { mutableStateOf<File?>(null) }
 
             val serviceError by TelemetryLoggingService.serviceError.collectAsStateWithLifecycle()
             LaunchedEffect(serviceError) {
@@ -161,10 +207,303 @@ class MainActivity : ComponentActivity() {
             val isCs = SignalLoggerApp.resolveIsCs(settings.language)
             val currentLang = if (isCs) "CS" else "EN"
 
+            fun triggerBiometricUnlock() {
+                bioAuthError = null
+                CryptoVaultManager.authenticate(
+                    activity = this@MainActivity,
+                    title = if (isCs) "Odemknout GNSS & Net Logger" else "Unlock GNSS & Net Logger",
+                    subtitle = if (isCs) "Potvrďte totožnost pro přístup k měřením" else "Authenticate to access telemetry logs",
+                    negativeText = if (isCs) "Zrušit" else "Cancel",
+                    onSuccess = {
+                        bioAuthError = null
+                        isAppLocked = false
+                    },
+                    onError = { msg ->
+                        bioAuthError = msg
+                    }
+                )
+            }
+
+            LaunchedEffect(isAppLocked) {
+                if (isAppLocked) {
+                    triggerBiometricUnlock()
+                }
+            }
+
+            // Refresh F6 / F13 / F14 info when opening SettingsDialog
+            LaunchedEffect(showSettingsDialog) {
+                if (showSettingsDialog) {
+                    hasBtPermission = app.externalGnssEngine.hasBluetoothConnectPermission()
+                    pairedBtDevices = app.externalGnssEngine.listPairedDevices()
+                    taCalStats = SessionAnalytics.getTaCalibrationStats(this@MainActivity)
+                    offlineRegions = OfflineMapManager.getSavedRegions(this@MainActivity)
+                    offlineCacheBytes = OfflineMapManager.getTotalCacheSizeBytes(this@MainActivity)
+                }
+            }
+
+            // F10: Synced Replay Ticker across MapTab & ChartsTab
+            LaunchedEffect(replayState?.isPlaying, replayState?.speedMultiplier, replayState?.records) {
+                while (true) {
+                    val rs = replayState ?: break
+                    if (!rs.isPlaying || rs.records.isEmpty()) break
+                    val stepMs = (1000L / rs.speedMultiplier.coerceAtLeast(1)).coerceAtLeast(125L)
+                    delay(stepMs)
+                    val cur = replayState ?: break
+                    if (!cur.isPlaying) break
+                    if (cur.currentIndex >= cur.records.lastIndex) {
+                        replayState = cur.copy(isPlaying = false)
+                        break
+                    } else {
+                        replayState = cur.copy(currentIndex = cur.currentIndex + 1)
+                    }
+                }
+            }
+
             val permissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestMultiplePermissions()
             ) {
                 app.reconcileEngines()
+            }
+
+            val btPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                hasBtPermission = granted || app.externalGnssEngine.hasBluetoothConnectPermission()
+                pairedBtDevices = app.externalGnssEngine.listPairedDevices()
+                app.reconcileEngines()
+            }
+
+            fun runRestoreFromUri(uri: Uri, password: String?) {
+                coroutineScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        contentResolver.openInputStream(uri)?.use { ins ->
+                            AppBackupManager.restoreFullBackupZip(this@MainActivity, ins, password)
+                        } ?: AppBackupManager.RestoreResult.Error("Unable to open backup stream")
+                    }
+                    when (result) {
+                        is AppBackupManager.RestoreResult.Success -> {
+                            pendingRestoreUri = null
+                            showRestorePasswordDialog = false
+                            restorePasswordInput = ""
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (isCs) "✓ Záloha obnovena (DB v${result.sourceDbVersion}). Restartujte aplikaci." else "✓ Backup restored (DB v${result.sourceDbVersion}). Please restart app.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                        AppBackupManager.RestoreResult.NeedsPassword -> {
+                            pendingRestoreUri = uri
+                            showRestorePasswordDialog = true
+                        }
+                        is AppBackupManager.RestoreResult.Error -> {
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (isCs) "Chyba obnovy: ${result.message}" else "Restore error: ${result.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            }
+
+            val exportBackupZipLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("application/zip")
+            ) { uri ->
+                val pwd = pendingBackupPassword
+                pendingBackupPassword = null
+                if (uri == null) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            contentResolver.openOutputStream(uri)?.use { os ->
+                                AppBackupManager.exportFullBackupZip(this@MainActivity, os, pwd)
+                            } ?: error("Cannot open destination")
+                        }
+                    }
+                    res.onSuccess {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "✓ Plná záloha uložena" else "✓ Full backup saved",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "Chyba zálohy: ${err.message}" else "Backup error: ${err.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+
+            val restoreBackupZipLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri != null) {
+                    runRestoreFromUri(uri, password = null)
+                }
+            }
+
+            val importCsvLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        contentResolver.openInputStream(uri)?.use { ins ->
+                            AppBackupManager.importSessionFromCsv(
+                                inputStream = ins,
+                                defaultTitle = if (isCs) "Importovaná relace" else "Imported Session",
+                                telemetryDao = app.database.telemetryDao()
+                            )
+                        } ?: Result.failure(IllegalStateException("Cannot open CSV"))
+                    }
+                    res.onSuccess {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "✓ CSV relace importována do Historie" else "✓ CSV session imported to History",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        currentTab = AppTab.HISTORY
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "Import CSV selhal: ${err.message}" else "CSV import failed: ${err.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+
+            val exportIncidentsCsvLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/csv")
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val list = app.database.securityIncidentDao().getAllList()
+                            contentResolver.openOutputStream(uri)?.use { os ->
+                                Exporter.writeIncidentsCsvToStream(list, os)
+                            } ?: error("Cannot open stream")
+                        }
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (res.isSuccess) {
+                            if (isCs) "✓ Deník incidentů uložen (CSV)" else "✓ Incidents exported (CSV)"
+                        } else {
+                            "Export error: ${res.exceptionOrNull()?.message}"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            val exportIncidentsGeoJsonLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("application/geo+json")
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val list = app.database.securityIncidentDao().getAllList()
+                            contentResolver.openOutputStream(uri)?.use { os ->
+                                Exporter.writeIncidentsGeoJsonToStream(list, os)
+                            } ?: error("Cannot open stream")
+                        }
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (res.isSuccess) {
+                            if (isCs) "✓ Deník incidentů uložen (GeoJSON)" else "✓ Incidents exported (GeoJSON)"
+                        } else {
+                            "Export error: ${res.exceptionOrNull()?.message}"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            val exportCoverageGeoJsonLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("application/geo+json")
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val cells = app.database.coverageGridDao().getAll()
+                            contentResolver.openOutputStream(uri)?.use { os ->
+                                Exporter.writeCoverageGeoJsonToStream(cells, os)
+                            } ?: error("Cannot open stream")
+                        }
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (res.isSuccess) {
+                            if (isCs) "✓ Heatmapa pokrytí uložena (GeoJSON)" else "✓ Coverage GeoJSON saved"
+                        } else {
+                            "Export error: ${res.exceptionOrNull()?.message}"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            val exportSummariesCsvLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/csv")
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val dao = app.database.telemetryDao()
+                            val allSessions = dao.getAllSessionsList()
+                            val rows = allSessions.map { s ->
+                                val recs = dao.getRecordsListForSession(s.id)
+                                SessionAnalytics.computeSessionAnalytics(s, recs)
+                            }
+                            contentResolver.openOutputStream(uri)?.use { os ->
+                                Exporter.writeSessionSummariesCsvToStream(rows, os)
+                            } ?: error("Cannot open stream")
+                        }
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (res.isSuccess) {
+                            if (isCs) "✓ Souhrny všech relací uloženy (CSV)" else "✓ Session summaries exported (CSV)"
+                        } else {
+                            "Export error: ${res.exceptionOrNull()?.message}"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            val exportRawFileLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/plain")
+            ) { uri ->
+                val src = pendingRawFileToExport
+                pendingRawFileToExport = null
+                if (uri == null || src == null || !src.exists()) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            contentResolver.openOutputStream(uri)?.use { os ->
+                                src.inputStream().use { ins -> ins.copyTo(os) }
+                            } ?: error("Cannot open destination")
+                        }
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (res.isSuccess) {
+                            if (isCs) "✓ Soubor ${src.name} uložen" else "✓ Saved ${src.name}"
+                        } else {
+                            "Export error: ${res.exceptionOrNull()?.message}"
+                        },
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
             }
 
             fun requiredRuntimePermissions(): Array<String> {
@@ -199,6 +538,58 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(LocalDensity provides scaledDensity) {
             SignalLoggerTheme(darkTheme = true, highContrast = settings.highContrastMode) {
+                if (isAppLocked) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize().testTag("biometric_lock_screen"),
+                        color = DarkSlate900
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Image(
+                                painter = painterResource(id = R.drawable.app_logo),
+                                contentDescription = "Logo",
+                                modifier = Modifier.size(72.dp)
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = "GNSS & Net Logger",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = if (isCs) "Aplikace je uzamčena" else "Application Locked",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = CyanTertiary
+                            )
+                            bioAuthError?.let { err ->
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(text = err, style = MaterialTheme.typography.bodySmall, color = RoseCritical)
+                            }
+                            Spacer(modifier = Modifier.height(24.dp))
+                            Button(
+                                onClick = { triggerBiometricUnlock() },
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("biometric_unlock_button"),
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldSignal, contentColor = DarkSlate900)
+                            ) {
+                                Icon(imageVector = Icons.Default.Fingerprint, contentDescription = null)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (isCs) "Odemknout" else "Unlock",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                    return@SignalLoggerTheme
+                }
+
                 BackHandler(
                     enabled = !showSettingsDialog &&
                         !showHelpDialog &&
@@ -567,7 +958,7 @@ class MainActivity : ComponentActivity() {
                                     gnss = gnssState,
                                     cellular = cellularState,
                                     liveTrail = liveMapTrail,
-                                    replayRecords = replayRecords,
+                                    replayRecords = replayState?.records ?: replayRecords,
                                     focusedReplayPoint = focusedReplayPoint,
                                     darkMapMode = settings.darkMapMode,
                                     onToggleDarkMap = { enabled ->
@@ -576,6 +967,7 @@ class MainActivity : ComponentActivity() {
                                     lang = currentLang,
                                     onClearReplay = {
                                         replayRecords = null
+                                        replayState = null
                                         focusedReplayPoint = null
                                     },
                                     onClearFocusedPoint = { focusedReplayPoint = null },
@@ -587,7 +979,73 @@ class MainActivity : ComponentActivity() {
                                         showBtsDatabaseDialog = true
                                     },
                                     focusedBts = focusedBtsCoord,
-                                    onClearFocusedBts = { focusedBtsCoord = null }
+                                    onClearFocusedBts = { focusedBtsCoord = null },
+                                    coverageCells = coverageCells,
+                                    isRebuildingCoverage = isRebuildingCoverage,
+                                    coverageScanProgress = coverageScanProgress,
+                                    onRebuildCoverage = {
+                                        if (!isRebuildingCoverage) {
+                                            isRebuildingCoverage = true
+                                            coverageScanProgress = 0
+                                            app.applicationScope.launch {
+                                                try {
+                                                    val built = withContext(Dispatchers.IO) {
+                                                        SessionAnalytics.rebuildCoverageGridPaged(
+                                                            telemetryDao = app.database.telemetryDao(),
+                                                            coverageGridDao = app.database.coverageGridDao(),
+                                                            onProgress = { scanned -> coverageScanProgress = scanned }
+                                                        )
+                                                    }
+                                                    withContext(Dispatchers.Main) {
+                                                        Toast.makeText(
+                                                            this@MainActivity,
+                                                            if (isCs) "✓ Přepočteno ${built.size} dlaždic pokrytí" else "✓ Rebuilt ${built.size} coverage grid cells",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    }
+                                                } catch (_: Exception) {
+                                                } finally {
+                                                    withContext(Dispatchers.Main) {
+                                                        isRebuildingCoverage = false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onExportCoverageGeoJson = {
+                                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                        exportCoverageGeoJsonLauncher.launch("GNSS_Coverage_${stamp}.geojson")
+                                    },
+                                    offlineMapOnly = settings.offlineMapOnly,
+                                    replayState = replayState,
+                                    onToggleReplayPlay = {
+                                        replayState = replayState?.let { it.copy(isPlaying = !it.isPlaying) }
+                                    },
+                                    onSeekReplay = { idx ->
+                                        replayState = replayState?.let {
+                                            it.copy(currentIndex = idx.coerceIn(0, it.records.lastIndex.coerceAtLeast(0)))
+                                        }
+                                    },
+                                    onCycleReplaySpeed = {
+                                        replayState = replayState?.let { cur ->
+                                            val nextSpeed = when (cur.speedMultiplier) {
+                                                1 -> 2
+                                                2 -> 4
+                                                4 -> 8
+                                                else -> 1
+                                            }
+                                            cur.copy(speedMultiplier = nextSpeed)
+                                        }
+                                    },
+                                    onCloseReplay = {
+                                        replayState = null
+                                        replayRecords = null
+                                        focusedReplayPoint = null
+                                    },
+                                    focusedIncident = focusedIncident,
+                                    onClearFocusedIncident = { focusedIncident = null },
+                                    handoverMarkers = handoverMarkers,
+                                    onClearHandoverMarkers = { handoverMarkers = emptyList() }
                                 )
                             }
                             AppTab.CHARTS -> {
@@ -599,7 +1057,36 @@ class MainActivity : ComponentActivity() {
                                         historicalChartTitle = null
                                         historicalChartRecords = null
                                     },
-                                    lang = currentLang
+                                    lang = currentLang,
+                                    sessions = sessions,
+                                    loadRecords = { sId ->
+                                        app.database.telemetryDao().getRecordsListForSession(sId)
+                                    },
+                                    replayState = replayState,
+                                    onToggleReplayPlay = {
+                                        replayState = replayState?.let { it.copy(isPlaying = !it.isPlaying) }
+                                    },
+                                    onSeekReplay = { idx ->
+                                        replayState = replayState?.let {
+                                            it.copy(currentIndex = idx.coerceIn(0, it.records.lastIndex.coerceAtLeast(0)))
+                                        }
+                                    },
+                                    onCycleReplaySpeed = {
+                                        replayState = replayState?.let { cur ->
+                                            val nextSpeed = when (cur.speedMultiplier) {
+                                                1 -> 2
+                                                2 -> 4
+                                                4 -> 8
+                                                else -> 1
+                                            }
+                                            cur.copy(speedMultiplier = nextSpeed)
+                                        }
+                                    },
+                                    onCloseReplay = {
+                                        replayState = null
+                                        replayRecords = null
+                                        focusedReplayPoint = null
+                                    }
                                 )
                             }
                             AppTab.SECURITY -> {
@@ -613,6 +1100,28 @@ class MainActivity : ComponentActivity() {
                                     onSelectSimulatedAttack = { attack ->
                                         app.securityEngine.setSimulatedAttack(attack)
                                         app.runDeepSecurityScan()
+                                    },
+                                    onUpdateIncidentAnnotation = { id, verdict, note ->
+                                        app.applicationScope.launch(Dispatchers.IO) {
+                                            try {
+                                                app.database.securityIncidentDao().updateAnnotation(id, note, verdict)
+                                            } catch (_: Exception) {}
+                                        }
+                                    },
+                                    onShowIncidentOnMap = { inc ->
+                                        focusedIncident = inc
+                                        currentTab = AppTab.MAP
+                                    },
+                                    onExportIncidentsCsv = {
+                                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                        exportIncidentsCsvLauncher.launch("GNSS_Incidents_${stamp}.csv")
+                                    },
+                                    onExportIncidentsGeoJson = {
+                                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                        exportIncidentsGeoJsonLauncher.launch("GNSS_Incidents_${stamp}.geojson")
+                                    },
+                                    onSelectProfile = { profile ->
+                                        app.updateSettings(settings.copy(environmentProfile = profile))
                                     }
                                 )
                             }
@@ -624,6 +1133,7 @@ class MainActivity : ComponentActivity() {
                                         coroutineScope.launch {
                                             val records = app.database.telemetryDao().getRecordsListForSession(sessionId)
                                             focusedReplayPoint = null
+                                            replayState = null
                                             replayRecords = records
                                             currentTab = AppTab.MAP
                                         }
@@ -637,6 +1147,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onSelectPointOnMap = { sessionRecords, record ->
+                                        replayState = null
                                         replayRecords = sessionRecords
                                         focusedReplayPoint = record
                                         currentTab = AppTab.MAP
@@ -670,6 +1181,37 @@ class MainActivity : ComponentActivity() {
                                     },
                                     loadRecords = { sId ->
                                         app.database.telemetryDao().getRecordsListForSession(sId)
+                                    },
+                                    currentSettings = settings,
+                                    onStartSyncedReplay = { session, records ->
+                                        replayRecords = records
+                                        replayState = SessionReplayState(
+                                            sessionId = session.id,
+                                            sessionTitle = session.title,
+                                            records = records,
+                                            currentIndex = 0,
+                                            isPlaying = true,
+                                            speedMultiplier = 1
+                                        )
+                                        focusedReplayPoint = null
+                                        currentTab = AppTab.MAP
+                                    },
+                                    onShowHandoversOnMap = { records, hoList ->
+                                        replayState = null
+                                        replayRecords = records
+                                        handoverMarkers = hoList
+                                        currentTab = AppTab.MAP
+                                    },
+                                    onExportAllSummariesCsv = {
+                                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                        exportSummariesCsvLauncher.launch("GNSS_Session_Summaries_${stamp}.csv")
+                                    },
+                                    onImportCsvSession = {
+                                        importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "*/*"))
+                                    },
+                                    onExportRawFile = { file, _ ->
+                                        pendingRawFileToExport = file
+                                        exportRawFileLauncher.launch(file.name)
                                     }
                                 )
                             }
@@ -688,8 +1230,93 @@ class MainActivity : ComponentActivity() {
                             btsDialogInitialQuery = ""
                             showBtsDatabaseDialog = true
                         },
+                        learnedCellStats = learnedCellStats,
+                        onClearLearnedCells = {
+                            app.applicationScope.launch(Dispatchers.IO) {
+                                app.database.cellObservationDao().deleteAll()
+                                app.clearBtsDensityCache()
+                            }
+                        },
+                        taCalStats = taCalStats,
+                        onClearTaCal = {
+                            SessionAnalytics.clearTaCalibrationStats(this@MainActivity)
+                            taCalStats = SessionAnalytics.getTaCalibrationStats(this@MainActivity)
+                        },
+                        verdictStats = verdictStats,
+                        offlineRegions = offlineRegions,
+                        offlineCacheBytes = offlineCacheBytes,
+                        onDeleteOfflineRegion = { id ->
+                            OfflineMapManager.deleteRegion(this@MainActivity, id)
+                            offlineRegions = OfflineMapManager.getSavedRegions(this@MainActivity)
+                        },
+                        onClearOfflineCache = {
+                            OfflineMapManager.clearAllTileCache(this@MainActivity)
+                            offlineRegions = OfflineMapManager.getSavedRegions(this@MainActivity)
+                            offlineCacheBytes = OfflineMapManager.getTotalCacheSizeBytes(this@MainActivity)
+                        },
+                        pairedBtDevices = pairedBtDevices,
+                        hasBtPermission = hasBtPermission,
+                        onRequestBtPermission = {
+                            val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                Manifest.permission.BLUETOOTH_CONNECT
+                            } else {
+                                Manifest.permission.BLUETOOTH
+                            }
+                            btPermissionLauncher.launch(perm)
+                        },
+                        onExportBackupZip = { pwd ->
+                            pendingBackupPassword = pwd
+                            val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                            exportBackupZipLauncher.launch("GNSS_Net_Logger_Backup_${stamp}.zip")
+                        },
+                        onRestoreBackupZip = {
+                            restoreBackupZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                        },
+                        biometricAvailable = biometricAvailable,
                         onSaveSettings = { newSettings ->
                             app.updateSettings(newSettings)
+                        }
+                    )
+                }
+
+                if (showRestorePasswordDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showRestorePasswordDialog = false },
+                        title = { Text(if (isCs) "Zašifrovaná záloha" else "Encrypted Backup") },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    text = if (isCs) "Zadejte heslo použité při vytváření zálohy:" else "Enter password used when creating this backup:",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                OutlinedTextField(
+                                    value = restorePasswordInput,
+                                    onValueChange = { restorePasswordInput = it },
+                                    label = { Text(if (isCs) "Heslo" else "Password") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    val uri = pendingRestoreUri ?: return@Button
+                                    runRestoreFromUri(uri, restorePasswordInput)
+                                }
+                            ) {
+                                Text(if (isCs) "Dešifrovat a obnovit" else "Decrypt & Restore")
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = {
+                                showRestorePasswordDialog = false
+                                pendingRestoreUri = null
+                                restorePasswordInput = ""
+                            }) {
+                                Text(if (isCs) "Zrušit" else "Cancel")
+                            }
                         }
                     )
                 }

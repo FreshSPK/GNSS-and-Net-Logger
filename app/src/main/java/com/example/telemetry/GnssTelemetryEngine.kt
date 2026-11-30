@@ -62,8 +62,22 @@ class GnssTelemetryEngine(
     private var gnssThread: android.os.HandlerThread? = null
     private var gnssHandler: android.os.Handler? = null
 
+    interface RawGnssSink {
+        fun onLocation(location: Location)
+        fun onGnssStatus(status: GnssStatus)
+        fun onGnssMeasurements(event: GnssMeasurementsEvent, approxLat: Double, approxLon: Double, approxAlt: Double)
+    }
+
+    @Volatile
+    private var rawSink: RawGnssSink? = null
+
+    fun setRawGnssSink(sink: RawGnssSink?) {
+        rawSink = sink
+    }
+
     private val locationListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
+            rawSink?.onLocation(location)
             if (filterGpsLocation(location)) {
                 updateLocationState(location)
             }
@@ -76,12 +90,15 @@ class GnssTelemetryEngine(
 
     private val gnssStatusCallback = object : GnssStatus.Callback() {
         override fun onSatelliteStatusChanged(status: GnssStatus) {
+            rawSink?.onGnssStatus(status)
             parseGnssStatus(status)
         }
     }
 
     private val gnssMeasurementsCallback = object : GnssMeasurementsEvent.Callback() {
         override fun onGnssMeasurementsReceived(event: GnssMeasurementsEvent) {
+            val st = _gnssState.value
+            rawSink?.onGnssMeasurements(event, st.latitude, st.longitude, st.altitudeWgs84)
             analyzeAgcAndInterference(event)
             parseRawMeasurements(event)
         }

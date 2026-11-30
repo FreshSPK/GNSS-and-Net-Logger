@@ -50,6 +50,15 @@ interface TelemetryDao {
     @Query("SELECT * FROM telemetry_records WHERE sessionId = :sessionId AND id > :afterId ORDER BY id ASC LIMIT :limit")
     suspend fun getRecordsPage(sessionId: Long, afterId: Long, limit: Int): List<TelemetryRecord>
 
+    @Query("SELECT * FROM telemetry_records WHERE id > :afterId ORDER BY id ASC LIMIT :limit")
+    suspend fun getAllRecordsPage(afterId: Long, limit: Int): List<TelemetryRecord>
+
+    @Query("SELECT * FROM telemetry_records WHERE sessionId IN (:sessionIds) AND id > :afterId ORDER BY id ASC LIMIT :limit")
+    suspend fun getRecordsPageForSessions(sessionIds: List<Long>, afterId: Long, limit: Int): List<TelemetryRecord>
+
+    @Query("SELECT * FROM log_sessions ORDER BY startTimeMs DESC")
+    suspend fun getAllSessionsList(): List<LogSession>
+
     @Query("SELECT * FROM log_sessions WHERE endTimeMs IS NULL")
     suspend fun getOpenSessions(): List<LogSession>
 
