@@ -21,7 +21,7 @@ data class PdfManualSaveResult(
 
 object UserManualPdfGenerator {
 
-    const val TOTAL_PAGES = 20
+    const val TOTAL_PAGES = 23
 
     fun manualFilename(isCs: Boolean): String =
         if (isCs) "GNSS_Net_Logger_v1.10_Manual_CS.pdf" else "GNSS_Net_Logger_v1.10_Manual_EN.pdf"
@@ -98,8 +98,10 @@ object UserManualPdfGenerator {
     }
 
     internal fun renderPagesToSink(context: Context, isCs: Boolean, sink: ManualPageSink) {
-        UserManualPdfPages1To10.drawPages1To10(context, sink, isCs, TOTAL_PAGES)
-        UserManualPdfPages11To20.drawPages11To20(sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesFront.drawPages1To6(context, sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesCoreTabs.drawPages7To11(sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesDetectors.drawPages12To18(sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesReference.drawPages19To23(sink, isCs, TOTAL_PAGES)
     }
 
     fun writeManualToStream(context: Context, isCs: Boolean, outputStream: OutputStream) {

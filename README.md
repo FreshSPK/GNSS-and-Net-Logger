@@ -87,7 +87,7 @@ Touch-scrubbing waveforms (live, replay-synced, **SIM 1 vs. SIM 2**, and **Sessi
 * **Backups & Streaming Exports:** Full **ZIP Backup/Restore** (optional **AES-256** encryption) + **CSV Import**, 1,000-row paged CSV (formula-injection safe) & multi-session **Summary CSV**, 3D KML, GPX 1.1, GeoJSON (tracks, 50 m grid, incidents), Raw `.txt`, and RINEX 3.03 `.obs`.
 
 ### ⚙️ Settings & 20-Page PDF Manual
-* Czech / English / System language, High Contrast, Font Scale (`100/125/150%`), Keep Screen On, Demo Mode, Sampling presets (`Walking`, `Driving`, `Static`) & sliders (`1–60 s`, `5–200 m`), IMU Stationary Filter, `1×`/`2×` TA + Auto-TA calibration, per-PLMN NR gNB bit length (`22–32`), optional **SQLCipher DB encryption & Biometric lock**, and **20-page illustrated Technical & User Manual**: [`docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf) (also built-in via `Info ⓘ`).
+* Czech / English / System language, High Contrast, Font Scale (`100/125/150%`), Keep Screen On, Demo Mode, Sampling presets (`Walking`, `Driving`, `Static`) & sliders (`1–60 s`, `5–200 m`), IMU Stationary Filter, `1×`/`2×` TA + Auto-TA calibration, per-PLMN NR gNB bit length (`22–32`), optional **SQLCipher DB encryption & Biometric lock**, and **23-page illustrated Technical & User Manual** (with Table of Contents, A–Z Subject Index & block-by-block detector physics): [`docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf) (also built-in via `Info ⓘ`).
 
 ---
 
@@ -154,8 +154,8 @@ Dotykové křivky (živé, synchronní s Replayem, **SIM 1 vs. SIM 2** i **Relac
 * **Analytika & Replay:** Vyhledávání, přejmenování, mazání (5s Undo), filtr waypointů, podíly RAT, histogramy RSRP/SINR, handovery, výdrž `%/h`, **zpětné přehodnocení rizika**, **Synchronní Replay** a bodový inspektor (`#1`…) se skokem na Mapu.
 * **Zálohy & Exporty:** Plná **záloha/obnova ZIP** (volitelně **AES-256**) + **import CSV**, stránkovaný CSV (s ochranou proti injection), souhrnný **Summary CSV**, 3D KML, GPX 1.1, GeoJSON (trasy, 50m mřížka, incidenty), Raw `.txt` a RINEX 3.03 `.obs`.
 
-### ⚙️ Nastavení & 20stránkový PDF manuál
-* Čeština / Angličtina / Systém, Vysoký kontrast, Velikost písma (`100/125/150 %`), Nezhasínat displej, Demo režim, předvolby vzorkování (`Chůze`, `Jízda`, `Statický`) + posuvníky (`1–60 s`, `5–200 m`), IMU filtr klidu, TA `1×`/`2×` + autokalibrace, délka NR gNB (`22–32` bitů), volitelné **šifrování SQLCipher & biometrický zámek** a **20stránkový ilustrovaný technický manuál PDF**: [`docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf) (dostupný i v aplikaci pod `Info ⓘ`).
+### ⚙️ Nastavení & 23stránkový PDF manuál
+* Čeština / Angličtina / Systém, Vysoký kontrast, Velikost písma (`100/125/150 %`), Nezhasínat displej, Demo režim, předvolby vzorkování (`Chůze`, `Jízda`, `Statický`) + posuvníky (`1–60 s`, `5–200 m`), IMU filtr klidu, TA `1×`/`2×` + autokalibrace, délka NR gNB (`22–32` bitů), volitelné **šifrování SQLCipher & biometrický zámek** a **23stránkový ilustrovaný technický manuál PDF** (s obsahem, věcným rejstříkem A–Z a detailním blokovým výkladem detektorů): [`docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf) (dostupný i v aplikaci pod `Info ⓘ`).
 
 ---
 
