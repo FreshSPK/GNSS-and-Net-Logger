@@ -11,7 +11,7 @@
 [![Release](https://img.shields.io/badge/Release-v1.10-10B981.svg?style=flat-square)](RELEASE_v1.10.md)
 [![VUT FEKT](https://img.shields.io/badge/VUT-FEKT%20Brno-E4002B.svg?style=flat-square)](https://www.fekt.vut.cz/)
 
-[🌐 English](#-english-documentation) · [🇨🇿 Česky](#-česká-dokumentace) · [🎨 Legends](#-legends--legenda) · [🔐 Permissions](#-permissions--privacy--oprávnění--soukromí) · [📦 Releases](#-releases--vydání)
+[🌐 English](#-english-documentation) · [🇨🇿 Česky](#-česká-dokumentace) · [📖 PDF Manual (EN)](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf) · [🇨🇿 Manuál (CS)](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf) · [🎨 Legends](#-legends--legenda) · [🔐 Permissions](#-permissions--privacy--oprávnění--soukromí) · [📦 Releases](#-releases--vydání)
 
 **Author:** Ing. Jan Kufa, Ph.D. — Department of Radio Electronics (UREL), FEKT, Brno University of Technology (VUT Brno)  
 [VUT Profile](https://www.vut.cz/lide/jan-kufa-125512) · [Latest Release (v1.10)](RELEASE_v1.10.md) · [`kufa@vut.cz`](mailto:kufa@vut.cz) / [`kufa@vutbr.cz`](mailto:kufa@vutbr.cz)
@@ -86,8 +86,8 @@ Touch-scrubbing waveforms (live, replay-synced, **SIM 1 vs. SIM 2**, and **Sessi
 * **Analytics & Replay:** Search/rename/delete (5 s Undo), waypoint filter chips, RAT shares, 10-bin RSRP/SINR histograms, handover coordinates, battery `%/h`, **Security Re-Evaluation**, **Synced Replay**, and numbered point inspector (`#1`…) with jump-to-Map.
 * **Backups & Streaming Exports:** Full **ZIP Backup/Restore** (optional **AES-256** encryption) + **CSV Import**, 1,000-row paged CSV (formula-injection safe) & multi-session **Summary CSV**, 3D KML, GPX 1.1, GeoJSON (tracks, 50 m grid, incidents), Raw `.txt`, and RINEX 3.03 `.obs`.
 
-### ⚙️ Settings & PDF Manual
-* Czech / English / System language, High Contrast, Font Scale (`100/125/150%`), Keep Screen On, Demo Mode, Sampling presets (`Walking`, `Driving`, `Static`) & sliders (`1–60 s`, `5–200 m`), IMU Stationary Filter, `1×`/`2×` TA + Auto-TA calibration, per-PLMN NR gNB bit length (`22–32`), optional **SQLCipher DB encryption & Biometric lock**, and downloadable **v1.10 Illustrated PDF Manual** (`Info ⓘ` → `GNSS_Net_Logger_v1.10_Manual_*.pdf`).
+### ⚙️ Settings & 20-Page PDF Manual
+* Czech / English / System language, High Contrast, Font Scale (`100/125/150%`), Keep Screen On, Demo Mode, Sampling presets (`Walking`, `Driving`, `Static`) & sliders (`1–60 s`, `5–200 m`), IMU Stationary Filter, `1×`/`2×` TA + Auto-TA calibration, per-PLMN NR gNB bit length (`22–32`), optional **SQLCipher DB encryption & Biometric lock**, and **20-page illustrated Technical & User Manual**: [`docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf) (also built-in via `Info ⓘ`).
 
 ---
 
@@ -154,8 +154,8 @@ Dotykové křivky (živé, synchronní s Replayem, **SIM 1 vs. SIM 2** i **Relac
 * **Analytika & Replay:** Vyhledávání, přejmenování, mazání (5s Undo), filtr waypointů, podíly RAT, histogramy RSRP/SINR, handovery, výdrž `%/h`, **zpětné přehodnocení rizika**, **Synchronní Replay** a bodový inspektor (`#1`…) se skokem na Mapu.
 * **Zálohy & Exporty:** Plná **záloha/obnova ZIP** (volitelně **AES-256**) + **import CSV**, stránkovaný CSV (s ochranou proti injection), souhrnný **Summary CSV**, 3D KML, GPX 1.1, GeoJSON (trasy, 50m mřížka, incidenty), Raw `.txt` a RINEX 3.03 `.obs`.
 
-### ⚙️ Nastavení & PDF manuál
-* Čeština / Angličtina / Systém, Vysoký kontrast, Velikost písma (`100/125/150 %`), Nezhasínat displej, Demo režim, předvolby vzorkování (`Chůze`, `Jízda`, `Statický`) + posuvníky (`1–60 s`, `5–200 m`), IMU filtr klidu, TA `1×`/`2×` + autokalibrace, délka NR gNB (`22–32` bitů), volitelné **šifrování SQLCipher & biometrický zámek** a ilustrovaný **PDF manuál v1.10** (`Info ⓘ` → `GNSS_Net_Logger_v1.10_Manual_*.pdf`).
+### ⚙️ Nastavení & 20stránkový PDF manuál
+* Čeština / Angličtina / Systém, Vysoký kontrast, Velikost písma (`100/125/150 %`), Nezhasínat displej, Demo režim, předvolby vzorkování (`Chůze`, `Jízda`, `Statický`) + posuvníky (`1–60 s`, `5–200 m`), IMU filtr klidu, TA `1×`/`2×` + autokalibrace, délka NR gNB (`22–32` bitů), volitelné **šifrování SQLCipher & biometrický zámek** a **20stránkový ilustrovaný technický manuál PDF**: [`docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf) (dostupný i v aplikaci pod `Info ⓘ`).
 
 ---
 

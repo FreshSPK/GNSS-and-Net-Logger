@@ -4,7 +4,8 @@
 **Release Title:** `GNSS & Net Logger v1.10 – Forensic Cell Map, Environment Profiles, 50m Coverage Heatmap, Synced Replay, RINEX 3.03, Offline Maps & Encrypted Vault`  
 **Author:** Ing. Jan Kufa, Ph.D. — Department of Radio Electronics (UREL), FEKT, Brno University of Technology (VUT Brno)  
 **Repository:** [https://github.com/FreshSPK/GNSS-and-Net-Logger](https://github.com/FreshSPK/GNSS-and-Net-Logger)  
-**Package:** [`APK/GNSS_Net_Logger_v1.10.apk.zip`](APK/GNSS_Net_Logger_v1.10.apk.zip)
+**Package:** [`APK/GNSS_Net_Logger_v1.10.apk.zip`](APK/GNSS_Net_Logger_v1.10.apk.zip)  
+**Manuals (20 Pages):** [English PDF (`_EN.pdf`)](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf) · [Český PDF (`_CS.pdf`)](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf)
 
 ---
 
@@ -32,7 +33,7 @@
 * **Offline OSM Maps (`F14`):** Bounded regional OSM tile downloader (`OfflineMapManager`) with size limits, cache purge, and *Offline Map Only* mode.
 * **Full ZIP Backup/Restore & CSV Import (`F15`):** Exports Room DB + preferences to an optional **AES-256 encrypted ZIP**, restores from ZIP, and imports CSV tracks into *History*.
 * **Quick Settings Tile & Home Widget (`F16`):** System tile (`QuickLogTileService`) and launcher widget (`TelemetryWidgetProvider`) with live logging status, SIM 1 RSRP, and Risk Index.
-* **SQLCipher & Biometric Lock (`F18`):** Optional Android Keystore-backed **SQLCipher** database encryption and startup `BiometricPrompt` gate, backed by **Room v9 (`MIGRATION_8_9`)** and **`GNSS_Net_Logger_v1.10_Manual_*.pdf`**.
+* **SQLCipher & Biometric Lock (`F18`):** Optional Android Keystore-backed **SQLCipher** database encryption and startup `BiometricPrompt` gate, backed by **Room v9 (`MIGRATION_8_9`)** and the **20-page User & Technical Manual** ([`docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf)).
 
 ---
 
@@ -58,7 +59,7 @@
 * **Offline mapy OSM (`F14`):** Správce stažení regionů (`OfflineMapManager`) s limitem dlaždic, promazáním cache a režimem *Pouze offline mapa*.
 * **Záloha/obnova ZIP & import CSV (`F15`):** Export DB a nastavení do volitelně **AES-256 šifrovaného ZIPu**, obnova ze zálohy a import CSV stop do *Historie*.
 * **Dlaždice Rychlého nastavení & Widget (`F16`):** Systémová dlaždice (`QuickLogTileService`) a widget na plochu (`TelemetryWidgetProvider`) se stavem záznamu, RSRP a Risk Indexem.
-* **SQLCipher & Biometrický zámek (`F18`):** Volitelné šifrování lokální DB pomocí **SQLCipher** (Android Keystore) a biometrický zámek při startu, postaveno na **Room v9 (`MIGRATION_8_9`)** s aktualizovaným manuálem **`GNSS_Net_Logger_v1.10_Manual_*.pdf`**.
+* **SQLCipher & Biometrický zámek (`F18`):** Volitelné šifrování lokální DB pomocí **SQLCipher** (Android Keystore) a biometrický zámek při startu, postaveno na **Room v9 (`MIGRATION_8_9`)** s novým **20stránkovým technickým manuálem** ([`docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf)).
 
 ---
 

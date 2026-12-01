@@ -449,4 +449,42 @@ class V110FeaturesTest {
         assertNotNull(activity)
         controller.pause().stop().destroy()
     }
+
+    // Verify 20-page User & Technical Manual rendering (CS & EN) across all pages onto real Canvas
+    @Test
+    fun testUserManualPdfGenerator20Pages() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals("GNSS_Net_Logger_v1.10_Manual_CS.pdf", com.example.export.UserManualPdfGenerator.manualFilename(true))
+        assertEquals("GNSS_Net_Logger_v1.10_Manual_EN.pdf", com.example.export.UserManualPdfGenerator.manualFilename(false))
+        assertEquals(20, com.example.export.UserManualPdfGenerator.TOTAL_PAGES)
+
+        for (isCs in listOf(true, false)) {
+            val renderedPages = mutableListOf<Int>()
+            com.example.export.UserManualPdfGenerator.renderPagesToSink(
+                ctx,
+                isCs,
+                object : com.example.export.UserManualPdfGenerator.ManualPageSink {
+                    override fun drawPage(
+                        pageNumber: Int,
+                        width: Int,
+                        height: Int,
+                        block: (android.graphics.Canvas) -> Unit
+                    ) {
+                        assertEquals(595, width)
+                        assertEquals(842, height)
+                        val bmp = android.graphics.Bitmap.createBitmap(
+                            width,
+                            height,
+                            android.graphics.Bitmap.Config.ARGB_8888
+                        )
+                        val canvas = android.graphics.Canvas(bmp)
+                        block(canvas)
+                        renderedPages.add(pageNumber)
+                        bmp.recycle()
+                    }
+                }
+            )
+            assertEquals((1..20).toList(), renderedPages)
+        }
+    }
 }

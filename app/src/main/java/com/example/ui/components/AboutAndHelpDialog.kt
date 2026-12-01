@@ -195,9 +195,9 @@ fun AboutAndHelpDialog(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isCs) {
-                                "Ilustrovaná 6stránková příručka s grafy a schématy: vysvětluje modely GNSS (L1/L5, SkyPlot, DOP), 5G NSA/SA, fyziku TA vs. RSRP a BTS, kontrolu 3 časů UTC i detekci spoofingu a rušení."
+                                "Ilustrovaná 20stránková příručka se schématy a rovnicemi: detailní popis všech 7 záložek, BTS databáze ČR (MOCN, RÚIAN, ΔTA), fyziky všech 31 bezpečnostních testů, 3 časů UTC, FSPL, exportů i Demo scénářů."
                             } else {
-                                "Illustrated 6-page handbook with technical diagrams explaining GNSS models (L1/L5, SkyPlot, DOP), 5G NSA/SA, TA vs. RSRP & BTS physics, 3-clock UTC auditing, and anti-spoofing detectors."
+                                "Illustrated 20-page handbook with diagrams and formulas: full guide to all 7 tabs, Czech BTS registry (MOCN, RÚIAN, ΔTA), physics of all 31 forensic checks, 3-clock UTC auditing, FSPL, exports, and Demo scenarios."
                             },
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextPrimaryDark
