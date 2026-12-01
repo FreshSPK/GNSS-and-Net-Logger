@@ -26,11 +26,12 @@ import com.example.export.ManualPdfStyle.PURPLE_BG
 import com.example.export.ManualPdfStyle.SLATE
 import com.example.export.ManualPdfStyle.TEAL
 import com.example.export.ManualPdfStyle.VUT_RED
+import com.example.export.ManualPdfStyle.LatexEq
 import com.example.export.ManualPdfStyle.drawArchitectureDiagram
 import com.example.export.ManualPdfStyle.drawBtsTaGeometryDiagram
 import com.example.export.ManualPdfStyle.drawCalloutCard
-import com.example.export.ManualPdfStyle.drawFormulaBox
 import com.example.export.ManualPdfStyle.drawKeyValueRowBox
+import com.example.export.ManualPdfStyle.drawLatexFormulaBox
 import com.example.export.ManualPdfStyle.drawPageFooter
 import com.example.export.ManualPdfStyle.drawParagraph
 import com.example.export.ManualPdfStyle.drawRunningHeader
@@ -347,12 +348,29 @@ internal object UserManualPdfPages1To10 {
 
         y = drawSectionHeading(c, y, if (isCs) "Matematický rozklad Cell ID (ECI/NCI), kmitočtů (EARFCN) a CA" else "Bitwise Cell ID (ECI/NCI), Frequency (EARFCN) & CA Math", AMBER)
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Bitový rozklad 28bitového LTE ECI & 36bitového 5G NR NCI" else "28-bit LTE ECI & 36-bit 5G NR NCI Bitwise Decomposition",
-            "LTE ECI (28 bit):  eNodeB_ID = ECI >> 8    |   Sector_CID = ECI & 0xFF\n" +
-            "5G NR NCI (36 bit): gNodeB_ID = NCI >> (36 - L_gNB)   [výchozí/default L_gNB = 22..32 bit dle/per PLMN]\n" +
-            "LTE DL Freq (MHz): f_DL = F_DL_low + 0.1 * (EARFCN - N_Offs_DL)   [e.g. B3: 1805 + 0.1*(EARFCN-1200)]"
+            if (isCs) "Bitový rozklad 28bitového LTE ECI, 36bitového 5G NR NCI & výpočet EARFCN"
+            else "Bitwise 28-bit LTE ECI, 36-bit 5G NR NCI & 3GPP EARFCN Frequency Equations",
+            listOf(
+                LatexEq(
+                    "\\mathrm{eNB}_{\\mathrm{ID}} = \\mathrm{ECI} \\gg 8, \\qquad \\mathrm{Sector}_{\\mathrm{ID}} = \\mathrm{ECI} \\mathbin{\\&} \\mathrm{FF}_{16}",
+                    "1",
+                    if (isCs) "28bitové LTE ECI" else "28-bit LTE ECI"
+                ),
+                LatexEq(
+                    "\\mathrm{gNB}_{\\mathrm{ID}} = \\mathrm{NCI} \\gg \\left(36 - L_{\\mathrm{gNB}}\\right), \\qquad L_{\\mathrm{gNB}} \\in [22,\\, 32]\\;\\mathrm{bit}",
+                    "2",
+                    if (isCs) "36bitové 5G NR NCI dle PLMN" else "36-bit 5G NR NCI per PLMN"
+                ),
+                LatexEq(
+                    "f_{\\mathrm{DL}} = F_{\\mathrm{DL,low}} + 0.1\\left(N_{\\mathrm{DL}} - N_{\\mathrm{Offs,DL}}\\right) \\;\\; [\\mathrm{MHz}]",
+                    "3",
+                    if (isCs) "např. B3: 1805 + 0,1·(N_DL − 1200)" else "e.g. B3: 1805 + 0.1·(N_DL − 1200)"
+                )
+            ),
+            AMBER,
+            eqFontSize = 9.2f
         ) + 7f
 
         y = drawKeyValueRowBox(
@@ -422,12 +440,33 @@ internal object UserManualPdfPages1To10 {
 
         y = drawBtsTaGeometryDiagram(c, y, isCs) + 7f
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Haversine, Timing Advance, MOCN sdílení & F13 Autokalibrace TA" else "Haversine Distance, Timing Advance, MOCN Sharing & F13 Auto-TA Calibration",
-            "d_BTS = 2·R·atan2(√a, √(1−a)), R = 6,371,000 m   |   d_TA = TA × 78.12 m (1×) / 156.24 m (2×)\n" +
-            "MOCN: 23001 (T-Mobile) ↔ 23002 (O2/CETIN) fallback + eNodeB co-located sibling bands\n" +
-            "F13 Auto-TA: ratio = d_BTS / (TA·78.12); if N ≥ 20, distinctCells ≥ 3 & median ∈ [1.7, 2.3] → 2×"
+            if (isCs) "Geodetická vzdálenost (Haversine), Timing Advance & F13 Autokalibrace TA"
+            else "Haversine Geodesic Range, Timing Advance & F13 Auto-TA Calibration",
+            listOf(
+                LatexEq(
+                    "a = \\sin^{2}\\!\\left(\\frac{\\Delta\\varphi}{2}\\right) + \\cos\\varphi_1\\cos\\varphi_2\\sin^{2}\\!\\left(\\frac{\\Delta\\lambda}{2}\\right), \\qquad d_{\\mathrm{BTS}} = 2\\,R_{\\oplus}\\,\\arctan2\\!\\left(\\sqrt{a},\\,\\sqrt{1-a}\\right)",
+                    "4",
+                    if (isCs) "R⊕ = 6 371 000 m" else "R⊕ = 6,371,000 m"
+                ),
+                LatexEq(
+                    "d_{\\mathrm{TA}} = \\mathrm{TA}\\cdot\\Delta d_{\\mathrm{step}}, \\qquad \\Delta d_{\\mathrm{step}} \\in \\{78.12\\;\\mathrm{m}\\;(1\\times),\\; 156.24\\;\\mathrm{m}\\;(2\\times)\\}",
+                    "5"
+                ),
+                LatexEq(
+                    "r_{\\mathrm{TA}} = \\frac{d_{\\mathrm{BTS}}}{\\mathrm{TA}\\cdot 78.12} \\;\\Rightarrow\\; \\mathrm{Mode} = 2\\times \\quad \\mathrm{if}\\; \\mathrm{median}(r_{\\mathrm{TA}}) \\in [1.7,\\, 2.3]",
+                    "6",
+                    if (isCs) "F13: N ≥ 20, ≥ 3 buňky" else "F13: N ≥ 20, ≥ 3 cells"
+                )
+            ),
+            AMBER,
+            eqFontSize = 9.0f,
+            footerLegend = if (isCs) {
+                "MOCN sdílení: 23001 (T-Mobile) ↔ 23002 (O2/CETIN) záloha + související sektory téhož eNodeB."
+            } else {
+                "MOCN sharing: 23001 (T-Mobile) ↔ 23002 (O2/CETIN) fallback + co-located eNodeB sibling bands."
+            }
         ) + 6f
 
         y = drawParagraph(c, y,
@@ -484,12 +523,27 @@ internal object UserManualPdfPages1To10 {
             EMERALD
         ) + 7f
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Matematický model DOP (4×4 kovarianční matice) a Geoid N (MSL vs. WGS84)" else "Geometric DOP Estimation (4×4 Design Matrix) & Geoid Separation N",
-            "G_i = [ cos(El)·sin(Az),  cos(El)·cos(Az),  sin(El),  1 ]   (jednotkový vektor / LOS unit vector)\n" +
-            "Q = (G^T · G)^(-1)   ⇒   HDOP = √(Q_xx + Q_yy),  VDOP = √(Q_zz),  PDOP = √(HDOP² + VDOP²)\n" +
-            "H_MSL (nadmořská výška z NMEA \$GNGGA) = h_WGS84 − N (undulace geoidu, v ČR N ≈ +43 až +47 m)"
+            if (isCs) "Matematický model DOP (4×4 kovarianční matice) & undulace geoidu N"
+            else "Geometric DOP Estimation (4×4 Covariance Matrix) & Geoid Undulation N",
+            listOf(
+                LatexEq(
+                    "\\mathbf{G}_i = \\begin{bmatrix} \\cos(\\mathrm{El}_i)\\sin(\\mathrm{Az}_i) & \\cos(\\mathrm{El}_i)\\cos(\\mathrm{Az}_i) & \\sin(\\mathrm{El}_i) & 1 \\end{bmatrix}, \\qquad \\mathbf{Q} = \\left(\\mathbf{G}^{\\mathsf{T}}\\mathbf{G}\\right)^{-1}",
+                    "7"
+                ),
+                LatexEq(
+                    "\\mathrm{HDOP} = \\sqrt{Q_{xx} + Q_{yy}}, \\qquad \\mathrm{VDOP} = \\sqrt{Q_{zz}}, \\qquad \\mathrm{PDOP} = \\sqrt{\\mathrm{HDOP}^{2} + \\mathrm{VDOP}^{2}}",
+                    "8"
+                ),
+                LatexEq(
+                    "H_{\\mathrm{MSL}} = h_{\\mathrm{WGS84}} - N_{\\mathrm{geoid}} \\qquad \\left(N_{\\mathrm{geoid}} \\approx +43\\ldots +47\\;\\mathrm{m}\\right)",
+                    "9",
+                    if (isCs) "Z NMEA \$GNGGA (ČR)" else "From NMEA \$GNGGA (CZ)"
+                )
+            ),
+            CYAN,
+            eqFontSize = 9.0f
         ) + 6f
 
         y = drawParagraph(c, y,
@@ -516,13 +570,38 @@ internal object UserManualPdfPages1To10 {
         var y = BODY_TOP_Y
         y = drawSectionHeading(c, y, if (isCs) "Surová měření (GnssMeasurements) & detekce rušení přes AGC" else "Raw HAL Measurements, Doppler, ADR Phase & AGC Jamming Monitor", AMBER)
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Doppler, hardware UTC hodin GnssClock a skóre rušení AGC" else "Doppler Shift, GnssClock Hardware UTC & Adaptive AGC Baseline",
-            "Doppler f_D (Hz) = − (pseudorangeRate_m/s · f_carrier) / c      [c = 299,792,458 m/s]\n" +
-            "UTC_hw (ms) = (timeNanos − fullBiasNanos − biasNanos) / 10^6 + 315964800000 − leapSec·1000\n" +
-            "EMA AGC Baseline: B_t = 0.99·B_{t−1} + 0.01·AGC_t  (jen při/only if C/N0 ≥ 35 dB-Hz & SVs ≥ 8)\n" +
-            "AGC_Score (%) = clamp((B_t − AGC_t) · 5, 0..100)   [Alarm > 65 % po zahřátí/warm-up ≥ 60 vzorků]"
+            if (isCs) "Dopplerův posuv, hardwarové hodiny UTC (GnssClock) & adaptivní skóre rušení AGC"
+            else "Carrier Doppler Shift, GnssClock Hardware UTC & Adaptive AGC Jamming Score",
+            listOf(
+                LatexEq(
+                    "f_{\\mathrm{D}} = -\\frac{\\dot{\\rho} \\cdot f_0}{c} \\;\\; [\\mathrm{Hz}], \\qquad c = 299\\,792\\,458\\;\\mathrm{m/s}",
+                    "10",
+                    if (isCs) "Dopplerův kmitočtový posuv" else "Relativistic carrier Doppler"
+                ),
+                LatexEq(
+                    "T_{\\mathrm{UTC,hw}} = \\frac{t_{\\mathrm{ns}} - b_{\\mathrm{full}} - b_{\\mathrm{sub}}}{10^{6}} + 315\\,964\\,800\\,000 - 1000\\,N_{\\mathrm{leap}} \\;\\; [\\mathrm{ms}]",
+                    "11"
+                ),
+                LatexEq(
+                    "B_t = 0.99\\,B_{t-1} + 0.01\\,\\mathrm{AGC}_t \\qquad \\left(C/N_0 \\ge 35\\;\\mathrm{dB\\text{-}Hz} \\;\\land\\; N_{\\mathrm{SV}} \\ge 8\\right)",
+                    "12",
+                    if (isCs) "Klidová EMA základna" else "Clean-sky EMA baseline"
+                ),
+                LatexEq(
+                    "S_{\\mathrm{AGC}} = \\mathrm{clamp}\\!\\left(5\\,(B_t - \\mathrm{AGC}_t),\\, 0,\\, 100\\right) \\;\\; [\\%]",
+                    "13",
+                    if (isCs) "Alarm > 65 % po n ≥ 60 vz." else "Alarm > 65% after n ≥ 60"
+                )
+            ),
+            AMBER,
+            eqFontSize = 9.2f,
+            footerLegend = if (isCs) {
+                "Kde ρ̇ = pseudorangeRate (m/s), f₀ = nosný kmitočet (Hz), t_ns = timeNanos, b_full = fullBiasNanos, b_sub = biasNanos, N_leap = přestupné sekundy."
+            } else {
+                "Where ρ̇ = pseudorangeRate (m/s), f₀ = carrier frequency (Hz), t_ns = timeNanos, b_full = fullBiasNanos, b_sub = biasNanos, N_leap = leapSeconds."
+            }
         ) + 7f
 
         y = drawKeyValueRowBox(
@@ -729,14 +808,28 @@ internal object UserManualPdfPages1To10 {
         var y = BODY_TOP_Y
         y = drawSectionHeading(c, y, if (isCs) "Výpočet Threat Risk Indexu a interpretace stupňů závažnosti" else "Threat Risk Index Mathematical Model & Severity Tiers", CRIMSON)
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Agregace rizika ze 31 forenzních kontrol (vylučuje NOT_EVALUATED a vypnuté testy)" else "31-Check Risk Aggregation Equations (NOT_EVALUATED & Disabled Checks Contribute 0)",
-            "gnssRisk = min(100, Σ scoreImpact(GNSS_SPOOFING ∪ GNSS_JAMMING))\n" +
-            "rfRisk   = min(100, Σ scoreImpact(CELLULAR_SPOOFING ∪ CELLULAR_JAMMING))\n" +
-            "timeRisk = min(100, Σ scoreImpact(TIME_ANOMALY))\n" +
-            "OverallRisk (0..100%) = clamp(max(maxSingleImpact, 0.4·gnssRisk + 0.4·rfRisk + 0.25·timeRisk), 0, 100)\n" +
-            "CRITICAL: libovolná/any CRITICAL nebo/or OverallRisk ≥ 65  |  WARNING: WARNING nebo/or OverallRisk ≥ 25"
+            if (isCs) "Agregace celkového indexu rizika ze 31 forenzních kontrol"
+            else "31-Check Threat Risk Aggregation Model (NOT_EVALUATED & Disabled Contribute 0)",
+            listOf(
+                LatexEq(
+                    "R_{\\mathrm{GNSS}} = \\min\\!\\left(100,\\; \\sum_{k \\in \\mathcal{G}} w_k\\right), \\quad R_{\\mathrm{RF}} = \\min\\!\\left(100,\\; \\sum_{k \\in \\mathcal{C}} w_k\\right), \\quad R_{\\mathrm{Time}} = \\min\\!\\left(100,\\; \\sum_{k \\in \\mathcal{T}} w_k\\right)",
+                    "14"
+                ),
+                LatexEq(
+                    "R_{\\mathrm{Total}} = \\mathrm{clamp}\\!\\left(\\max\\!\\left(w_{\\max},\\; 0.4\\,R_{\\mathrm{GNSS}} + 0.4\\,R_{\\mathrm{RF}} + 0.25\\,R_{\\mathrm{Time}}\\right),\\, 0,\\, 100\\right) \\;\\; [\\%]",
+                    "15",
+                    if (isCs) "CRIT ≥ 65 % | WARN ≥ 25 %" else "CRIT ≥ 65% | WARN ≥ 25%"
+                )
+            ),
+            CRIMSON,
+            eqFontSize = 9.0f,
+            footerLegend = if (isCs) {
+                "Kde w_k je scoreImpact(k) aktivních kontrol v kategoriích GNSS (G), Mobilní RF (C) a Čas (T); w_max je nejvyšší dílčí dopad."
+            } else {
+                "Where w_k is scoreImpact(k) for active checks across GNSS (G), Cellular RF (C), and Time (T); w_max is peak single impact."
+            }
         ) + 7f
 
         y = drawSectionHeading(c, y, if (isCs) "Profily prostředí (F4) — Adaptivní prahy proti falešným poplachům" else "Adaptive Environment Profiles (F4) — Anti-False-Positive Multipliers", CYAN)

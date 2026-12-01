@@ -17,10 +17,11 @@ import com.example.export.ManualPdfStyle.PURPLE
 import com.example.export.ManualPdfStyle.SLATE
 import com.example.export.ManualPdfStyle.TEAL
 import com.example.export.ManualPdfStyle.VUT_RED
+import com.example.export.ManualPdfStyle.LatexEq
 import com.example.export.ManualPdfStyle.drawCalloutCard
 import com.example.export.ManualPdfStyle.drawClockVerificationDiagram
-import com.example.export.ManualPdfStyle.drawFormulaBox
 import com.example.export.ManualPdfStyle.drawKeyValueRowBox
+import com.example.export.ManualPdfStyle.drawLatexFormulaBox
 import com.example.export.ManualPdfStyle.drawPageFooter
 import com.example.export.ManualPdfStyle.drawParagraph
 import com.example.export.ManualPdfStyle.drawRunningHeader
@@ -87,8 +88,28 @@ internal object UserManualPdfPages11To20 {
                 "Inertial Fusion: ImuStationaryTracker confirms rest over 4s (0 steps, accelDev < 0.75 m/s², |ω| < 0.25 rad/s, ΔB < 4 µT, ΔAz < 15°). Conflict > 20 km/h after ≥ 10s rest, ≥ 2 teleport jumps (> 65 m/s in 120s → CRIT 65), or > 40 m GNSS vs. baro Δh alerts."
         )
         for ((k, v) in items) {
-            y = drawKeyValueRowBox(c, y, k, v, LIGHT_BG, CRIMSON, 8.2f, 7.5f) + 4.5f
+            y = drawKeyValueRowBox(c, y, k, v, LIGHT_BG, CRIMSON, 8.2f, 7.45f) + 4.2f
         }
+
+        y = drawLatexFormulaBox(
+            c, y + 2f,
+            if (isCs) "Kvantitativní kritéria disperze C/N0, Dopplera & barometrické výšky"
+            else "Quantitative C/N0 Dispersion, Doppler Spread & Barometric Altitude Criteria",
+            listOf(
+                LatexEq(
+                    "\\sigma_{C/N_0} = \\sqrt{\\frac{1}{N}\\sum_{i=1}^{N}\\left(C/N_{0,i} - \\overline{C/N_0}\\right)^{2}} < 2.3\\;\\mathrm{dB\\text{-}Hz}, \\qquad \\sigma_{\\dot{\\rho}} < 45\\;\\mathrm{m/s}",
+                    "16",
+                    if (isCs) "SDR spoofer (ΔEl ≥ 30°)" else "SDR spoofer (ΔEl ≥ 30°)"
+                ),
+                LatexEq(
+                    "h_{\\mathrm{baro}} = 44\\,330\\left[1 - \\left(\\frac{p}{p_0}\\right)^{0.1903}\\right] \\;\\; [\\mathrm{m}], \\qquad \\left|\\Delta h_{\\mathrm{GNSS}} - \\Delta h_{\\mathrm{baro}}\\right| > 40\\;\\mathrm{m}",
+                    "17",
+                    if (isCs) "Barometrická fúze (5 s)" else "Baro altitude gate (5s)"
+                )
+            ),
+            CRIMSON,
+            eqFontSize = 9.0f
+        )
 
         drawPageFooter(c, 11, totalPages, isCs)
         }
@@ -105,11 +126,24 @@ internal object UserManualPdfPages11To20 {
         var y = BODY_TOP_Y
         y = drawSectionHeading(c, y, if (isCs) "Detektory surové fáze, NMEA párování, IMU směru a BT reference" else "Carrier Phase, Paired NMEA, Inertial Heading & External GNSS (#7–#13)", PURPLE)
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Projekce gyroskopu na vektor gravitace & NMEA Haversine brána" else "Gravity-Projected Gyro Yaw Integration & Paired NMEA Consistency Gate",
-            "ω_vert = − (g · ω) / ||g||   ⇒   ΔYaw_4s = Σ ω_vert·Δt   [Porovnání s ΔCourse_GNSS při v > 14 km/h, hAcc ≤ 15 m]\n" +
-            "Práh NMEA (epochy ≥ 3, párování UTC ±150 ms): T_NMEA = max(35 m, 3.0 · hAcc) · profThresh.nmeaMult"
+            if (isCs) "Projekce gyroskopu na vektor gravitace & Haversine brána NMEA"
+            else "Gravity-Projected Gyroscope Integration & Paired NMEA Consistency Gate",
+            listOf(
+                LatexEq(
+                    "\\omega_{\\mathrm{vert}} = -\\frac{\\mathbf{g} \\cdot \\boldsymbol{\\omega}}{\\left\\|\\mathbf{g}\\right\\|}, \\qquad \\Delta\\psi_{4\\mathrm{s}} = \\sum_{k} \\omega_{\\mathrm{vert},k}\\,\\Delta t_k",
+                    "18",
+                    if (isCs) "Srovnání s ΔCourse (v > 14 km/h)" else "Vs. GNSS course (v > 14 km/h)"
+                ),
+                LatexEq(
+                    "\\Theta_{\\mathrm{NMEA}} = \\max\\!\\left(35\\;\\mathrm{m},\\; 3.0\\,\\sigma_{\\mathrm{hor}}\\right) \\cdot m_{\\mathrm{NMEA}}",
+                    "19",
+                    if (isCs) "Párování UTC ±150 ms, ≥ 3 epochy" else "UTC ±150 ms pairing, ≥ 3 epochs"
+                )
+            ),
+            PURPLE,
+            eqFontSize = 9.2f
         ) + 7f
 
         val advItems = if (isCs) listOf(
@@ -170,13 +204,29 @@ internal object UserManualPdfPages11To20 {
 
         y = drawClockVerificationDiagram(c, y, isCs) + 7f
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "RFC 4330 SNTP klient (UDP:123), korekce latence & prahy 3 hodin" else "RFC 4330 SNTP Client (UDP:123), Monotonic Drift Correction & Thresholds",
-            "Offset_NTP = ((T2 − T1) + (T3 − T4)) / 2,   RTT = (T4 − T1) − (T3 − T2)   [Stratum, min-RTT median z/of pool]\n" +
-            "Stáří fixu ≤ 3 000 ms: T_GNSS_sync = T_GNSS_raw + (nowElapsed − fixElapsedMs)  [eliminuje zpoždění smyčky]\n" +
-            "CRITICAL: |GNSS−NTP| > 5.0 s  OR  |GNSS−OS| > 6.0 s  OR  (|OS−NTP| > 8.0 s & AutoTime=ON)   [Impact = 70]\n" +
-            "WARNING:  |GNSS−NTP| > 2.0 s  OR  |GNSS−OS| > 2.5 s  OR  |OS−NTP| > 3.5 s                    [Impact = 20]"
+            if (isCs) "RFC 4330 SNTP klient (UDP:123), korekce latence & prahy shody 3 hodin"
+            else "RFC 4330 SNTP Client (UDP:123), Monotonic Drift Compensation & Thresholds",
+            listOf(
+                LatexEq(
+                    "\\theta_{\\mathrm{NTP}} = \\frac{(T_2 - T_1) + (T_3 - T_4)}{2}, \\qquad \\delta_{\\mathrm{RTT}} = (T_4 - T_1) - (T_3 - T_2)",
+                    "20",
+                    if (isCs) "Medián nejnižších RTT ze SNTP" else "Lowest-RTT pool median"
+                ),
+                LatexEq(
+                    "T_{\\mathrm{GNSS,sync}} = T_{\\mathrm{GNSS,raw}} + \\left(t_{\\mathrm{mono,now}} - t_{\\mathrm{mono,fix}}\\right), \\qquad \\Delta T_{\\mathrm{crit}} > \\{5.0,\\, 6.0,\\, 8.0\\}\\;\\mathrm{s}",
+                    "21",
+                    if (isCs) "Stáří fixu ≤ 3 s • CRIT 70" else "Fix age ≤ 3 s • CRIT 70"
+                )
+            ),
+            AMBER,
+            eqFontSize = 9.1f,
+            footerLegend = if (isCs) {
+                "Kritické prahy: |GNSS − NTP| > 5,0 s (CRIT 70), |GNSS − OS| > 6,0 s, |OS − NTP| > 8,0 s při AutoTime=ON; varování od 2,0 / 2,5 / 3,5 s (20)."
+            } else {
+                "Critical thresholds: |GNSS − NTP| > 5.0 s (Impact 70), |GNSS − OS| > 6.0 s, |OS − NTP| > 8.0 s (AutoTime=ON); warnings at 2.0 / 2.5 / 3.5 s (20)."
+            }
         ) + 7f
 
         y = drawTwoColumnCards(
@@ -233,13 +283,28 @@ internal object UserManualPdfPages11To20 {
 
         y = drawTaVsRsrpChart(c, y, isCs) + 7f
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Přesné rovnice šíření elektromagnetické vlny použité v SecurityAnalyzer.kt" else "Exact Electromagnetic Propagation Equations Implemented in SecurityAnalyzer.kt",
-            "1) LTE TA Krok: Δt = 16·T_s = 0.52083 µs  ⇒  d_TA = TA · (c · Δt / 2) = TA · 78.12 m  (nebo 156.24 m v režimu 2×)\n" +
-            "2) Empirický makro model ČR: RSRP_emp(d, f) = −72 − 34·log10(max(d, 50)/150) − 20·log10(clamp(f, 450..6000)/1800)\n" +
-            "3) Absolutní FSPL strop: d_min = max(50, (TA−1)·step);  FSPL(dB) = 32.45 + 20·log10(f_MHz) + 20·log10(d_min_km)\n" +
-            "   RSRP_max_dBm = 40 dBm (max. E.R.P.) − FSPL(dB)   [Překročení > +fsplMarginDb po ≥ 5 s → CRITICAL 65]"
+            if (isCs) "Přesné rovnice šíření elektromagnetické vlny použité v SecurityAnalyzer.kt"
+            else "Exact Electromagnetic Propagation Equations Implemented in SecurityAnalyzer.kt",
+            listOf(
+                LatexEq(
+                    "\\Delta t_{\\mathrm{TA}} = 16\\,T_{\\mathrm{s}} = 0.52083\\;\\mu\\mathrm{s} \\;\\Rightarrow\\; d_{\\mathrm{TA}} = \\mathrm{TA}\\cdot\\frac{c\\,\\Delta t_{\\mathrm{TA}}}{2} = \\mathrm{TA}\\cdot 78.12\\;\\mathrm{m}",
+                    "22",
+                    if (isCs) "156,24 m v režimu 2×" else "156.24 m in 2× mode"
+                ),
+                LatexEq(
+                    "\\mathrm{RSRP}_{\\mathrm{emp}}(d,f) = -72 - 34\\,\\log_{10}\\!\\left(\\frac{\\max(d,\\,50)}{150}\\right) - 20\\,\\log_{10}\\!\\left(\\frac{\\mathrm{clamp}(f,\\,450,\\,6000)}{1800}\\right)",
+                    "23"
+                ),
+                LatexEq(
+                    "\\mathrm{FSPL} = 32.45 + 20\\,\\log_{10}\\!\\left(f_{\\mathrm{MHz}}\\right) + 20\\,\\log_{10}\\!\\left(d_{\\min,\\mathrm{km}}\\right), \\qquad \\mathrm{RSRP}_{\\max} = 40\\;\\mathrm{dBm} - \\mathrm{FSPL}",
+                    "24",
+                    if (isCs) "Překročení ≥ 5 s → CRIT 65" else "Breach ≥ 5s → CRIT 65"
+                )
+            ),
+            CYAN,
+            eqFontSize = 9.0f
         ) + 7f
 
         val taItems = if (isCs) listOf(
@@ -281,12 +346,29 @@ internal object UserManualPdfPages11To20 {
         var y = BODY_TOP_Y
         y = drawSectionHeading(c, y, if (isCs) "Širokopásmové RF rušení, bodování IMSI Catcheru & síťová integrita" else "Wideband RF Jamming, Weighted IMSI Catcher Score & Network Stack", EMERALD)
 
-        y = drawFormulaBox(
+        y = drawLatexFormulaBox(
             c, y,
-            if (isCs) "Fyzika rozdílu RSSI − RSRP (podle N_RB) & 8bodové skóre IMSI Catcheru" else "Bandwidth-Aware RSSI − RSRP Noise Gap & Weighted IMSI Catcher Score",
-            "LTE oček. rozdíl: Δ_exp = 10·log10(12 · N_RB) dB   [N_RB ∈ {6, 15, 25, 50, 75, 100} ⇒ 18.6 až/to 30.8 dB]\n" +
-            "CRITICAL RF Jamming (70): (RSSI − RSRP) > Δ_exp + 9 dB  AND  SINR < 0 dB  (trvání/sustained ≥ 5 s)\n" +
-            "IMSI Score = +1(2G) +2(nezn.CI v husté DB) +1(0 sousedů & >−85dBm) +1(nezn.TAC) +1(2.SIM 4G/5G) +1(F1 nezn.) +2(F1 konflikt)"
+            if (isCs) "Fyzika rozdílu RSSI − RSRP (podle N_RB) & 9bodové skóre IMSI Catcheru"
+            else "Bandwidth-Aware RSSI − RSRP Noise Gap & Weighted IMSI Catcher Score",
+            listOf(
+                LatexEq(
+                    "\\Delta_{\\mathrm{exp}} = 10\\,\\log_{10}\\!\\left(12\\,N_{\\mathrm{RB}}\\right) \\;\\; [\\mathrm{dB}], \\qquad \\left(\\mathrm{RSSI} - \\mathrm{RSRP}\\right) > \\Delta_{\\mathrm{exp}} + 9\\;\\mathrm{dB} \\;\\land\\; \\mathrm{SINR} < 0\\;\\mathrm{dB}",
+                    "25",
+                    if (isCs) "N_RB ∈ {6..100} → 18,6–30,8 dB (≥ 5 s)" else "N_RB ∈ {6..100} → 18.6–30.8 dB (≥ 5s)"
+                ),
+                LatexEq(
+                    "S_{\\mathrm{IMSI}} = I_{\\mathrm{2G}} + 2\\,I_{\\mathrm{unseen}} + I_{\\mathrm{iso}} + I_{\\mathrm{TAC}} + I_{\\mathrm{DS}} + I_{\\mathrm{F1,new}} + 2\\,I_{\\mathrm{F1,conf}}",
+                    "26",
+                    if (isCs) "S ≥ 2 WARN | S ≥ 4 CRIT" else "S ≥ 2 WARN | S ≥ 4 CRIT"
+                )
+            ),
+            EMERALD,
+            eqFontSize = 9.0f,
+            footerLegend = if (isCs) {
+                "Indikátory I ∈ {0,1}: 2G downgrade (+1), neznámé CI v husté DB (+2), 0 sousedů při >−85 dBm (+1), nezn. TAC (+1), 2. SIM 4G/5G (+1), F1 nezn./konflikt (+1/+2)."
+            } else {
+                "Binary flags I ∈ {0,1}: 2G downgrade (+1), unseen CI in dense DB (+2), 0 neighbors at >−85 dBm (+1), unseen TAC (+1), 2nd SIM 4G/5G (+1), F1 new/conflict (+1/+2)."
+            }
         ) + 7f
 
         val rfItems = if (isCs) listOf(

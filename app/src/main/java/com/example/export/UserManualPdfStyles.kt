@@ -134,32 +134,97 @@ internal object ManualPdfStyle {
         return y + layout.height
     }
 
-    fun drawFormulaBox(
+    data class LatexEq(
+        val latex: String,
+        val number: String? = null,
+        val note: String? = null
+    )
+
+    fun drawLatexFormulaBox(
         c: Canvas,
         startY: Float,
         label: String,
-        formulaLines: String,
-        accentColor: Int = CYAN
+        equations: List<LatexEq>,
+        accentColor: Int = CYAN,
+        eqFontSize: Float = 9.4f,
+        footerLegend: String? = null
     ): Float {
-        val pad = 7f
-        val innerW = (CONTENT_WIDTH - pad * 2 - 4f).toInt().coerceAtLeast(10)
-        val lblTp = textPaint(8.1f, accentColor, bold = true)
-        val eqTp = textPaint(7.8f, DARK_NAVY, bold = false, mono = true)
+        val padX = 9f
+        val padY = 7f
+        val xLeft = MARGIN + padX + 4f
+        val xRight = PAGE_WIDTH - MARGIN - padX
+        val innerW = (xRight - xLeft).toInt().coerceAtLeast(10)
+        val lblTp = textPaint(8.2f, accentColor, bold = true)
         val lblLayout = StaticLayout.Builder.obtain(label, 0, label.length, lblTp, innerW)
             .setIncludePad(false).build()
-        val eqLayout = StaticLayout.Builder.obtain(formulaLines, 0, formulaLines.length, eqTp, innerW)
-            .setLineSpacing(1.5f, 1.12f).setIncludePad(false).build()
-        val boxH = pad * 2 + lblLayout.height + 2.5f + eqLayout.height
+
+        val legendTp = textPaint(7.1f, MUTED)
+        val legendLayout = footerLegend?.let {
+            StaticLayout.Builder.obtain(it, 0, it.length, legendTp, innerW)
+                .setLineSpacing(1.0f, 1.08f).setIncludePad(false).build()
+        }
+
+        val eqRowGap = 5.5f
+        val noteSize = (eqFontSize * 0.72f).coerceAtLeast(6.7f)
+        val rowHeights = equations.map { eq ->
+            val box = LatexMathRenderer.parse(eq.latex, eqFontSize)
+            val eqNumPaint = textPaint(eqFontSize * 0.84f, MUTED)
+            val tagW = eq.number?.let { eqNumPaint.measureText("($it)") + 8f } ?: 0f
+            val notePaint = textPaint(noteSize, MUTED)
+            val noteW = eq.note?.let { notePaint.measureText(it) + 12f } ?: 0f
+            val maxMathW = (xRight - xLeft - tagW).coerceAtLeast(60f)
+            val fitsInline = eq.note != null && (box.width + noteW <= maxMathW)
+            val availW = if (fitsInline) maxMathW - noteW else maxMathW
+            val scale = if (box.width > availW && box.width > 0f) (availW / box.width).coerceAtMost(1f) else 1f
+            val h = (box.ascent + box.descent) * scale +
+                if (eq.note != null && !fitsInline) (2.5f + noteSize * 1.15f) else 0f
+            h
+        }
+
+        val eqBlockH = rowHeights.sum() + (equations.size - 1).coerceAtLeast(0) * eqRowGap
+        val legendH = legendLayout?.let { it.height + 5f } ?: 0f
+        val boxH = padY * 2 + lblLayout.height + 5f + eqBlockH + legendH
+
         val rect = RectF(MARGIN, startY, PAGE_WIDTH - MARGIN, startY + boxH)
-        c.drawRoundRect(rect, 5f, 5f, fillPaint(LIGHT_BG))
-        c.drawRoundRect(rect, 5f, 5f, strokePaint(accentColor.withAlpha(110), 0.9f))
-        c.drawRect(MARGIN, startY + 2f, MARGIN + 3f, startY + boxH - 2f, fillPaint(accentColor))
+        c.drawRoundRect(rect, 5.5f, 5.5f, fillPaint(LIGHT_BG))
+        c.drawRoundRect(rect, 5.5f, 5.5f, strokePaint(accentColor.withAlpha(115), 0.9f))
+        c.drawRect(MARGIN, startY + 2f, MARGIN + 3.2f, startY + boxH - 2f, fillPaint(accentColor))
+
         c.save()
-        c.translate(MARGIN + pad + 3f, startY + pad)
+        c.translate(xLeft, startY + padY)
         lblLayout.draw(c)
-        c.translate(0f, lblLayout.height + 2.5f)
-        eqLayout.draw(c)
         c.restore()
+
+        var cy = startY + padY + lblLayout.height + 5f
+        equations.forEachIndexed { idx, eq ->
+            if (idx > 0) {
+                val sepY = cy - eqRowGap * 0.5f
+                c.drawLine(xLeft, sepY, xRight, sepY, strokePaint(CARD_BORDER.withAlpha(135), 0.45f))
+            }
+            cy = LatexMathRenderer.drawEquationRow(
+                c = c,
+                latex = eq.latex,
+                xLeft = xLeft,
+                xRightLimit = xRight,
+                topY = cy,
+                eqNum = eq.number,
+                note = eq.note,
+                fontSize = eqFontSize,
+                mathColor = DARK_NAVY,
+                mutedColor = MUTED,
+                centerHorizontally = false
+            )
+            if (idx < equations.lastIndex) cy += eqRowGap
+        }
+
+        if (legendLayout != null) {
+            cy += 4.5f
+            c.save()
+            c.translate(xLeft, cy)
+            legendLayout.draw(c)
+            c.restore()
+        }
+
         return startY + boxH
     }
 
@@ -460,9 +525,9 @@ internal object ManualPdfStyle {
         val ueY = startY + 60f
 
         c.save()
-        c.clipRect(rect)
+        c.clipRect(RectF(MARGIN + 1f, startY + 20f, PAGE_WIDTH - MARGIN - 1f, startY + h - 1f))
 
-        val sectorR = 220f
+        val sectorR = 178f
         val sectorArc = RectF(towerX - sectorR, towerY - sectorR, towerX + sectorR, towerY + sectorR)
         val sectorPath = Path().apply {
             moveTo(towerX, towerY)
@@ -484,19 +549,38 @@ internal object ManualPdfStyle {
         c.drawText("BTS (RÚIAN/OSM)", towerX - 34f, towerY + 46f, textPaint(7.0f, DARK_NAVY, bold = true))
 
         c.drawLine(towerX + 6f, towerY - 12f, ueX - 8f, ueY - 2f, strokePaint(EMERALD, 1.8f))
-        c.drawText("d_BTS (Haversine) • Azimut", MARGIN + 124f, startY + 34f, textPaint(7.2f, EMERALD, bold = true))
+        LatexMathRenderer.drawEquationRow(
+            c,
+            if (isCs) "d_{\\mathrm{BTS}}\\;(\\mathrm{Haversine})\\;\\bullet\\;\\mathrm{Azimut}"
+            else "d_{\\mathrm{BTS}}\\;(\\mathrm{Haversine})\\;\\bullet\\;\\mathrm{Azimuth}",
+            MARGIN + 124f, MARGIN + 320f, startY + 25f, null, null, 7.3f, EMERALD, MUTED
+        )
 
         c.drawCircle(ueX, ueY, 5.8f, fillPaint(CYAN))
-        c.drawText("UE (Telefon)", ueX - 24f, ueY + 16f, textPaint(7.1f, DARK_NAVY, bold = true))
+        c.drawText(if (isCs) "UE (Telefon)" else "UE (Phone)", ueX - 24f, ueY + 16f, textPaint(7.1f, DARK_NAVY, bold = true))
 
         val rx = MARGIN + 340f
-        drawDiagramBox(
-            c, rx, startY + 24f, 175f, 78f, Color.WHITE, AMBER,
-            if (isCs) {
-                "Krok TA: 78,12 m (1×) / 156,24 m (2×)\nΔTA = d_TA − d_BTS\nPřesný pin: > 1,5 / 3,5 km\nHrubý centroid: > 4,5 km"
-            } else {
-                "TA step: 78.12 m (1×) / 156.24 m (2×)\nΔTA = d_TA − d_BTS\nExact pin: > 1.5 / 3.5 km\nCoarse centroid: > 4.5 km"
-            }
+        val boxRect = RectF(rx, startY + 24f, rx + 175f, startY + 102f)
+        c.drawRoundRect(boxRect, 5f, 5f, fillPaint(Color.WHITE))
+        c.drawRoundRect(boxRect, 5f, 5f, strokePaint(AMBER, 1.1f))
+        LatexMathRenderer.drawEquationRow(
+            c,
+            if (isCs) "\\Delta d_{\\mathrm{TA}} = 78.12\\;\\mathrm{m}\\;(1\\times)\\;/\\;156.24\\;\\mathrm{m}\\;(2\\times)"
+            else "\\Delta d_{\\mathrm{TA}} = 78.12\\;\\mathrm{m}\\;(1\\times)\\;/\\;156.24\\;\\mathrm{m}\\;(2\\times)",
+            rx + 7f, rx + 169f, startY + 30f, null, null, 7.2f, DARK_NAVY, MUTED
+        )
+        LatexMathRenderer.drawEquationRow(
+            c,
+            "\\Delta\\mathrm{TA} = d_{\\mathrm{TA}} - d_{\\mathrm{BTS}}",
+            rx + 7f, rx + 169f, startY + 46f, null, null, 7.4f, AMBER, MUTED
+        )
+        c.drawText(
+            if (isCs) "Přesný pin: > 1,5 / 3,5 km" else "Exact pin: > 1.5 / 3.5 km",
+            rx + 8f, startY + 74f, textPaint(6.9f, DARK_NAVY, bold = true)
+        )
+        c.drawText(
+            if (isCs) "Hrubý centroid: > 4,5 km" else "Coarse centroid: > 4.5 km",
+            rx + 8f, startY + 89f, textPaint(6.9f, MUTED)
         )
         c.restore()
         return startY + h
@@ -720,17 +804,34 @@ internal object ManualPdfStyle {
 
         c.drawCircle(gx + 188f, gy + 11f, 4.5f, fillPaint(CRIMSON))
         c.drawText(if (isCs) "Spoof / Stingray" else "Spoof / Rogue", gx + 195f, gy + 14f, textPaint(6.8f, CRIMSON, bold = true))
-        c.drawCircle(gx + 135f, gy + 45f, 4f, fillPaint(EMERALD))
-        c.drawText("Real BTS", gx + 142f, gy + 48f, textPaint(6.8f, EMERALD, bold = true))
-        c.drawText("TA=0 (78 m)              Vzdálenost TA              TA=40 (~3,1 km)", gx + 8f, gy + gh + 10f, textPaint(6.6f, MUTED))
+        c.drawCircle(gx + 115f, gy + 43f, 4f, fillPaint(EMERALD))
+        c.drawText("Real BTS", gx + 122f, gy + 36f, textPaint(6.8f, EMERALD, bold = true))
+        c.drawText(
+            if (isCs) "TA=0 (78 m)              Vzdálenost TA              TA=40 (~3,1 km)"
+            else "TA=0 (78 m)               TA Distance                TA=40 (~3.1 km)",
+            gx + 8f, gy + gh + 10f, textPaint(6.6f, MUTED)
+        )
 
-        drawDiagramBox(
-            c, MARGIN + 306f, gy + 2f, 208f, 68f, Color.WHITE, DARK_NAVY,
-            if (isCs) {
-                "RSRP_max = 40 dBm − FSPL(f, d_min)\nFSPL = 32,45 + 20·log10(f) + 20·log10(d)\nRSRP_emp = −72 − 34·log10(d/150) − ...\nPřekročení > limit po ≥ 5 s → CRITICAL"
-            } else {
-                "RSRP_max = 40 dBm − FSPL(f, d_min)\nFSPL = 32.45 + 20·log10(f) + 20·log10(d)\nRSRP_emp = −72 − 34·log10(d/150) − ...\nSustained excess ≥ 5s → CRITICAL"
-            }
+        val bx = MARGIN + 306f
+        val bw = 208f
+        val boxRect = RectF(bx, gy + 1f, bx + bw, gy + 71f)
+        c.drawRoundRect(boxRect, 5f, 5f, fillPaint(Color.WHITE))
+        c.drawRoundRect(boxRect, 5f, 5f, strokePaint(DARK_NAVY, 1.0f))
+        LatexMathRenderer.drawEquationRow(
+            c, "\\mathrm{RSRP}_{\\max} = 40\\;\\mathrm{dBm} - \\mathrm{FSPL}(f, d_{\\min})",
+            bx + 7f, bx + bw - 6f, gy + 7f, null, null, 7.2f, CRIMSON, MUTED
+        )
+        LatexMathRenderer.drawEquationRow(
+            c, "\\mathrm{FSPL} = 32.45 + 20\\,\\log_{10}(f) + 20\\,\\log_{10}(d)",
+            bx + 7f, bx + bw - 6f, gy + 24f, null, null, 7.1f, DARK_NAVY, MUTED
+        )
+        LatexMathRenderer.drawEquationRow(
+            c, "\\mathrm{RSRP}_{\\mathrm{emp}} = -72 - 34\\,\\log_{10}\\!\\left(\\frac{d}{150}\\right) - \\cdots",
+            bx + 7f, bx + bw - 6f, gy + 41f, null, null, 6.9f, EMERALD, MUTED
+        )
+        c.drawText(
+            if (isCs) "Překročení stropu po ≥ 5 s → CRITICAL" else "Sustained ceiling breach ≥ 5s → CRITICAL",
+            bx + 7f, gy + 66f, textPaint(6.6f, CRIMSON, bold = true)
         )
         return startY + h
     }
