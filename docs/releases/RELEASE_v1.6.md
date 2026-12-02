@@ -4,7 +4,7 @@
 **Release Title:** `GNSS & Net Logger v1.6 – Spoofing & Jamming Shield, 3-Clock UTC Audit, TA-RSRP Physics, Spoofing Telemetry Logging & PDF Manual`  
 **Author:** Ing. Jan Kufa, Ph.D. — Department of Radio Electronics (UREL), FEKT, Brno University of Technology (VUT Brno)  
 **Repository:** [https://github.com/FreshSPK/GNSS-and-Net-Logger](https://github.com/FreshSPK/GNSS-and-Net-Logger)  
-**Package:** [`APK/GNSS_Net_Logger_v1.6.apk.zip`](APK/GNSS_Net_Logger_v1.6.apk.zip)
+**Package:** [`APK/GNSS_Net_Logger_v1.6.apk.zip`](../../APK/GNSS_Net_Logger_v1.6.apk.zip)
 
 ---
 

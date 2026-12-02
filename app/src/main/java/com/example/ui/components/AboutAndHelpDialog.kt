@@ -13,7 +13,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PictureAsPdf
@@ -47,6 +49,43 @@ fun AboutAndHelpDialog(
     val coroutineScope = rememberCoroutineScope()
     var isGeneratingPdf by remember { mutableStateOf(false) }
     var pdfSavedStatus by remember { mutableStateOf<String?>(null) }
+    var showLicensesDialog by remember { mutableStateOf(false) }
+
+    fun openOrSharePdf(file: java.io.File) {
+        try {
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file
+            )
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/pdf")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            try {
+                context.startActivity(viewIntent)
+            } catch (_: Exception) {
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/pdf"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_SUBJECT, file.name)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(
+                    Intent.createChooser(
+                        shareIntent,
+                        if (isCs) "Otevřít / Sdílet PDF" else "Open / Share PDF"
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Toast.makeText(
+                context,
+                if (isCs) "Nepodařilo se otevřít PDF: ${e.message}" else "Could not open PDF: ${e.message}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -99,7 +138,7 @@ fun AboutAndHelpDialog(
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
                                 Text(
-                                    text = "Release v1.10",
+                                    text = "Release v1.11",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = EmeraldSignal
@@ -169,7 +208,7 @@ fun AboutAndHelpDialog(
 
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Illustrated PDF User & Technical Manual Download Card
+                // Illustrated PDF User & Technical Manual + 2-Page Quick Guide Download Card
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(12.dp),
@@ -195,9 +234,9 @@ fun AboutAndHelpDialog(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isCs) {
-                                "Ilustrovaná 23stránková příručka s obsahem, věcným rejstříkem, schématy a rovnicemi: detailní popis všech 7 záložek, BTS ČR (MOCN, RÚIAN, ΔTA), bloků a principů všech 31 detektorů, 3 časů UTC, FSPL i exportů."
+                                "Ilustrovaná 27stránková příručka s kapesní kartou, obsahem, věcným rejstříkem A–Z, schématy a rovnicemi: všech 7 záložek, BTS ČR, principy 31 detektorů, 3 časy UTC, FSPL, Room v10 + SQLCipher, MBTiles i exporty."
                             } else {
-                                "Illustrated 23-page handbook with TOC, subject index, diagrams & LaTeX equations: full guide to all 7 tabs, Czech BTS (MOCN, RÚIAN, ΔTA), block-by-block physics of all 31 detectors, 3-clock UTC, FSPL & exports."
+                                "Illustrated 27-page handbook with pocket card, TOC, A–Z subject index, diagrams & equations: all 7 tabs, Czech BTS, physics of all 31 detectors, 3-clock UTC, FSPL, Room v10 + SQLCipher, MBTiles & exports."
                             },
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextPrimaryDark
@@ -257,7 +296,7 @@ fun AboutAndHelpDialog(
                                 }
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(
-                                    text = if (isCs) "Stáhnout PDF" else "Download PDF",
+                                    text = if (isCs) "Stáhnout PDF (27s)" else "Download PDF (27p)",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = DarkSlate900,
@@ -275,39 +314,7 @@ fun AboutAndHelpDialog(
                                         }
                                         isGeneratingPdf = false
                                         fileResult.onSuccess { file ->
-                                            try {
-                                                val uri = FileProvider.getUriForFile(
-                                                    context,
-                                                    "${context.packageName}.fileprovider",
-                                                    file
-                                                )
-                                                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                                    setDataAndType(uri, "application/pdf")
-                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                }
-                                                try {
-                                                    context.startActivity(viewIntent)
-                                                } catch (_: Exception) {
-                                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                        type = "application/pdf"
-                                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                                        putExtra(Intent.EXTRA_SUBJECT, file.name)
-                                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                                    }
-                                                    context.startActivity(
-                                                        Intent.createChooser(
-                                                            shareIntent,
-                                                            if (isCs) "Otevřít / Sdílet PDF manuál" else "Open / Share PDF Manual"
-                                                        )
-                                                    )
-                                                }
-                                            } catch (e: Exception) {
-                                                Toast.makeText(
-                                                    context,
-                                                    if (isCs) "Nepodařilo se otevřít PDF: ${e.message}" else "Could not open PDF: ${e.message}",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            }
+                                            openOrSharePdf(file)
                                         }.onFailure { err ->
                                             Toast.makeText(
                                                 context,
@@ -341,6 +348,119 @@ fun AboutAndHelpDialog(
                                 )
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+                        HorizontalDivider(color = EmeraldSignal.copy(alpha = 0.25f))
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Description,
+                                contentDescription = null,
+                                tint = CyanTertiary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isCs) "Kapesní tahák do terénu (2stránkový PDF)" else "Field Pocket Quick Guide (2-Page PDF)",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                fontWeight = FontWeight.Bold,
+                                color = CyanTertiary
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (isGeneratingPdf) return@OutlinedButton
+                                    isGeneratingPdf = true
+                                    coroutineScope.launch {
+                                        val result = withContext(Dispatchers.IO) {
+                                            UserManualPdfGenerator.saveQuickGuideToDownloads(context, lang)
+                                        }
+                                        isGeneratingPdf = false
+                                        if (result.success) {
+                                            pdfSavedStatus = result.displayPath
+                                            Toast.makeText(
+                                                context,
+                                                if (isCs) "✓ Rychlý tahák uložen: ${result.displayPath}" else "✓ Quick Guide saved: ${result.displayPath}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        } else {
+                                            Toast.makeText(
+                                                context,
+                                                if (isCs) "Chyba PDF: ${result.errorMessage ?: ""}" else "PDF error: ${result.errorMessage ?: ""}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                enabled = !isGeneratingPdf,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("download_quick_guide_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, EmeraldSignal.copy(alpha = 0.7f)),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = null,
+                                    tint = EmeraldSignal,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (isCs) "Stáhnout tahák (2s)" else "Quick Guide (2p)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = EmeraldSignal,
+                                    maxLines = 1
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    if (isGeneratingPdf) return@OutlinedButton
+                                    isGeneratingPdf = true
+                                    coroutineScope.launch {
+                                        val fileResult = withContext(Dispatchers.IO) {
+                                            runCatching { UserManualPdfGenerator.createShareableQuickGuideFile(context, lang) }
+                                        }
+                                        isGeneratingPdf = false
+                                        fileResult.onSuccess { file ->
+                                            openOrSharePdf(file)
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                if (isCs) "Chyba PDF: ${err.message}" else "PDF error: ${err.message}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                enabled = !isGeneratingPdf,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_quick_guide_button"),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, CyanTertiary.copy(alpha = 0.8f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = if (isCs) "Otevřít" else "Open",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = CyanTertiary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
                         pdfSavedStatus?.let { path ->
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
@@ -355,7 +475,7 @@ fun AboutAndHelpDialog(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // Release v1.10 New Features Box
+                // Release v1.11 New Features Box
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
@@ -364,7 +484,7 @@ fun AboutAndHelpDialog(
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(
-                            text = if (isCs) "✨ Novinky verze 1.10 (Release v1.10)" else "✨ What's New in Release v1.10",
+                            text = if (isCs) "✨ Novinky verze 1.11 (Release v1.11)" else "✨ What's New in Release v1.11",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = CyanTertiary
@@ -372,13 +492,13 @@ fun AboutAndHelpDialog(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isCs) {
-                                "• Forenzní detekce & profily (F1–F6, F13, F17): Lokální naučená mapa buněk, přehodnocení historie podle profilů prostředí (Město/Venkov/Dálnice/Vlak/Budova), trvalý deník incidentů s anotacemi (FP%) a GeoJSON exportem, hystereze alarmů + TTS hlasové výstrahy, autokalibrace TA a podpora externího Bluetooth NMEA GNSS přijímače.\n" +
-                                "• Analytika, Heatmapy & Replay (F7–F12): Agregovaná 50m heatmapa pokrytí (GeoJSON), hloubková analytika relace (podíly RAT, histogramy RSRP/SINR, handovery, výdrž baterie), porovnání SIM 1 vs. SIM 2 a 2 relací A vs. B v Grafech, synchronní přehrávač trasy (Mapa + Graf), export Raw GNSS (.txt / RINEX 3.03 .obs) a automatické waypointy.\n" +
-                                "• Terén, offline & soukromí (F14–F18): Offline stahování map OSM a čistě offline režim, plná záloha/obnova ZIP (DB + nastavení) s volitelným šifrováním AES-256, import CSV, dlaždice Rychlého nastavení + Widget a volitelné šifrování lokální DB SQLCipher s biometrickým zámkem."
+                                "• Krypto & Room v10 bezpečnost (A1–A4, A14): Šifrovaný export ZIP v2 (PBKDF2 600k + 1 MB chunkované AES-256-GCM pro zálohy mezi telefony se zachováním kompatibility v1), bezpečné otevření/obnova SQLCipher s Keystore stráží, blokování obnovy během měření a zamykání biometrického trezoru na pozadí.\n" +
+                                "• Forenzní zpřesnění (A5–A10, A13, A15–A19, A22): 5denní práh naučené mapy buněk (Geohash), přesné přehodnocení historie i u v1.10 snapshotů, vyčištění okna skoků 120s po 300s v klidu, modulo-day UTC u BT GNSS, GLONASS RINEX TOD + L1/E1/B1 signály, stáří BTS DB (< 12 m) pro IMSI skóre, vypínatelný Ping/SNTP bez time.google.com + kontrola > 500 ms NTP rozptylu, oprava pásma n38.\n" +
+                                "• Offline MBTiles & Dokumentace (A11–A12, A20, M1–M18, G1–G10): Přímý import .mbtiles/.sqlite map + cache prohlížených dlaždic (soulad s OSM), 27stránkový manuál + 2stránkový terénní tahák PDF a dialog licencí GPL-3.0 / OSM ODbL."
                             } else {
-                                "• Forensics & Smart Profiles (F1–F6, F13, F17): On-device learned cell map, session security re-evaluation, environment profiles (City/Rural/Highway/Train/Indoor), persistent incident log with verdict/FP% tracking & CSV/GeoJSON export, alert hysteresis + TTS voice alerts, auto TA calibration, and external Bluetooth NMEA GNSS reference.\n" +
-                                "• Analytics, Heatmaps & Synced Replay (F7–F12): 50 m multi-session coverage grid polygons (GeoJSON), rich session analytics (RAT share, RSRP/SINR histograms, handovers, battery %/h), Charts compare mode (SIM1 vs SIM2 & Session A vs B), synced Map+Charts replay player, Raw GNSS / RINEX 3.03 .obs export, and auto-waypoints.\n" +
-                                "• Field Readiness, Offline & Vault (F14–F18): Offline OSM tile downloader & offline-only mode, full ZIP backup/restore with optional AES-256 encryption, CSV import, Quick Settings tile & Home Screen widget, plus optional SQLCipher DB encryption and Biometric app lock."
+                                "• Crypto & Room v10 Hardening (A1–A4, A14): Portable encrypted ZIP v2 (PBKDF2 600k + 1 MB chunked AES-256-GCM across devices, backwards-compatible with v1), safe SQLCipher Keystore fallback & recovery, restore lock during active logging, and background-timeout biometric re-lock.\n" +
+                                "• Forensic Precision (A5–A10, A13, A15–A19, A22): 5-day Geohash learned-cell maturity, exact legacy snapshot re-evaluation, 120s jump window decay after 300s calm, modulo-day BT GNSS UTC alignment, GLONASS TOD RINEX + L1/E1/B1 tracking, 12-month BTS freshness guard for IMSI score, toggleable Ping/SNTP (drop time.google.com, flag > 500 ms NTP spread), and n38 upper bound fix.\n" +
+                                "• Offline MBTiles & Documentation (A11–A12, A20, M1–M18, G1–G10): Local .mbtiles/.sqlite offline import + viewed-tile cache (OSM compliant), expanded 27-page Manual + 2-page Field Quick Guide PDFs, and GPL-3.0 / OSM ODbL notices."
                             },
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextPrimaryDark
@@ -400,63 +520,63 @@ fun AboutAndHelpDialog(
                 HelpSection(
                     title = if (isCs) "1. Měření (Přehled HUD & Waypointy)" else "1. Measurement (Overview HUD & Waypoints)",
                     body = if (isCs) {
-                        "Centrální přístrojový štít. Spouští, pozastavuje a zastavuje záznam na pozadí, zobrazuje stopky relace, ujetou vzdálenost a handovery zvlášť pro SIM 1 a SIM 2. Během měření umožňuje tlačítkem „Značka“ vložit bod zájmu (tunel, rušení, BTS)."
+                        "Centrální přístrojový štít. Spouští, pozastavuje a zastavuje záznam na pozadí, zobrazuje stopky relace, ujetou vzdálenost, handovery SIM 1/SIM 2 a režim Jízda (6 velkých dlaždic). Během měření umožňuje vložit ruční značku nebo automatický waypoint."
                     } else {
-                        "Main telemetry cockpit. Starts, pauses, and stops foreground recording with session chronometer, distance counter, and separate SIM 1 / SIM 2 handover tracking. Insert custom terrain waypoints on the fly and configure exact recorded telemetry fields."
+                        "Main telemetry cockpit. Starts, pauses, and stops foreground recording with session chronometer, odometer, SIM 1/2 handovers, and 6-tile Driving Mode. Supports manual markers and automatic terrain waypoints."
                     }
                 )
 
                 HelpSection(
                     title = if (isCs) "2. Mobily (5G NSA/SA, CA & Databáze BTS ČR)" else "2. Cellular RF (5G NSA/SA, CA & CZ BTS Registry)",
                     body = if (isCs) {
-                        "Detailní analýza SIM 1 / SIM 2 / Obě SIM. Páruje obslužnou buňku proti lokální databázi českých vysílačů (T-Mobile, O2, Vodafone), ukazuje lokalitu BTS, reálnou GPS vzdálenost, azimut, Δ TA, FSPL, sdílená pásma na stožáru a nesoulad PCI/TAC. Komplexní detekce spoofingu a rušení je v záložce Podvody."
+                        "Detailní analýza SIM 1 / SIM 2 / Obě SIM. Páruje obslužnou buňku proti lokální databázi českých vysílačů (T-Mobile, O2, Vodafone), ukazuje lokalitu BTS, reálnou GPS vzdálenost, azimut, ΔTA + Auto-TA, FSPL, sdílená pásma na stožáru a nesoulad PCI/TAC."
                     } else {
-                        "Dual-SIM analyzer matching serving cells against the local 3-operator Czech BTS registry (T-Mobile, O2, Vodafone), displaying site address, real GPS distance, azimuth, TA delta, FSPL, co-located mast bands, MOCN status, and PCI/TAC checks. Full spoofing & jamming analysis is in the Spoofing tab."
+                        "Dual-SIM analyzer matching serving cells against the local 3-operator Czech BTS registry (T-Mobile, O2, Vodafone), displaying site address, real GPS distance, azimuth, ΔTA + Auto-TA, FSPL, co-located mast bands, MOCN sharing, and PCI/TAC checks."
                     }
                 )
 
                 HelpSection(
                     title = if (isCs) "3. Satelity (SkyPlot, Dual-Band & AGC Monitor)" else "3. Satellites (SkyPlot, Dual-Band & AGC Monitor)",
                     body = if (isCs) {
-                        "Multi-konstelační příjem (GPS, Galileo, GLONASS, BeiDou, QZSS, SBAS, NavIC) s pásmy L1/E1 i L5/E5a/B2a a zobrazením unikátních družic i jednotlivých signálů. Klepnutím na satelit na radaru zobrazíte detail C/N0, azimutu a elevace. Měří TTFF, geoid N, DOP i rušení AGC."
+                        "Multi-konstelační příjem (GPS, Galileo, GLONASS, BeiDou, QZSS, SBAS, NavIC) s pásmy L1/E1 i L5/E5a/B2a. Klepnutím na satelit na radaru zobrazíte detail C/N0, azimutu a elevace. Měří TTFF, geoid N, DOP, NMEA, Raw GNSS/RINEX 3.03 a AGC rušení."
                     } else {
-                        "Multi-constellation L1+L5/E5a/B2a monitor showing both unique physical satellites and tracked signals. Tap any satellite dot on the radar for detailed C/N0, elevation, and azimuth. Tracks TTFF, Geoid separation, DOP factors, NMEA/Doppler raw data, and AGC jamming index."
+                        "Multi-constellation L1+L5/E5a/B2a monitor showing unique satellites and signals. Tap any radar dot for C/N0, elevation, and azimuth. Tracks TTFF, Geoid separation, DOP, NMEA, Raw GNSS/RINEX 3.03, external BT GNSS, and AGC jamming index."
                     }
                 )
 
                 HelpSection(
-                    title = if (isCs) "4. Mapa (OpenStreetMap, Vrstva BTS & Přesnost L1+L5)" else "4. Map (OpenStreetMap, BTS Layer & L1+L5 Accuracy)",
+                    title = if (isCs) "4. Mapa (OSM, Offline MBTiles, BTS & Přesnost L1+L5)" else "4. Map (OSM, Offline MBTiles, BTS & L1+L5 Accuracy)",
                     body = if (isCs) {
-                        "OpenStreetMap s tmavým/světlým režimem, vrstvou známých BTS vysílačů (T-Mobile, O2, Vodafone) a přímou RF spojnicí k obslužným BTS. Barevně vykresluje trasu podle RSRP (S1/S2), rychlosti, satelitů (< 5 až > 50), PDOP (< 0,7 až > 3,5) i horizontální přesnosti GNSS (≤ 2 m až > 25 m s živou kružnicí CEP68)."
+                        "OpenStreetMap (tmavý/světlý filtr + automatická cache prohlížených dlaždic) a import lokálních offline souborů .mbtiles/.sqlite. Vykresluje vrstvu BTS, 50m heatmapu pokrytí, barevnou trasu (RSRP, rychlost, satelity, PDOP, přesnost L1+L5) a synchronní Replay."
                     } else {
-                        "OpenStreetMap view with dark night-mode filter, known Czech BTS tower markers (T-Mobile, O2, Vodafone), and serving RF link lines. Renders color-coded tracks by RSRP (S1/S2), Speed, Satellites (< 5 to > 50), PDOP (< 0.7 to > 3.5), or GNSS Accuracy (≤ 2 m to > 25 m with live CEP68 circle) both live and in replay."
+                        "OpenStreetMap (dark/light filter + automatic viewed-tile cache) plus local offline .mbtiles/.sqlite file import. Displays known Czech BTS towers, 50m coverage grid, color-coded tracks (RSRP, speed, satellites, PDOP, L1+L5 accuracy), and synced replay."
                     }
                 )
 
                 HelpSection(
-                    title = if (isCs) "5. Grafy (Živé i Historické křivky)" else "5. Charts (Live & Historical Waveforms)",
+                    title = if (isCs) "5. Grafy (Živé, Historické & Porovnání)" else "5. Charts (Live, Historical & Compare)",
                     body = if (isCs) {
-                        "Interaktivní grafy s dotykovým odečtem hodnot a dynamickou osou Y: RSRP (SIM 1 vs SIM 2), SINR (SIM 1 vs SIM 2), rychlost, použité i viditelné satelity, PDOP (< 0,7 až > 3,5), AGC rušení, Ping RTT, IMU senzory a teplota baterie. Lze otevřít i pro libovolnou uloženou relaci z Historie."
+                        "Interaktivní grafy s dotykovým odečtem a porovnáním SIM 1 vs. SIM 2 i Relace A vs. B: RSRP, SINR, rychlost, satelity, PDOP, AGC rušení, Ping RTT (volitelný), IMU senzory a teplota baterie."
                     } else {
-                        "Interactive touch-scrubbing charts with dynamic Y-axis scaling: dual-SIM RSRP & SINR, speed, used & visible satellites, PDOP (< 0.7 to > 3.5), AGC interference, ping latency, IMU motion, and battery temperature. Available both live and for past sessions."
+                        "Interactive touch-scrubbing charts with SIM 1 vs. SIM 2 and Session A vs. B comparison: dual-SIM RSRP & SINR, speed, satellites, PDOP, AGC interference, configurable Ping RTT, IMU motion, and battery temperature."
                     }
                 )
 
                 HelpSection(
-                    title = if (isCs) "6. Podvody (Detekce spoofingu, rušení & času)" else "6. Spoofing (Anti-Spoofing, Jamming & Clocks)",
+                    title = if (isCs) "6. Podvody (Forenzní štít s 31 kontrolami)" else "6. Spoofing (31-Check Anti-Spoofing Shield)",
                     body = if (isCs) {
-                        "Bezpečnostní štít pro GNSS a mobilní sítě: porovnává čas GNSS/OS/NITZ/NTP, hlídá fyziku TA vs. RSRP a polohu BTS, odhaluje širokopásmové rušení (RSSI−RSRP, AGC), inverzi elevace C/N0, kolaps Dopplera, fúzi s IMU/barometrem i 2G IMSI Catchery."
+                        "31 forenzních kontrol GNSS, RF a času: 3-časový audit GNSS/NITZ/SNTP (CESNET/Cloudflare/cz.pool, kontrola rozptylu > 500 ms), naučená Geohash mapa (≥ 5 dní), TA/FSPL fyzika, širokopásmové rušení, inverze C/N0, Doppler/ADR, externí BT GNSS, IMU fúze a deník incidentů s verdikty."
                     } else {
-                        "GNSS & cellular security shield: audits GNSS/OS/NITZ/NTP clocks, validates TA vs. RSRP path-loss and BTS location, detects wideband RF/AGC jamming, C/N0 elevation inversion, Doppler collapse, IMU/barometer mismatches, and 2G IMSI Catchers."
+                        "31 forensic GNSS, RF & clock checks: 3-clock GNSS/NITZ/SNTP audit (CESNET/Cloudflare/cz.pool + > 500 ms spread warning), 5-day Geohash cell map, TA/FSPL physics, wideband jamming, C/N0 inversion, Doppler/ADR, external BT GNSS, IMU fusion, and incident log."
                     }
                 )
 
                 HelpSection(
-                    title = if (isCs) "7. Historie (Analytika, Skok na bod & Export)" else "7. History (Analytics, Point Jump & Export)",
+                    title = if (isCs) "7. Historie (Room v10, Zálohy ZIP v2 & Exporty)" else "7. History (Room v10, ZIP v2 Backups & Exports)",
                     body = if (isCs) {
-                        "Lokální databáze relací se souhrnnou statistikou (min/prům/max RSRP, podíl 5G/4G, průměrný PDOP), bodovým prohlížečem (zobrazuje použité/viditelné satelity, CA pásma a skok na Mapu) a streamovaným exportem do CSV, 3D KML, GPX 1.1 a GeoJSON do Downloads."
+                        "Lokální databáze Room v10 (volitelně SQLCipher) se souhrnnou statistikou, zpětným přehodnocením rizika, přenositelnou šifrovanou zálohou ZIP v2 (PBKDF2 + AES-256-GCM) i mezi různými zařízeními a exporty CSV, 3D KML, GPX 1.1, GeoJSON, Raw .txt a RINEX 3.03."
                     } else {
-                        "Local session manager with analytics summary, point-by-point inspector (displaying used/visible satellites, CA frequencies, and jump-to-Map), and memory-safe streaming export to CSV, 3D KML, GPX 1.1, and GeoJSON directly to Downloads."
+                        "Local Room v10 database (optional SQLCipher) with deep analytics, profile re-evaluation, cross-device portable AES-256-GCM ZIP v2 backup/restore, CSV import, and streaming CSV, 3D KML, GPX 1.1, GeoJSON, Raw .txt & RINEX 3.03 exports."
                     }
                 )
 
@@ -473,7 +593,7 @@ fun AboutAndHelpDialog(
                             Icon(imageVector = Icons.Default.Security, contentDescription = null, tint = EmeraldSignal, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (isCs) "Ochrana soukromí & Lokální uložení" else "Privacy & Local-First Design",
+                                text = if (isCs) "Ochrana soukromí & Síťové spojení" else "Privacy & Network Transparency",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = EmeraldSignal
@@ -482,14 +602,40 @@ fun AboutAndHelpDialog(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (isCs) {
-                                "Veškerá naměřená data zůstávají výhradně v lokální databázi zařízení bez cloudu a analytik. Oprávnění READ_PHONE_STATE se využívá pouze ke čtení názvu operátora u Dual SIM slotů (žádný přístup k hovorům, SMS ani kontaktům); RF buňky jsou vázány na polohu (ACCESS_FINE_LOCATION)."
+                                "Veškerá telemetrie zůstává v lokální SQLite databázi (vyloučeno z cloudové zálohy, bez účtů či analytiky). Síť se používá jen pro dlaždice OpenStreetMap (ODbL), vypínatelné SNTP (CESNET / Cloudflare / cz.pool.ntp.org), konfigurovatelný TCP Ping a volitelné (opt-in) geokódování BTS (ČÚZK RÚIAN / Overpass / BeaconDB). READ_PHONE_STATE čte pouze název operátora."
                             } else {
-                                "All telemetry stays strictly in your local SQLite database with zero cloud uploads or analytics. READ_PHONE_STATE is used solely to resolve Dual-SIM carrier labels (zero access to calls, SMS, or contacts); cell tower metrics rely on ACCESS_FINE_LOCATION."
+                                "All telemetry stays in local SQLite (excluded from cloud backup, zero accounts or analytics). Network access is used solely for OpenStreetMap tiles (ODbL), toggleable SNTP (CESNET / Cloudflare / cz.pool.ntp.org), configurable TCP Ping, and opt-in BTS geocoding (ČÚZK RÚIAN / Overpass / BeaconDB). READ_PHONE_STATE resolves Dual-SIM carrier labels only."
                             },
                             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                             color = TextPrimaryDark
                         )
                     }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedButton(
+                    onClick = { showLicensesDialog = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("open_licenses_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, CyanTertiary.copy(alpha = 0.6f))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Gavel,
+                        contentDescription = null,
+                        tint = CyanTertiary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isCs) "Licence & Atribuce třetích stran" else "Licenses & Third-Party Notices",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = CyanTertiary
+                    )
                 }
             }
         },
@@ -499,6 +645,74 @@ fun AboutAndHelpDialog(
             }
         }
     )
+
+    if (showLicensesDialog) {
+        AlertDialog(
+            onDismissRequest = { showLicensesDialog = false },
+            modifier = Modifier.testTag("licenses_dialog"),
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(imageVector = Icons.Default.Gavel, contentDescription = null, tint = CyanTertiary)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isCs) "Licence & Atribuce třetích stran" else "Licenses & Third-Party Notices",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    HelpSection(
+                        title = if (isCs) "GNSS & Net Logger — GNU GPL-3.0" else "GNSS & Net Logger — GNU GPL-3.0",
+                        body = if (isCs) {
+                            "Copyright © Ing. Jan Kufa, Ph.D., ÚREL FEKT VUT v Brně. Šířeno pod licencí GNU General Public License v3.0 (GPL-3.0). Diagnostický nástroj — výsledky detekce spoofingu/rušení mají heuristický charakter."
+                        } else {
+                            "Copyright © Ing. Jan Kufa, Ph.D., UREL FEKT VUT Brno. Licensed under the GNU General Public License v3.0 (GPL-3.0). Diagnostic & research tool; spoofing/jamming verdicts are heuristic indicators."
+                        }
+                    )
+                    HelpSection(
+                        title = "OpenStreetMap & Overpass API — ODbL",
+                        body = if (isCs) {
+                            "© Přispěvatelé OpenStreetMap (openstreetmap.org/copyright). Mapová data jsou licencována pod Open Database License (ODbL)."
+                        } else {
+                            "© OpenStreetMap contributors (openstreetmap.org/copyright). Map data licensed under the Open Database License (ODbL)."
+                        }
+                    )
+                    HelpSection(
+                        title = "osmdroid — Apache License 2.0",
+                        body = "OpenStreetMap-Tools for Android (github.com/osmdroid/osmdroid), licensed under Apache-2.0."
+                    )
+                    HelpSection(
+                        title = "SQLCipher for Android — Zetetic BSD-Style License",
+                        body = "Full SQLite database encryption (net.zetetic:sqlcipher-android), © Zetetic LLC."
+                    )
+                    HelpSection(
+                        title = "Android Jetpack, Room, Compose, Biometric & Kotlin — Apache 2.0",
+                        body = "AndroidX Core, Lifecycle, Room, Compose Material 3, Biometric, DocumentFile & Kotlin Coroutines, licensed under Apache-2.0."
+                    )
+                    HelpSection(
+                        title = if (isCs) "Externí BTS & geokódovací zdroje (opt-in / uživatelský import)" else "External BTS & Geocoding Sources (Opt-In / User Import)",
+                        body = if (isCs) {
+                            "• OpenCelliD — CC BY-SA 4.0 (opencellid.org)\n• ČÚZK RÚIAN — Otevřená data státní správy ČR (cuzk.gov.cz)\n• BeaconDB — Veřejná bezdrátová geolokační databáze (beacondb.net)\n• GSMweb.cz & CellMapper — Dle podmínek příslušných komunitních portálů"
+                        } else {
+                            "• OpenCelliD — CC BY-SA 4.0 (opencellid.org)\n• ČÚZK RÚIAN — Czech State Open Cadastre Data (cuzk.gov.cz)\n• BeaconDB — Community wireless geolocation (beacondb.net)\n• GSMweb.cz & CellMapper — Subject to each source's terms of use"
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showLicensesDialog = false }) {
+                    Text(if (isCs) "Zavřít" else "Close")
+                }
+            }
+        )
+    }
 }
 
 @Composable

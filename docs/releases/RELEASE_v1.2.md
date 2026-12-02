@@ -3,7 +3,7 @@
 **Tag / Version:** `v1.2`  
 **Release Title:** `GNSS & Net Logger v1.2 – Dual Skyplot Radar, DSDS & DOP Optimization`  
 **Author:** Ing. Jan Kufa, Ph.D. (Department of Radio Electronics, FEKT, VUT Brno)  
-**Assets:** `APK/GNSS_Net_Logger_v1.2.apk.zip`
+**Assets:** `APK/GNSS_Net_Logger_v1.2.apk.zip` (`../../APK/GNSS_Net_Logger_v1.2.apk.zip`)
 
 ---
 

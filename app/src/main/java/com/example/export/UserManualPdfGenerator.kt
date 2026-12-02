@@ -21,26 +21,47 @@ data class PdfManualSaveResult(
 
 object UserManualPdfGenerator {
 
-    const val TOTAL_PAGES = 23
+    const val TOTAL_PAGES = 27
+    const val QUICK_GUIDE_PAGES = 2
 
     fun manualFilename(isCs: Boolean): String =
-        if (isCs) "GNSS_Net_Logger_v1.10_Manual_CS.pdf" else "GNSS_Net_Logger_v1.10_Manual_EN.pdf"
+        if (isCs) "GNSS_Net_Logger_v1.11_Manual_CS.pdf" else "GNSS_Net_Logger_v1.11_Manual_EN.pdf"
 
-    fun createShareableOrViewableManualFile(context: Context, lang: String): File {
+    fun quickGuideFilename(isCs: Boolean): String =
+        if (isCs) "GNSS_Net_Logger_v1.11_QuickGuide_CS.pdf" else "GNSS_Net_Logger_v1.11_QuickGuide_EN.pdf"
+
+    fun createShareableOrViewableManualFile(context: Context, lang: String): File =
+        createPdfCacheFile(context, lang, isQuickGuide = false)
+
+    fun createShareableQuickGuideFile(context: Context, lang: String): File =
+        createPdfCacheFile(context, lang, isQuickGuide = true)
+
+    private fun createPdfCacheFile(context: Context, lang: String, isQuickGuide: Boolean): File {
         val isCs = lang != "EN"
         val exportDir = File(context.cacheDir, "exports").apply { if (!exists()) mkdirs() }
-        val file = File(exportDir, manualFilename(isCs))
+        val filename = if (isQuickGuide) quickGuideFilename(isCs) else manualFilename(isCs)
+        val file = File(exportDir, filename)
         FileOutputStream(file).use { fos ->
-            writeManualToStream(context, isCs, fos)
+            if (isQuickGuide) {
+                writeQuickGuideToStream(context, isCs, fos)
+            } else {
+                writeManualToStream(context, isCs, fos)
+            }
         }
         return file
     }
 
-    fun saveManualToDownloads(context: Context, lang: String): PdfManualSaveResult {
+    fun saveManualToDownloads(context: Context, lang: String): PdfManualSaveResult =
+        savePdfToDownloads(context, lang, isQuickGuide = false)
+
+    fun saveQuickGuideToDownloads(context: Context, lang: String): PdfManualSaveResult =
+        savePdfToDownloads(context, lang, isQuickGuide = true)
+
+    private fun savePdfToDownloads(context: Context, lang: String, isQuickGuide: Boolean): PdfManualSaveResult {
         val isCs = lang != "EN"
-        val filename = manualFilename(isCs)
+        val filename = if (isQuickGuide) quickGuideFilename(isCs) else manualFilename(isCs)
         return try {
-            val cacheFile = createShareableOrViewableManualFile(context, lang)
+            val cacheFile = createPdfCacheFile(context, lang, isQuickGuide)
             var savedPath = ""
             var mediaUri: Uri? = null
             var saved = false
@@ -98,13 +119,34 @@ object UserManualPdfGenerator {
     }
 
     internal fun renderPagesToSink(context: Context, isCs: Boolean, sink: ManualPageSink) {
-        UserManualPdfPagesFront.drawPages1To6(context, sink, isCs, TOTAL_PAGES)
-        UserManualPdfPagesCoreTabs.drawPages7To11(sink, isCs, TOTAL_PAGES)
-        UserManualPdfPagesDetectors.drawPages12To18(sink, isCs, TOTAL_PAGES)
-        UserManualPdfPagesReference.drawPages19To23(sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesFront.drawPages1To7(context, sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesCoreTabs.drawPages8To12(sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesDetectors.drawPages13To19(sink, isCs, TOTAL_PAGES)
+        UserManualPdfPagesReference.drawPages20To27(sink, isCs, TOTAL_PAGES)
+    }
+
+    internal fun renderQuickGuideToSink(sink: ManualPageSink, isCs: Boolean) {
+        UserManualPdfPagesFront.drawQuickGuidePage1(sink, isCs, QUICK_GUIDE_PAGES)
+        UserManualPdfPagesReference.drawQuickGuidePage2(sink, isCs, QUICK_GUIDE_PAGES)
     }
 
     fun writeManualToStream(context: Context, isCs: Boolean, outputStream: OutputStream) {
+        writePdfDocument(outputStream) { sink ->
+            renderPagesToSink(context, isCs, sink)
+        }
+    }
+
+    fun writeQuickGuideToStream(
+        @Suppress("UNUSED_PARAMETER") context: Context,
+        isCs: Boolean,
+        outputStream: OutputStream
+    ) {
+        writePdfDocument(outputStream) { sink ->
+            renderQuickGuideToSink(sink, isCs)
+        }
+    }
+
+    private fun writePdfDocument(outputStream: OutputStream, renderer: (ManualPageSink) -> Unit) {
         val doc = PdfDocument()
         try {
             val sink = object : ManualPageSink {
@@ -122,7 +164,7 @@ object UserManualPdfGenerator {
                     }
                 }
             }
-            renderPagesToSink(context, isCs, sink)
+            renderer(sink)
             doc.writeTo(outputStream)
             outputStream.flush()
         } finally {

@@ -3,7 +3,7 @@
 **Tag / Version:** `v1.3` (`versionCode = 8`)  
 **Release Title:** `GNSS & Net Logger v1.3 – Battery Endurance, Honest RF Metrology, Waypoints & Streaming Export`  
 **Author:** Ing. Jan Kufa, Ph.D. (Department of Radio Electronics, FEKT, VUT Brno)  
-**Asset:** `APK/GNSS_Net_Logger_v1.3.apk.zip`
+**Asset:** `APK/GNSS_Net_Logger_v1.3.apk.zip` (`../../APK/GNSS_Net_Logger_v1.3.apk.zip`)
 
 ---
 

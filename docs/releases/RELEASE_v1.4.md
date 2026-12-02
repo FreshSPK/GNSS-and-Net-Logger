@@ -4,7 +4,7 @@
 **Release Title:** `GNSS & Net Logger v1.4 – 5G NSA/SA Detection, CA Frequencies, GPS Test Alignment & Full Satellite Logging`  
 **Author:** Ing. Jan Kufa, Ph.D. (Department of Radio Electronics, FEKT, VUT Brno)  
 **Repository:** [https://github.com/FreshSPK/GNSS-and-Net-Logger](https://github.com/FreshSPK/GNSS-and-Net-Logger)  
-**Asset:** `APK/GNSS_Net_Logger_v1.4.apk.zip`
+**Asset:** `APK/GNSS_Net_Logger_v1.4.apk.zip` (`../../APK/GNSS_Net_Logger_v1.4.apk.zip`)
 
 ---
 

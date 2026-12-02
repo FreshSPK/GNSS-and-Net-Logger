@@ -388,7 +388,8 @@ class BtsRepository(
             matchType = matchType,
             isMocnShared = isMocn,
             pciMismatch = pciMismatch,
-            tacMismatch = tacMismatch
+            tacMismatch = tacMismatch,
+            importedAtMs = tower.importedAtMs
         )
     }
 

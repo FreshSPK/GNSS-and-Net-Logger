@@ -4,7 +4,7 @@
 **Release Title:** `GNSS & Net Logger v1.7 – Multi-Sensor & RF Forensics Shield (Gyro/Mag/Step Fusion, NMEA/ADR/Orbital Physics, FSPL Ceiling, Dual-SIM Cross-Check & Cellular DNS Audit)`  
 **Author:** Ing. Jan Kufa, Ph.D. — Department of Radio Electronics (UREL), FEKT, Brno University of Technology (VUT Brno)  
 **Repository:** [https://github.com/FreshSPK/GNSS-and-Net-Logger](https://github.com/FreshSPK/GNSS-and-Net-Logger)  
-**Package:** [`APK/GNSS_Net_Logger_v1.7.apk.zip`](APK/GNSS_Net_Logger_v1.7.apk.zip)
+**Package:** [`APK/GNSS_Net_Logger_v1.7.apk.zip`](../../APK/GNSS_Net_Logger_v1.7.apk.zip)
 
 ---
 

@@ -543,8 +543,8 @@ private fun GnssPhysicsCard(m: GnssSecurityMetrics, isCs: Boolean) {
             )
             PhysicsMetricRow(
                 label = if (isCs) "Multipath indikátor / Skoky" else "Multipath count / Teleport jumps",
-                value = "${m.multipathCount} sat. / ${m.jumpEventsCount}×",
-                valueColor = if (m.jumpEventsCount > 0) RoseCritical else TextPrimaryDark
+                value = "${m.multipathCount} sat. / ${m.jumpsLast120s} (120s) / ${m.jumpEventsCount} (${if (isCs) "relace" else "session"})",
+                valueColor = if (m.jumpsLast120s > 0) RoseCritical else TextPrimaryDark
             )
             PhysicsMetricRow(
                 label = if (isCs) "IMU klidový test / Δh Baro" else "IMU stationary / Δh Baro",

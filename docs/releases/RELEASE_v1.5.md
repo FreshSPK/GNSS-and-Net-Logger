@@ -4,7 +4,7 @@
 **Release Title:** `GNSS & Net Logger v1.5 – Czech 3-Operator BTS Database (OpenCelliD & GSMweb), Real BTS Distance/Azimuth, OSM Tower Layer & v1.5 Exports`  
 **Author:** Ing. Jan Kufa, Ph.D. (Department of Radio Electronics, FEKT, VUT Brno)  
 **Repository:** [https://github.com/FreshSPK/GNSS-and-Net-Logger](https://github.com/FreshSPK/GNSS-and-Net-Logger)  
-**Asset:** `APK/GNSS_Net_Logger_v1.5.apk.zip`
+**Asset:** `APK/GNSS_Net_Logger_v1.5.apk.zip` (`../../APK/GNSS_Net_Logger_v1.5.apk.zip`)
 
 ---
 
@@ -35,4 +35,3 @@
 * **Vrstva BTS, režim „Jen BTS“ & klikací body na trase:** Přepínatelná vrstva na *Mapě* i samostatný režim **Jen BTS** (`TM`, `O2`, `VF`) s klikatelným detailem každého vysílače (všechny buňky, pásma, PCI, TAC, přímý proklik do DB), RF spojnicí a kliknutím na libovolný bod historické trasy pro zobrazení detailu vzorku.
 * **Posuvníky vzorkování, Android Zpět & ošetření Android HAL:** Plynulé posuvníky pro časový (`1–60 s`) a vzdálenostní krok (`5–200 m`), podpora systémového gesta **Zpět** napříč aplikací, čisté názvy operátorů a oddělená registrace `TelephonyCallback` + 12s cache pro Carrier Aggregation při omezení OEM HAL.
 * **Room DB v5 (`MIGRATION_4_5`) & Exporty v1.5:** Ukládá a vyváží `Sim1BtsLocation`, `Sim1BtsDistance_m`, `Sim1BtsAzimuth_deg` a `Sim2Bts*` v inspektoru *Historie* i v exportech **CSV / GPX 1.1 / GeoJSON**.
-

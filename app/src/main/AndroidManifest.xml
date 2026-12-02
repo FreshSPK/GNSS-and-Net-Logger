@@ -75,12 +75,15 @@
             android:exported="true">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.example.widget.ACTION_TOGGLE_LOGGING" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/telemetry_widget_info" />
         </receiver>
+
+        <receiver
+            android:name=".widget.WidgetToggleReceiver"
+            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

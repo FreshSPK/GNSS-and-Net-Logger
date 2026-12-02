@@ -57,11 +57,22 @@ class SignalLoggerApp : Application() {
                 language != "EN"
             }
         }
+
+        @Suppress("DEPRECATION")
+        fun getAppVersionName(context: Context): String {
+            return try {
+                val info = context.packageManager.getPackageInfo(context.packageName, 0)
+                info.versionName?.takeIf { it.isNotBlank() } ?: "1.11"
+            } catch (_: Exception) {
+                "1.11"
+            }
+        }
     }
 
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    val database by lazy { AppDatabase.getInstance(this) }
+    val database: AppDatabase
+        get() = AppDatabase.getInstance(this)
     val btsRepository by lazy { BtsRepository(this, database.btsDao(), database) }
     val cellularEngine by lazy { CellularTelemetryEngine(this, applicationScope) }
     val gnssEngine by lazy { GnssTelemetryEngine(this, applicationScope) }
@@ -89,11 +100,13 @@ class SignalLoggerApp : Application() {
     private var demoLoopJob: Job? = null
     private var chartFeedJob: Job? = null
 
+    val appVersionName: String by lazy { getAppVersionName(this) }
+
     override fun onCreate() {
         super.onCreate()
 
         // Configure osmdroid user agent & disk cache paths
-        Configuration.getInstance().userAgentValue = packageName
+        Configuration.getInstance().userAgentValue = "$packageName/$appVersionName"
         val osmDir = File(cacheDir, "osmdroid")
         if (!osmDir.exists()) osmDir.mkdirs()
         Configuration.getInstance().osmdroidBasePath = osmDir
@@ -157,6 +170,20 @@ class SignalLoggerApp : Application() {
         val rawGnssRinex = sp.getBoolean("raw_gnss_rinex_enabled", false)
         val localEnc = sp.getBoolean("local_encryption_enabled", false)
         val bioLock = sp.getBoolean("biometric_lock_enabled", false)
+        val offlineCacheMb = sp.getInt("offline_tile_cache_max_mb", 500).let {
+            if (it in setOf(200, 500, 1000)) it else 500
+        }
+        val mbtilesPath = sp.getString("imported_mbtiles_path", "") ?: ""
+        val mbtilesName = sp.getString("imported_mbtiles_name", "") ?: ""
+        val lockTimeoutSec = sp.getInt("lock_timeout_seconds", 0).let {
+            if (it in setOf(0, 60, 300)) it else 0
+        }
+        val hideRecents = sp.getBoolean("hide_in_recents", false)
+        val pingEnabled = sp.getBoolean("ping_enabled", true)
+        val pingHost = sp.getString("ping_host", "8.8.8.8")?.takeIf { it.isNotBlank() } ?: "8.8.8.8"
+        val sntpEnabled = sp.getBoolean("sntp_enabled", true)
+
+        applyTileCacheLimits(offlineCacheMb)
 
         val loaded = LoggingSettings(
             triggerMode = triggerMode,
@@ -188,33 +215,45 @@ class SignalLoggerApp : Application() {
             voiceAlertsEnabled = voiceAlertsEnabled,
             rawGnssRinexEnabled = rawGnssRinex,
             localEncryptionEnabled = localEnc,
-            biometricLockEnabled = bioLock
+            biometricLockEnabled = bioLock,
+            offlineTileCacheMaxMb = offlineCacheMb,
+            importedMbtilesPath = mbtilesPath,
+            importedMbtilesName = mbtilesName,
+            lockTimeoutSeconds = lockTimeoutSec,
+            hideInRecents = hideRecents,
+            pingEnabled = pingEnabled,
+            pingHost = pingHost,
+            sntpEnabled = sntpEnabled
         )
         _settings.value = loaded
         wasDemoMode = loaded.isDemoMode
 
-        // T2: Close any orphan open sessions left after process death / crash
-        applicationScope.launch(Dispatchers.IO) {
-            try {
-                val dao = database.telemetryDao()
-                val openSessions = dao.getOpenSessions()
-                for (session in openSessions) {
-                    val lastTs = dao.getLastRecordTimestampForSession(session.id)
-                    val cnt = dao.getRecordCountForSession(session.id)
-                    dao.updateSession(
-                        session.copy(
-                            endTimeMs = lastTs ?: session.startTimeMs,
-                            pointCount = cnt
+        // Initialize DB first so DbOpenState is known before background writes
+        val initialDb = database
+        if (AppDatabase.dbOpenState.value != AppDatabase.DbOpenState.KEY_UNAVAILABLE) {
+            // T2: Close any orphan open sessions left after process death / crash
+            applicationScope.launch(Dispatchers.IO) {
+                try {
+                    val dao = initialDb.telemetryDao()
+                    val openSessions = dao.getOpenSessions()
+                    for (session in openSessions) {
+                        val lastTs = dao.getLastRecordTimestampForSession(session.id)
+                        val cnt = dao.getRecordCountForSession(session.id)
+                        dao.updateSession(
+                            session.copy(
+                                endTimeMs = lastTs ?: session.startTimeMs,
+                                pointCount = cnt
+                            )
                         )
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {}
-        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {}
+            }
 
-        applicationScope.launch {
-            btsRepository.seedBundledSampleIfNeeded()
+            applicationScope.launch {
+                btsRepository.seedBundledSampleIfNeeded()
+            }
         }
 
         // S1: Provide cached async BTS density/TAC lookup to SecurityMonitorEngine
@@ -313,6 +352,11 @@ class SignalLoggerApp : Application() {
             soundMode = loaded.alertSoundMode,
             isCs = resolveIsCs(loaded.language)
         )
+        securityEngine.configureNetworkOptions(
+            pingEnabled = loaded.pingEnabled && loaded.fieldsSelection.logPing,
+            sntpEnabled = loaded.sntpEnabled
+        )
+        com.example.bts.BtsGeocoder.setAppVersion(getAppVersionName(this))
         applicationScope.launch {
             externalGnssEngine.state.collect { extState ->
                 securityEngine.setExternalGnssState(extState)
@@ -326,6 +370,7 @@ class SignalLoggerApp : Application() {
         environmentEngine.setQnh(loaded.qnhHpa)
         cellularEngine.setTaMultiplierMode(loaded.taMultiplierMode)
         cellularEngine.setPingIntervalMs(loaded.pingIntervalMs)
+        cellularEngine.setPingHost(loaded.pingHost)
         cellularEngine.setNrGnbIdLenByPlmn(loaded.nrGnbIdLenByPlmn)
         reconcileEngines()
     }
@@ -421,7 +466,12 @@ class SignalLoggerApp : Application() {
 
         cellularEngine.setActivityContext(isUiInForeground, loggingActive)
         cellularEngine.setPingIntervalMs(current.pingIntervalMs)
+        cellularEngine.setPingHost(current.pingHost)
         cellularEngine.setNrGnbIdLenByPlmn(current.nrGnbIdLenByPlmn)
+        securityEngine.configureNetworkOptions(
+            pingEnabled = current.pingEnabled && current.fieldsSelection.logPing,
+            sntpEnabled = current.sntpEnabled
+        )
         environmentEngine.setLowPowerMode(!isUiInForeground)
 
         if (isLiveNow) {
@@ -429,7 +479,7 @@ class SignalLoggerApp : Application() {
                 securityEngine.resetSessionBaselines(preserveNtp = true)
             }
             cellularEngine.setTaMultiplierMode(current.taMultiplierMode)
-            cellularEngine.setPingEnabled(current.fieldsSelection.logPing)
+            cellularEngine.setPingEnabled(current.pingEnabled && current.fieldsSelection.logPing)
             cellularEngine.start()
             gnssEngine.start()
             environmentEngine.start()
@@ -629,11 +679,21 @@ class SignalLoggerApp : Application() {
             .putBoolean("raw_gnss_rinex_enabled", newSettings.rawGnssRinexEnabled)
             .putBoolean("local_encryption_enabled", newSettings.localEncryptionEnabled)
             .putBoolean("biometric_lock_enabled", newSettings.biometricLockEnabled)
+            .putInt("offline_tile_cache_max_mb", newSettings.offlineTileCacheMaxMb)
+            .putString("imported_mbtiles_path", newSettings.importedMbtilesPath)
+            .putString("imported_mbtiles_name", newSettings.importedMbtilesName)
+            .putInt("lock_timeout_seconds", newSettings.lockTimeoutSeconds)
+            .putBoolean("hide_in_recents", newSettings.hideInRecents)
+            .putBoolean("ping_enabled", newSettings.pingEnabled)
+            .putString("ping_host", newSettings.pingHost)
+            .putBoolean("sntp_enabled", newSettings.sntpEnabled)
             .apply()
 
+        applyTileCacheLimits(newSettings.offlineTileCacheMaxMb)
         environmentEngine.setQnh(newSettings.qnhHpa)
         cellularEngine.setTaMultiplierMode(newSettings.taMultiplierMode)
         cellularEngine.setPingIntervalMs(newSettings.pingIntervalMs)
+        cellularEngine.setPingHost(newSettings.pingHost)
         cellularEngine.setNrGnbIdLenByPlmn(newSettings.nrGnbIdLenByPlmn)
         securityEngine.configureSettings(
             profile = newSettings.environmentProfile,
@@ -642,7 +702,18 @@ class SignalLoggerApp : Application() {
             soundMode = newSettings.alertSoundMode,
             isCs = resolveIsCs(newSettings.language)
         )
+        securityEngine.configureNetworkOptions(
+            pingEnabled = newSettings.pingEnabled && newSettings.fieldsSelection.logPing,
+            sntpEnabled = newSettings.sntpEnabled
+        )
         reconcileEngines()
+    }
+
+    private fun applyTileCacheLimits(maxMb: Int) {
+        val clampedMb = maxMb.coerceIn(50, 2000).toLong()
+        val maxBytes = clampedMb * 1024L * 1024L
+        Configuration.getInstance().tileFileSystemCacheMaxBytes = maxBytes
+        Configuration.getInstance().tileFileSystemCacheTrimBytes = (maxBytes * 80L) / 100L
     }
 
     @Synchronized

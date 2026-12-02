@@ -9,4 +9,8 @@
     <exclude domain="database" path="signal_gnss_logger.db"/>
     <exclude domain="database" path="signal_gnss_logger.db-wal"/>
     <exclude domain="database" path="signal_gnss_logger.db-shm"/>
+    <exclude domain="file" path="db_backup/"/>
+    <exclude domain="file" path="pre_restore_backup/"/>
+    <exclude domain="file" path="raw_gnss/"/>
+    <exclude domain="sharedpref" path="signal_logger_crypto_vault.xml"/>
 </full-backup-content>

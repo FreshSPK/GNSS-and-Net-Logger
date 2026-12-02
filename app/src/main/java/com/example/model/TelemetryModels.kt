@@ -119,6 +119,7 @@ data class BtsMatchInfo(
     val dbBand: String,
     val gsmCid: String = "",
     val updatedDate: String = "",
+    val importedAtMs: Long = 0L,
     val districtCode: String = "",
     val locationName: String = "",
     val latitude: Double? = null,
@@ -321,5 +322,14 @@ data class LoggingSettings(
     val voiceAlertsEnabled: Boolean = false,
     val rawGnssRinexEnabled: Boolean = false,
     val localEncryptionEnabled: Boolean = false,
-    val biometricLockEnabled: Boolean = false
+    val biometricLockEnabled: Boolean = false,
+    // v1.11 New Settings (A7, A12, A16)
+    val offlineTileCacheMaxMb: Int = 500, // 200, 500, 1000
+    val importedMbtilesPath: String = "",
+    val importedMbtilesName: String = "",
+    val lockTimeoutSeconds: Int = 0, // 0 = immediate, 60 = 1 min, 300 = 5 min
+    val hideInRecents: Boolean = false, // FLAG_SECURE
+    val pingEnabled: Boolean = true,
+    val pingHost: String = "8.8.8.8",
+    val sntpEnabled: Boolean = true
 )

@@ -151,6 +151,9 @@ object GeohashUtils {
  * or CI conflicts with different PCI/TAC/ARFCN (CRITICAL).
  */
 object LearnedCellEvaluator {
+    private const val DAY_MS = 86_400_000L
+    private const val CONFLICT_MAX_AGE_MS = 180L * DAY_MS
+
     fun evaluate(
         plmn: String,
         ciLong: Long?,
@@ -158,24 +161,34 @@ object LearnedCellEvaluator {
         tac: Int,
         arfcn: Int,
         areaObs: List<com.example.data.db.CellObservationEntity>,
-        sameCiObs: List<com.example.data.db.CellObservationEntity>
+        sameCiObs: List<com.example.data.db.CellObservationEntity>,
+        nowMs: Long = System.currentTimeMillis()
     ): LearnedCellCheckResult {
         if (plmn.isBlank()) return LearnedCellCheckResult()
 
-        // 1. Check same CI with conflicting PCI / TAC / ARFCN across observations -> CRITICAL
+        // 1. Check same CI with conflicting PCI / TAC / ARFCN across recent, established (seenDays >= 2) observations
+        val cutoffMs = nowMs - CONFLICT_MAX_AGE_MS
         val conflict = if (ciLong != null && ciLong > 0L && sameCiObs.isNotEmpty()) {
             sameCiObs.any { prev ->
-                (pci >= 0 && prev.pci >= 0 && prev.pci != pci) ||
-                    (tac > 0 && prev.tac > 0 && prev.tac != tac) ||
-                    (arfcn > 0 && prev.arfcn > 0 && prev.arfcn != arfcn)
+                prev.seenDays >= 2 &&
+                    prev.lastSeenMs >= cutoffMs &&
+                    (
+                        (pci >= 0 && prev.pci >= 0 && prev.pci != pci) ||
+                            (tac > 0 && prev.tac > 0 && prev.tac != tac) ||
+                            (arfcn > 0 && prev.arfcn > 0 && prev.arfcn != arfcn)
+                        )
             }
         } else false
 
-        // 2. Check whether grid+neighbors has >= 5 history sessions/buckets and serving cell never seen there
-        val distinctBuckets = areaObs.map { it.firstSeenMs / (30 * 60_000L) }.distinct().size
-        val hasEnoughHistory = distinctBuckets >= 5 || areaObs.count { it.seenCount >= 2 } >= 5 || areaObs.size >= 10
+        // 2. Area has enough history only when >= 5 distinct calendar days of observations exist;
+        //    only cells with seenDays >= 2 count as "known" in the area.
+        val distinctDays = areaObs.map { obs ->
+            if (obs.lastSeenDay > 0L) obs.lastSeenDay else (obs.lastSeenMs / DAY_MS)
+        }.distinct().size
+        val hasEnoughHistory = distinctDays >= 5
         val unknown = if (hasEnoughHistory && (ciLong != null || pci >= 0)) {
             val seenInArea = areaObs.any { obs ->
+                if (obs.seenDays < 2) return@any false
                 val ciMatches = ciLong != null && ciLong > 0L && obs.ci == ciLong
                 val radioMatches = pci >= 0 && obs.pci == pci && (arfcn <= 0 || obs.arfcn <= 0 || obs.arfcn == arfcn)
                 ciMatches || radioMatches

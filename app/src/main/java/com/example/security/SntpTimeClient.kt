@@ -19,7 +19,8 @@ data class SntpSyncResult(
     val rttMs: Long,
     val stratum: Int,
     val syncedAtEpochMs: Long,
-    val validServersCount: Int = 1
+    val validServersCount: Int = 1,
+    val spreadMs: Long? = null
 )
 
 object SntpTimeClient {
@@ -31,10 +32,10 @@ object SntpTimeClient {
     private const val OFFSET_1900_TO_1970_SEC = 2208988800L
 
     private val defaultServers = listOf(
-        "time.google.com",
         "tik.cesnet.cz",
+        "tak.cesnet.cz",
         "time.cloudflare.com",
-        "pool.ntp.org"
+        "cz.pool.ntp.org"
     )
 
     suspend fun syncTime(
@@ -75,7 +76,10 @@ object SntpTimeClient {
                 rttMs = (a.rttMs + b.rttMs) / 2L
             )
         }
-        Result.success(chosen.copy(validServersCount = successes.size))
+        val spreadMs = if (sorted.size >= 2) {
+            (sorted.last().offsetFromElapsedMs - sorted.first().offsetFromElapsedMs).coerceAtLeast(0L)
+        } else null
+        Result.success(chosen.copy(validServersCount = successes.size, spreadMs = spreadMs))
     }
 
     private suspend fun queryServerWithDnsTimeout(host: String, timeoutMs: Int): Result<SntpSyncResult> {

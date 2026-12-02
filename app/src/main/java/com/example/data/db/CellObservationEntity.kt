@@ -22,5 +22,7 @@ data class CellObservationEntity(
     val firstSeenMs: Long,
     val lastSeenMs: Long,
     val seenCount: Int = 1,
-    val maxRsrp: Int? = null
+    val maxRsrp: Int? = null,
+    val seenDays: Int = 1,
+    val lastSeenDay: Long = 0L
 )

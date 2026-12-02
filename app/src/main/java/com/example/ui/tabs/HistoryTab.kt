@@ -812,6 +812,17 @@ fun SessionDetailInspector(
                             color = AmberWarning
                         )
                     }
+                    if (summary.legacySnapshotCount > 0) {
+                        Text(
+                            text = if (isCs) {
+                                "Pozn.: Starší relace/záznamy bez kompletního snapshotu (${summary.legacySnapshotCount}) jsou orientační."
+                            } else {
+                                "Note: Older records without complete v1.11 snapshot (${summary.legacySnapshotCount}) are approximate."
+                            },
+                            fontSize = 11.sp,
+                            color = AmberWarning
+                        )
+                    }
                 }
             },
             confirmButton = {

@@ -303,6 +303,15 @@ class TelemetryLoggingService : Service() {
             _isLogging.value = false
             stopSelf()
             false
+        } catch (_: IllegalStateException) {
+            _serviceError.value = if (isCs) {
+                "Systém zablokoval spuštění služby na pozadí. Otevřete prosím aplikaci a spusťte záznam z popředí."
+            } else {
+                "Background foreground-service start was blocked by the OS. Please open the app to start logging."
+            }
+            _isLogging.value = false
+            stopSelf()
+            false
         }
     }
 
@@ -682,20 +691,43 @@ class TelemetryLoggingService : Service() {
             }
         }
 
-        // F1: Upsert learned cells into Room (throttled ~3s) when GNSS fix is valid
+        // F1: Upsert learned cells into Room (throttled ~3s) when GNSS fix is valid;
+        // A6: never learn cells while on 2G or when RF/IMSI/unknown/TA checks are >= WARNING
         if (!currentSettings.isDemoMode && gnss.hasFix && (gnss.latitude != 0.0 || gnss.longitude != 0.0) &&
             elapsedNow - lastLearnedCellUpsertElapsedMs >= 3_000L
         ) {
             lastLearnedCellUpsertElapsedMs = elapsedNow
             val gridId = GeohashUtils.encode(gnss.latitude, gnss.longitude, 6)
+            val obsDay = now / 86_400_000L
             val obsList = buildList {
                 fun collectSimObs(sim: com.example.model.SimCellInfo) {
                     if (!sim.isServing || sim.networkGen == "Searching") return
+                    val rat = SessionAnalytics.normalizeRatGroup(sim.networkGen)
+                    if (rat == "2G" ||
+                        sim.networkGen.contains("2G", ignoreCase = true) ||
+                        sim.networkGen.contains("GSM", ignoreCase = true) ||
+                        sim.networkGen.contains("GPRS", ignoreCase = true) ||
+                        sim.networkGen.contains("EDGE", ignoreCase = true)
+                    ) {
+                        return
+                    }
+                    val simTag = "sim${sim.slotIndex + 1}"
+                    val blockedIds = setOf(
+                        "${simTag}_imsi_catcher",
+                        "${simTag}_unknown_cell",
+                        "${simTag}_power_vs_ta",
+                        "${simTag}_ta_vs_bts"
+                    )
+                    val hasActiveWarning = sec.checks.any { chk ->
+                        chk.id in blockedIds &&
+                            (chk.severity == ThreatSeverity.WARNING || chk.severity == ThreatSeverity.CRITICAL)
+                    }
+                    if (hasActiveWarning) return
+
                     val plmn = BtsGeoUtils.normalizeCzechOperatorPlmn(sim.plmn)
                         ?: BtsGeoUtils.normalizeCzechOperatorPlmn(sim.operatorAlpha)
                         ?: sim.plmn.filter { it.isDigit() }.takeIf { it.length >= 5 }
                         ?: return
-                    val rat = SessionAnalytics.normalizeRatGroup(sim.networkGen)
                     val ciLong = sim.ci.toLongOrNull() ?: -1L
                     val tacInt = sim.tac.toIntOrNull() ?: 0
                     if (ciLong > 0L || sim.pci >= 0) {
@@ -711,7 +743,9 @@ class TelemetryLoggingService : Service() {
                                 firstSeenMs = now,
                                 lastSeenMs = now,
                                 seenCount = 1,
-                                maxRsrp = sim.rsrp
+                                maxRsrp = sim.rsrp,
+                                seenDays = 1,
+                                lastSeenDay = obsDay
                             )
                         )
                     }
@@ -729,7 +763,9 @@ class TelemetryLoggingService : Service() {
                                     firstSeenMs = now,
                                     lastSeenMs = now,
                                     seenCount = 1,
-                                    maxRsrp = n.rsrp
+                                    maxRsrp = n.rsrp,
+                                    seenDays = 1,
+                                    lastSeenDay = obsDay
                                 )
                             )
                         }
@@ -742,6 +778,8 @@ class TelemetryLoggingService : Service() {
                 serviceScope.launch(Dispatchers.IO) {
                     try {
                         app.database.cellObservationDao().upsertObservations(obsList)
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (_: Exception) {}
                 }
             }

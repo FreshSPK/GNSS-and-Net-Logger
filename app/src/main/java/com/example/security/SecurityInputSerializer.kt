@@ -20,7 +20,8 @@ data class SessionReEvaluationSummary(
     val unchangedAlarmsCount: Int,
     val addedByCheck: Map<String, Int>,
     val removedByCheck: Map<String, Int>,
-    val checkTitles: Map<String, Pair<String, String>>
+    val checkTitles: Map<String, Pair<String, String>>,
+    val legacySnapshotCount: Int = 0
 )
 
 /**
@@ -87,6 +88,12 @@ object SecurityInputSerializer {
                 result.gnssMetrics.nmeaVsLocationDistM?.let { put("nmeaDist", it) }
                 ctx.externalGnssDistM?.let { put("extGnssDist", it) }
                 ctx.externalGnssTimeDiffMs?.let { put("extGnssTimeDiff", it) }
+                put("l1only10s", ctx.l1OnlySustained10s)
+                put("cdrop10s", ctx.constellationDropSustained10s)
+                put("adr15s", ctx.adrMissingSustained15s)
+                put("ext3", ctx.externalGnssMismatchSustained3Epochs)
+                put("extTime3", ctx.externalGnssTimeSkewSustained3Epochs)
+                ctx.nmeaMismatchConsecutiveEpochs?.let { put("nmeaEp", it) }
             }
             root.put("gnss", gObj)
 
@@ -95,6 +102,7 @@ object SecurityInputSerializer {
                 result.timeDiagnostics.gnssMinusNtpMs?.let { put("gnssNtp", it) }
                 result.timeDiagnostics.systemMinusNtpMs?.let { put("sysNtp", it) }
                 result.timeDiagnostics.gnssMinusSystemMs?.let { put("gnssSys", it) }
+                result.timeDiagnostics.ntpSpreadMs?.let { put("ntpSpread", it) }
                 put("clockDiscDelta", ctx.inFixClockDiscontinuityJumps ?: 0)
                 gnss.clockDriftNanosPerSec?.let { put("drift", it) }
                 put("hasClock", gnss.hasGnssClockData)
@@ -102,7 +110,16 @@ object SecurityInputSerializer {
             }
             root.put("time", tObj)
 
-            fun simJson(sim: SimCellInfo, rf: SimRfSecurityMetrics, tac2m: Int, taDrop: Boolean): JSONObject =
+            fun simJson(
+                sim: SimCellInfo,
+                rf: SimRfSecurityMetrics,
+                tac2m: Int,
+                taDrop: Boolean,
+                fspl5s: Boolean,
+                jam5s: Boolean,
+                denseUnk: Boolean,
+                tac5km: Boolean
+            ): JSONObject =
                 JSONObject().apply {
                     put("serving", sim.isServing)
                     put("op", sim.operatorAlpha)
@@ -125,22 +142,57 @@ object SecurityInputSerializer {
                     sim.btsMatch?.fsplDb?.let { put("fsplDb", it) }
                     sim.btsMatch?.coordSource?.let { put("btsSrc", it) }
                     sim.btsMatch?.matchType?.let { put("btsMatchType", it) }
+                    sim.btsMatch?.updatedDate?.takeIf { it.isNotBlank() }?.let { put("btsUpd", it) }
+                    sim.btsMatch?.importedAtMs?.takeIf { it > 0L }?.let { put("btsImpMs", it) }
                     put("hasMatch", sim.btsMatch != null)
                     put("pciMis", sim.btsMatch?.pciMismatch == true)
                     put("tacMis", sim.btsMatch?.tacMismatch == true)
                     put("neigh", sim.neighbors.size)
                     put("tac2m", tac2m)
                     put("taDrop", taDrop)
+                    put("fspl5s", fspl5s)
+                    put("jam5s", jam5s)
+                    put("dense", denseUnk)
+                    put("tac5km", tac5km)
                     put("rssiGap", rf.rssiMinusRsrpGapDb ?: JSONObject.NULL)
                 }
 
-            root.put("sim1", simJson(cellular.sim1, result.sim1RfMetrics, ctx.sim1TacChanges2Min, ctx.stationaryTaDropDetectedSim1))
-            root.put("sim2", simJson(cellular.sim2, result.sim2RfMetrics, ctx.sim2TacChanges2Min, ctx.stationaryTaDropDetectedSim2))
+            root.put(
+                "sim1",
+                simJson(
+                    cellular.sim1,
+                    result.sim1RfMetrics,
+                    ctx.sim1TacChanges2Min,
+                    ctx.stationaryTaDropDetectedSim1,
+                    ctx.sim1PowerVsTaFsplSustained5s,
+                    ctx.sim1RfJamCriticalSustained5s,
+                    ctx.sim1UnknownInDenseDb,
+                    ctx.sim1TacNotInDbNear5km
+                )
+            )
+            root.put(
+                "sim2",
+                simJson(
+                    cellular.sim2,
+                    result.sim2RfMetrics,
+                    ctx.sim2TacChanges2Min,
+                    ctx.stationaryTaDropDetectedSim2,
+                    ctx.sim2PowerVsTaFsplSustained5s,
+                    ctx.sim2RfJamCriticalSustained5s,
+                    ctx.sim2UnknownInDenseDb,
+                    ctx.sim2TacNotInDbNear5km
+                )
+            )
             root.put("s1Unk", ctx.sim1LearnedUnknown)
             root.put("s1Conf", ctx.sim1LearnedConflict)
             root.put("s2Unk", ctx.sim2LearnedUnknown)
             root.put("s2Conf", ctx.sim2LearnedConflict)
             root.put("sites2km", ctx.btsSitesWithin2km)
+            root.put("djam10s", ctx.dualSimJamSustained10s)
+            root.put("dnsChg", ctx.dnsChangedWithinPlmn)
+            root.put("validated", ctx.hasValidatedInternet)
+            root.put("pingEval", ctx.pingEvaluated)
+            root.put("vSnap", 11)
 
             val sevObj = JSONObject()
             for (c in result.checks) {
@@ -266,16 +318,18 @@ object SecurityInputSerializer {
 
         val gnssNtp = tObj?.optLong("gnssNtp", Long.MIN_VALUE)?.takeIf { it != Long.MIN_VALUE } ?: record.gnssMinusNtpMs
         val sysNtp = tObj?.optLong("sysNtp", Long.MIN_VALUE)?.takeIf { it != Long.MIN_VALUE } ?: 0L
+        val ntpSpread = tObj?.optLong("ntpSpread", Long.MIN_VALUE)?.takeIf { it != Long.MIN_VALUE }
         val timeBase = 1_700_000_000_000L
         val timeDiag = if (gnssNtp != null) {
             TimeSyncDiagnostics(
                 ntpTimeMs = timeBase,
                 systemTimeMs = timeBase + sysNtp,
                 gnssFixTimeMs = timeBase + gnssNtp,
-                gnssHardwareUtcMs = timeBase + gnssNtp
+                gnssHardwareUtcMs = timeBase + gnssNtp,
+                ntpSpreadMs = ntpSpread
             )
         } else {
-            TimeSyncDiagnostics(ntpTimeMs = null, systemTimeMs = timeBase)
+            TimeSyncDiagnostics(ntpTimeMs = null, systemTimeMs = timeBase, ntpSpreadMs = ntpSpread)
         }
 
         fun buildSim(slot: Int, obj: JSONObject?): SimCellInfo {
@@ -303,7 +357,7 @@ object SecurityInputSerializer {
             val btsSrc = obj?.optString("btsSrc", "").orEmpty()
             val matchType = obj?.optString("btsMatchType", "CI").orEmpty().ifBlank { "CI" }
             val hasMatch = obj?.optBoolean("hasMatch", btsDist != null) ?: (btsDist != null)
-            val neighCnt = obj?.optInt("neigh", 1) ?: 1
+            val neighCnt = obj?.optInt("neigh", 0) ?: 1
             val serving = obj?.optBoolean("serving", gen.isNotBlank() && gen != "Searching" && gen != "No Service")
                 ?: (gen.isNotBlank() && gen != "Searching" && gen != "No Service")
 
@@ -317,18 +371,20 @@ object SecurityInputSerializer {
                     dbPci = pci,
                     dbTac = tac.toIntOrNull() ?: 0,
                     dbBand = if (isS1) record.sim1Band else record.sim2Band,
+                    updatedDate = obj?.optString("btsUpd", "").orEmpty(),
                     locationName = if (isS1) record.sim1BtsLocation else record.sim2BtsLocation,
                     coordSource = btsSrc,
                     distanceMeters = btsDist,
                     fsplDb = fsplDb,
                     matchType = matchType,
                     pciMismatch = obj?.optBoolean("pciMis", false) == true,
-                    tacMismatch = obj?.optBoolean("tacMis", false) == true
+                    tacMismatch = obj?.optBoolean("tacMis", false) == true,
+                    importedAtMs = obj?.optLong("btsImpMs", 0L) ?: 0L
                 )
             } else null
 
             val synthNeighbors = List(neighCnt.coerceIn(0, 6)) {
-                CellNeighbor(gen, pci + it + 1, arfcn, "", (rsrp ?: -95) - 10, 10)
+                CellNeighbor(gen, -1, arfcn, "", -110, 0)
             }
 
             return SimCellInfo(
@@ -386,6 +442,24 @@ object SecurityInputSerializer {
             stationaryTaDropDetectedSim2 = s2Obj?.optBoolean("taDrop", false) == true,
             externalGnssDistM = gObj?.optDouble("extGnssDist", Double.NaN)?.takeIf { it.isFinite() },
             externalGnssTimeDiffMs = gObj?.optLong("extGnssTimeDiff", Long.MIN_VALUE)?.takeIf { it != Long.MIN_VALUE },
+            nmeaMismatchConsecutiveEpochs = gObj?.optNullableInt("nmeaEp") ?: 0,
+            l1OnlySustained10s = gObj?.optBoolean("l1only10s", false) == true,
+            constellationDropSustained10s = gObj?.optBoolean("cdrop10s", false) == true,
+            adrMissingSustained15s = gObj?.optBoolean("adr15s", false) == true,
+            sim1PowerVsTaFsplSustained5s = s1Obj?.optBoolean("fspl5s", false) == true,
+            sim2PowerVsTaFsplSustained5s = s2Obj?.optBoolean("fspl5s", false) == true,
+            sim1RfJamCriticalSustained5s = s1Obj?.optBoolean("jam5s", false) == true,
+            sim2RfJamCriticalSustained5s = s2Obj?.optBoolean("jam5s", false) == true,
+            dualSimJamSustained10s = root?.optBoolean("djam10s", false) == true,
+            sim1UnknownInDenseDb = s1Obj?.optBoolean("dense", false) == true,
+            sim2UnknownInDenseDb = s2Obj?.optBoolean("dense", false) == true,
+            sim1TacNotInDbNear5km = s1Obj?.optBoolean("tac5km", false) == true,
+            sim2TacNotInDbNear5km = s2Obj?.optBoolean("tac5km", false) == true,
+            dnsChangedWithinPlmn = root?.optBoolean("dnsChg", false) == true,
+            hasValidatedInternet = root?.optBoolean("validated", true) ?: true,
+            externalGnssMismatchSustained3Epochs = gObj?.optBoolean("ext3", false) == true,
+            externalGnssTimeSkewSustained3Epochs = gObj?.optBoolean("extTime3", false) == true,
+            pingEvaluated = root?.optBoolean("pingEval", true) ?: true,
             sim1LearnedUnknown = root?.optBoolean("s1Unk", false) == true,
             sim1LearnedConflict = root?.optBoolean("s1Conf", false) == true,
             sim2LearnedUnknown = root?.optBoolean("s2Unk", false) == true,
@@ -414,6 +488,7 @@ object SecurityInputSerializer {
         var added = 0
         var removed = 0
         var unchanged = 0
+        var legacyCount = 0
         val addedByCheck = LinkedHashMap<String, Int>()
         val removedByCheck = LinkedHashMap<String, Int>()
         val titles = LinkedHashMap<String, Pair<String, String>>()
@@ -421,6 +496,9 @@ object SecurityInputSerializer {
         for (rec in records) {
             if (rec.securityInputsJson.isBlank() && rec.securityRiskScore == null) continue
             evaluated++
+            if (!rec.securityInputsJson.contains("\"vSnap\"")) {
+                legacyCount++
+            }
             val (oldSevs, newState) = reEvaluateRecord(rec, profile, disabledCheckIds)
             for (chk in newState.checks) {
                 titles[chk.id] = chk.titleCs to chk.titleEn
@@ -444,7 +522,8 @@ object SecurityInputSerializer {
             unchangedAlarmsCount = unchanged,
             addedByCheck = addedByCheck,
             removedByCheck = removedByCheck,
-            checkTitles = titles
+            checkTitles = titles,
+            legacySnapshotCount = legacyCount
         )
     }
 

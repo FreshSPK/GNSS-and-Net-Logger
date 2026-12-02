@@ -114,6 +114,12 @@ class SecurityMonitorEngine(
     private var isDeepScanning: Boolean = false
     @Volatile
     private var lastDeepScanTimeMs: Long? = null
+    @Volatile
+    private var pingEnabled: Boolean = true
+    @Volatile
+    private var sntpEnabled: Boolean = true
+    @Volatile
+    private var ntpSpreadMs: Long? = null
 
     // Monotonic kinematics, GNSS speed, DNS & TAC windows (S2, S6, S17)
     private var imuStationarySinceElapsedMs: Long? = null
@@ -147,6 +153,7 @@ class SecurityMonitorEngine(
     private var gyroMismatchStreak: Int = 0
     private var nmeaMismatchStreak: Int = 0
     private var extGnssMismatchStreak: Int = 0
+    private var extGnssTimeSkewStreak: Int = 0
     private var lastTaCalEpochMs: Long = 0L
     private val freezeBaselineMap = HashMap<Pair<Int, Int>, SatTrackSample>()
     private val elevRingBySat = HashMap<Pair<Int, Int>, ArrayDeque<Pair<Long, Float>>>()
@@ -200,6 +207,36 @@ class SecurityMonitorEngine(
         alertHysteresisSeconds = hysteresisSeconds
         alertSoundMode = soundMode
         isCsLanguage = isCs
+    }
+
+    fun configureNetworkOptions(pingEnabled: Boolean, sntpEnabled: Boolean) {
+        this.pingEnabled = pingEnabled
+        val sntpChanged = this.sntpEnabled != sntpEnabled
+        this.sntpEnabled = sntpEnabled
+        if (!sntpEnabled && sntpChanged) {
+            isNtpSyncing = false
+            ntpOffsetFromElapsedMs = null
+            ntpServerName = "—"
+            ntpRttMs = null
+            ntpStratum = null
+            ntpValidServersCount = 0
+            ntpSpreadMs = null
+            ntpError = null
+            _securityState.update { cur ->
+                cur.copy(
+                    timeDiagnostics = cur.timeDiagnostics.copy(
+                        ntpTimeMs = null,
+                        ntpServer = "—",
+                        ntpRttMs = null,
+                        ntpStratum = null,
+                        ntpValidServersCount = 0,
+                        ntpSpreadMs = null,
+                        ntpError = null,
+                        isNtpSyncing = false
+                    )
+                )
+            }
+        }
     }
 
     fun setExternalGnssState(state: ExternalGnssState) {
@@ -276,6 +313,7 @@ class SecurityMonitorEngine(
             gyroMismatchStreak = 0
             nmeaMismatchStreak = 0
             extGnssMismatchStreak = 0
+            extGnssTimeSkewStreak = 0
             lastTaCalEpochMs = 0L
             freezeBaselineMap.clear()
             alertNotifier?.resetSessionState()
@@ -301,6 +339,7 @@ class SecurityMonitorEngine(
                 ntpRttMs = null
                 ntpStratum = null
                 ntpValidServersCount = 0
+                ntpSpreadMs = null
                 ntpError = null
                 lastNtpSyncEpochMs = null
                 lastNtpAttemptElapsedMs = 0L
@@ -332,6 +371,7 @@ class SecurityMonitorEngine(
     }
 
     fun syncNtpNow(force: Boolean = true) {
+        if (!sntpEnabled) return
         val nowElapsed = SystemClock.elapsedRealtime()
         if (!force && isNtpSyncing) return
         if (!force && ntpOffsetFromElapsedMs != null && nowElapsed - lastNtpAttemptElapsedMs < 60_000L) return
@@ -350,6 +390,7 @@ class SecurityMonitorEngine(
                 ntpRttMs = res.rttMs
                 ntpStratum = res.stratum
                 ntpValidServersCount = res.validServersCount
+                ntpSpreadMs = res.spreadMs
                 ntpError = null
                 lastNtpSyncEpochMs = res.syncedAtEpochMs
                 lastNtpSyncElapsedMs = SystemClock.elapsedRealtime()
@@ -365,6 +406,7 @@ class SecurityMonitorEngine(
                         ntpRttMs = ntpRttMs,
                         ntpStratum = ntpStratum,
                         ntpValidServersCount = ntpValidServersCount,
+                        ntpSpreadMs = ntpSpreadMs,
                         ntpError = ntpError,
                         lastNtpSyncEpochMs = lastNtpSyncEpochMs,
                         lastNtpSyncElapsedMs = lastNtpSyncElapsedMs,
@@ -384,8 +426,8 @@ class SecurityMonitorEngine(
         val nowElapsed = SystemClock.elapsedRealtime()
         val nowEpoch = System.currentTimeMillis()
 
-        // Auto-sync NTP periodically (every 60s) when live
-        if (!isDemoMode && (ntpOffsetFromElapsedMs == null || nowElapsed - lastNtpAttemptElapsedMs >= 60_000L)) {
+        // Auto-sync NTP periodically (every 60s) when live & SNTP enabled
+        if (!isDemoMode && sntpEnabled && (ntpOffsetFromElapsedMs == null || nowElapsed - lastNtpAttemptElapsedMs >= 60_000L)) {
             if (nowElapsed - lastNtpAttemptElapsedMs >= 15_000L) {
                 syncNtpNow(force = false)
             }
@@ -785,7 +827,7 @@ class SecurityMonitorEngine(
             learnedCellLookup?.invoke(cellular.sim2, gnss.latitude, gnss.longitude) ?: LearnedCellCheckResult()
         } else LearnedCellCheckResult()
 
-        // F6: External BT GNSS distance & UTC skew
+        // F6 & A10: External BT GNSS distance & modulo-day latency-compensated UTC skew (3 epochs > 1500ms)
         val ext = externalGnssState
         val extFresh = ext.isEnabled && ext.latitude != null && ext.longitude != null &&
             (nowElapsed - ext.lastUpdateElapsedMs <= 10_000L)
@@ -793,13 +835,21 @@ class SecurityMonitorEngine(
             BtsGeoUtils.haversineDistanceMeters(gnss.latitude, gnss.longitude, ext.latitude!!, ext.longitude!!)
         } else null
         val extTimeDiffMs = if (!isDemoMode && extFresh && ext.utcMs != null && alignedFixTimeMs != null) {
-            alignedFixTimeMs - ext.utcMs
+            val extAgeMs = (nowElapsed - ext.lastUpdateElapsedMs).coerceIn(0L, 15_000L)
+            val alignedExtUtcMs = ext.utcMs + extAgeMs
+            val dayMod = Math.floorMod(alignedFixTimeMs - alignedExtUtcMs, 86_400_000L)
+            if (dayMod > 43_200_000L) dayMod - 86_400_000L else dayMod
         } else null
         val extThreshM = max(30.0, 3.0 * gnss.horizontalAccuracyM.toDouble())
         if (extDistM != null && extDistM > extThreshM) {
             extGnssMismatchStreak++
         } else {
             extGnssMismatchStreak = 0
+        }
+        if (extTimeDiffMs != null && abs(extTimeDiffMs) > 1500L) {
+            extGnssTimeSkewStreak++
+        } else {
+            extGnssTimeSkewStreak = 0
         }
 
         // F13: Automatic TA Calibration sampling (throttled every 5s in live mode)
@@ -811,16 +861,22 @@ class SecurityMonitorEngine(
             }
         }
 
+        val effectiveNtpEnabled = isDemoMode || sntpEnabled
         val timeDiag = TimeSyncDiagnostics(
-            ntpTimeMs = effectiveNtpMs,
-            ntpServer = if (isDemoMode) "demo.ntp.vut.cz" else ntpServerName,
-            ntpRttMs = if (isDemoMode) 12L else ntpRttMs,
-            ntpStratum = if (isDemoMode) 2 else ntpStratum,
-            ntpValidServersCount = if (isDemoMode) 3 else ntpValidServersCount,
-            ntpError = if (isDemoMode) null else ntpError,
-            lastNtpSyncEpochMs = if (isDemoMode) nowEpoch else lastNtpSyncEpochMs,
-            lastNtpSyncElapsedMs = if (isDemoMode) nowElapsed else lastNtpSyncElapsedMs,
-            isNtpSyncing = !isDemoMode && isNtpSyncing,
+            ntpTimeMs = if (effectiveNtpEnabled) effectiveNtpMs else null,
+            ntpServer = when {
+                isDemoMode -> "demo.ntp.vut.cz"
+                !sntpEnabled -> "—"
+                else -> ntpServerName
+            },
+            ntpRttMs = if (isDemoMode) 12L else if (sntpEnabled) ntpRttMs else null,
+            ntpStratum = if (isDemoMode) 2 else if (sntpEnabled) ntpStratum else null,
+            ntpValidServersCount = if (isDemoMode) 3 else if (sntpEnabled) ntpValidServersCount else 0,
+            ntpSpreadMs = if (isDemoMode || !sntpEnabled) null else ntpSpreadMs,
+            ntpError = if (isDemoMode || !sntpEnabled) null else ntpError,
+            lastNtpSyncEpochMs = if (isDemoMode) nowEpoch else if (sntpEnabled) lastNtpSyncEpochMs else null,
+            lastNtpSyncElapsedMs = if (isDemoMode) nowElapsed else if (sntpEnabled) lastNtpSyncElapsedMs else null,
+            isNtpSyncing = !isDemoMode && sntpEnabled && isNtpSyncing,
             systemTimeMs = nowEpoch,
             gnssFixTimeMs = alignedFixTimeMs,
             gnssHardwareUtcMs = alignedHwUtcMs,
@@ -886,7 +942,9 @@ class SecurityMonitorEngine(
             sim1LearnedConflict = learned1.conflict,
             sim2LearnedUnknown = learned2.unknown,
             sim2LearnedConflict = learned2.conflict,
-            btsSitesWithin2km = sitesWithin2km
+            btsSitesWithin2km = sitesWithin2km,
+            externalGnssTimeSkewSustained3Epochs = extGnssTimeSkewStreak >= 3,
+            pingEvaluated = isDemoMode || pingEnabled
         )
 
         val evaluated = SecurityAnalyzer.evaluate(

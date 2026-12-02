@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
@@ -46,6 +47,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.analytics.SessionAnalytics
 import com.example.backup.AppBackupManager
 import com.example.bts.BtsGeoUtils
+import com.example.data.db.AppDatabase
 import com.example.data.db.LearnedCellStats
 import com.example.data.db.TelemetryRecord
 import com.example.export.Exporter
@@ -69,6 +71,7 @@ import com.example.ui.theme.TextSecondaryDark
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -88,6 +91,12 @@ enum class AppTab(val title: String, val icon: ImageVector) {
 
 class MainActivity : FragmentActivity() {
 
+    companion object {
+        const val EXTRA_START_LOGGING = "com.example.EXTRA_START_LOGGING"
+    }
+
+    private val startLoggingRequestSeq = MutableStateFlow(0)
+
     private fun openBatteryOptimizationSettings() {
         try {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
@@ -98,17 +107,45 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun restartAppProcess() {
+        val relaunch = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }
+        startActivity(relaunch)
+        finishAffinity()
+        if (!Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) {
+            Runtime.getRuntime().exit(0)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_START_LOGGING, false)) {
+            intent.removeExtra(EXTRA_START_LOGGING)
+            startLoggingRequestSeq.value += 1
+        }
+    }
+
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        if (intent?.getBooleanExtra(EXTRA_START_LOGGING, false) == true) {
+            intent.removeExtra(EXTRA_START_LOGGING)
+            startLoggingRequestSeq.value += 1
+        }
+
         val app = application as SignalLoggerApp
         val initialBioLocked = getSharedPreferences("signal_logger_prefs", MODE_PRIVATE)
-            .getBoolean("biometric_lock_enabled", false) && CryptoVaultManager.canUseBiometrics(this)
+            .getBoolean("biometric_lock_enabled", false)
 
         setContent {
             val settings by app.settings.collectAsStateWithLifecycle()
+            val dbOpenState by AppDatabase.dbOpenState.collectAsStateWithLifecycle()
+            val encryptionStatusMsg by AppDatabase.encryptionStatusMessage.collectAsStateWithLifecycle()
+            val startLoggingSeq by startLoggingRequestSeq.collectAsStateWithLifecycle()
             val gnssState by app.gnssEngine.gnssState.collectAsStateWithLifecycle()
             val cellularState by app.cellularEngine.cellularState.collectAsStateWithLifecycle()
             val envState by app.environmentEngine.envState.collectAsStateWithLifecycle()
@@ -133,6 +170,8 @@ class MainActivity : FragmentActivity() {
             val verdictStats by app.database.securityIncidentDao().observeVerdictStats().collectAsStateWithLifecycle(initialValue = emptyList())
 
             var isAppLocked by rememberSaveable { mutableStateOf(initialBioLocked) }
+            var lastStoppedElapsedMs by rememberSaveable { mutableStateOf(0L) }
+            var isAuthenticatingExternal by remember { mutableStateOf(false) }
             var bioAuthError by remember { mutableStateOf<String?>(null) }
             val biometricAvailable = remember { CryptoVaultManager.canUseBiometrics(this@MainActivity) }
 
@@ -142,6 +181,7 @@ class MainActivity : FragmentActivity() {
             var showBtsDatabaseDialog by rememberSaveable { mutableStateOf(false) }
             var btsDialogInitialQuery by rememberSaveable { mutableStateOf("") }
             var showExitConfirmDialog by rememberSaveable { mutableStateOf(false) }
+            var showDeleteDbConfirmDialog by remember { mutableStateOf(false) }
 
             var replayRecords by remember { mutableStateOf<List<TelemetryRecord>?>(null) }
             var replayState by remember { mutableStateOf<SessionReplayState?>(null) }
@@ -175,6 +215,12 @@ class MainActivity : FragmentActivity() {
                 TelemetryLoggingService.clearServiceError()
             }
 
+            LaunchedEffect(encryptionStatusMsg) {
+                val msg = encryptionStatusMsg ?: return@LaunchedEffect
+                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                AppDatabase.clearEncryptionStatusMessage()
+            }
+
             DisposableEffect(settings.keepScreenOn) {
                 if (settings.keepScreenOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -186,15 +232,44 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
+            DisposableEffect(settings.hideInRecents) {
+                if (settings.hideInRecents) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+                onDispose {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
             val coroutineScope = rememberCoroutineScope()
             val lifecycleOwner = LocalLifecycleOwner.current
 
-            // Lifecycle-aware sensor & GNSS pause when UI moves to background and no logging session is active
-            DisposableEffect(lifecycleOwner) {
+            // Lifecycle-aware sensor pause + lock timeout tracking (A12)
+            DisposableEffect(lifecycleOwner, settings.biometricLockEnabled, settings.lockTimeoutSeconds) {
                 val observer = LifecycleEventObserver { _, event ->
                     when (event) {
-                        Lifecycle.Event.ON_START -> app.setUiInForeground(true)
-                        Lifecycle.Event.ON_STOP -> app.setUiInForeground(false)
+                        Lifecycle.Event.ON_START -> {
+                            app.setUiInForeground(true)
+                            if (settings.biometricLockEnabled &&
+                                !isAppLocked &&
+                                !isAuthenticatingExternal &&
+                                lastStoppedElapsedMs > 0L
+                            ) {
+                                val elapsedMs = SystemClock.elapsedRealtime() - lastStoppedElapsedMs
+                                val timeoutMs = settings.lockTimeoutSeconds.coerceAtLeast(0) * 1000L
+                                if (elapsedMs >= timeoutMs) {
+                                    isAppLocked = true
+                                }
+                            }
+                        }
+                        Lifecycle.Event.ON_STOP -> {
+                            app.setUiInForeground(false)
+                            if (!isAuthenticatingExternal) {
+                                lastStoppedElapsedMs = SystemClock.elapsedRealtime()
+                            }
+                        }
                         else -> {}
                     }
                 }
@@ -207,25 +282,68 @@ class MainActivity : FragmentActivity() {
             val isCs = SignalLoggerApp.resolveIsCs(settings.language)
             val currentLang = if (isCs) "CS" else "EN"
 
+            val deviceCredentialLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.StartActivityForResult()
+            ) { result ->
+                isAuthenticatingExternal = false
+                if (result.resultCode == RESULT_OK) {
+                    bioAuthError = null
+                    isAppLocked = false
+                    lastStoppedElapsedMs = 0L
+                } else {
+                    bioAuthError = if (isCs) {
+                        "Ověření zámku zařízení bylo zrušeno nebo selhalo."
+                    } else {
+                        "Device credential verification cancelled or failed."
+                    }
+                }
+            }
+
             fun triggerBiometricUnlock() {
                 bioAuthError = null
-                CryptoVaultManager.authenticate(
-                    activity = this@MainActivity,
-                    title = if (isCs) "Odemknout GNSS & Net Logger" else "Unlock GNSS & Net Logger",
-                    subtitle = if (isCs) "Potvrďte totožnost pro přístup k měřením" else "Authenticate to access telemetry logs",
-                    negativeText = if (isCs) "Zrušit" else "Cancel",
-                    onSuccess = {
-                        bioAuthError = null
-                        isAppLocked = false
-                    },
-                    onError = { msg ->
-                        bioAuthError = msg
+                val title = if (isCs) "Odemknout GNSS & Net Logger" else "Unlock GNSS & Net Logger"
+                val subtitle = if (isCs) "Potvrďte totožnost pro přístup k měřením" else "Authenticate to access telemetry logs"
+                if (CryptoVaultManager.canUseBiometrics(this@MainActivity)) {
+                    CryptoVaultManager.authenticate(
+                        activity = this@MainActivity,
+                        title = title,
+                        subtitle = subtitle,
+                        negativeText = if (isCs) "Zrušit" else "Cancel",
+                        onSuccess = {
+                            bioAuthError = null
+                            isAppLocked = false
+                            lastStoppedElapsedMs = 0L
+                        },
+                        onError = { msg ->
+                            bioAuthError = msg
+                        }
+                    )
+                } else {
+                    val fallbackIntent = CryptoVaultManager.createConfirmDeviceCredentialIntent(
+                        context = this@MainActivity,
+                        title = title,
+                        subtitle = if (isCs) "Biometrie není k dispozici, zadejte zámek zařízení" else "Biometrics unavailable, enter device lock"
+                    )
+                    if (fallbackIntent != null) {
+                        isAuthenticatingExternal = true
+                        try {
+                            deviceCredentialLauncher.launch(fallbackIntent)
+                        } catch (t: Throwable) {
+                            isAuthenticatingExternal = false
+                            bioAuthError = t.message
+                        }
+                    } else {
+                        bioAuthError = if (isCs) {
+                            "Biometrie ani zámek zařízení nejsou v systému nastaveny. Nastavte PIN/vzorek/otisk v Nastavení systému."
+                        } else {
+                            "Biometrics and device lock are not configured. Set a screen lock in System Settings."
+                        }
                     }
-                )
+                }
             }
 
             LaunchedEffect(isAppLocked) {
-                if (isAppLocked) {
+                if (isAppLocked && dbOpenState != AppDatabase.DbOpenState.KEY_UNAVAILABLE) {
                     triggerBiometricUnlock()
                 }
             }
@@ -287,9 +405,10 @@ class MainActivity : FragmentActivity() {
                             restorePasswordInput = ""
                             Toast.makeText(
                                 this@MainActivity,
-                                if (isCs) "✓ Záloha obnovena (DB v${result.sourceDbVersion}). Restartujte aplikaci." else "✓ Backup restored (DB v${result.sourceDbVersion}). Please restart app.",
+                                if (isCs) "✓ Záloha obnovena (DB v${result.sourceDbVersion}). Restartuji aplikaci…" else "✓ Backup restored (DB v${result.sourceDbVersion}). Restarting app…",
                                 Toast.LENGTH_LONG
                             ).show()
+                            restartAppProcess()
                         }
                         AppBackupManager.RestoreResult.NeedsPassword -> {
                             pendingRestoreUri = uri
@@ -341,6 +460,36 @@ class MainActivity : FragmentActivity() {
             ) { uri ->
                 if (uri != null) {
                     runRestoreFromUri(uri, password = null)
+                }
+            }
+
+            val importMbtilesLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument()
+            ) { uri ->
+                if (uri == null) return@rememberLauncherForActivityResult
+                coroutineScope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        OfflineMapManager.importMbtilesFromUri(this@MainActivity, uri)
+                    }
+                    res.onSuccess { info ->
+                        app.updateSettings(
+                            settings.copy(
+                                importedMbtilesPath = info.path,
+                                importedMbtilesName = info.name
+                            )
+                        )
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "✓ Offline mapa ${info.name} importována" else "✓ Imported offline map ${info.name}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "Import offline mapy selhal: ${err.message}" else "Offline map import failed: ${err.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
 
@@ -530,6 +679,56 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
+            fun startLoggingFromForeground() {
+                val hasFineLoc = ContextCompat.checkSelfPermission(
+                    this@MainActivity,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!hasFineLoc) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (isCs) "Pro spuštění záznamu povolte přesnou polohu." else "Grant fine location permission to start logging.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    permissionLauncher.launch(requiredRuntimePermissions())
+                } else {
+                    val intent = Intent(this@MainActivity, TelemetryLoggingService::class.java).apply {
+                        action = TelemetryLoggingService.ACTION_START
+                    }
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            startForegroundService(intent)
+                        } else {
+                            startService(intent)
+                        }
+                    } catch (e: IllegalStateException) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "Záznam nelze spustit: ${e.message}" else "Cannot start logging: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (e: SecurityException) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (isCs) "Chybí oprávnění pro záznam: ${e.message}" else "Missing permission to start logging: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+
+            LaunchedEffect(startLoggingSeq, dbOpenState, isAppLocked) {
+                if (startLoggingSeq > 0 &&
+                    dbOpenState != AppDatabase.DbOpenState.KEY_UNAVAILABLE &&
+                    !isAppLocked
+                ) {
+                    startLoggingRequestSeq.value = 0
+                    if (!TelemetryLoggingService.isLogging.value) {
+                        startLoggingFromForeground()
+                    }
+                }
+            }
+
             val baseDensity = LocalDensity.current
             val scaledDensity = Density(
                 density = baseDensity.density,
@@ -538,6 +737,168 @@ class MainActivity : FragmentActivity() {
 
             CompositionLocalProvider(LocalDensity provides scaledDensity) {
             SignalLoggerTheme(darkTheme = true, highContrast = settings.highContrastMode) {
+                if (dbOpenState == AppDatabase.DbOpenState.KEY_UNAVAILABLE) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize().testTag("db_recovery_screen"),
+                        color = DarkSlate900
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(24.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = AmberWarning,
+                                modifier = Modifier.size(64.dp)
+                            )
+                            Spacer(modifier = Modifier.height(16.dp))
+                            Text(
+                                text = if (isCs) "Šifrovaná databáze je nedostupná" else "Encrypted Database Unavailable",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = if (isCs) {
+                                    "Klíč v Android Keystore nebyl nalezen nebo se změnil (např. po obnově z cloudu nebo změně zámku). Soubor databáze zůstal zachován beze změny."
+                                } else {
+                                    "The Android Keystore key is unavailable (e.g. after cloud restore or screen lock reset). Your database file was preserved intact."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondaryDark
+                            )
+                            Spacer(modifier = Modifier.height(24.dp))
+                            Button(
+                                onClick = {
+                                    coroutineScope.launch {
+                                        val reopenedState = withContext(Dispatchers.IO) {
+                                            AppDatabase.retryOpen(this@MainActivity)
+                                            AppDatabase.dbOpenState.value
+                                        }
+                                        if (reopenedState == AppDatabase.DbOpenState.READY) {
+                                            restartAppProcess()
+                                        } else {
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                if (isCs) "Klíč je stále nedostupný" else "Key is still unavailable",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("db_recovery_retry_button"),
+                                colors = ButtonDefaults.buttonColors(containerColor = EmeraldSignal, contentColor = DarkSlate900)
+                            ) {
+                                Text(if (isCs) "Zkusit znovu" else "Retry", fontWeight = FontWeight.Bold)
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    restoreBackupZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                                },
+                                modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("db_recovery_restore_button")
+                            ) {
+                                Text(if (isCs) "Obnovit ze zálohy (ZIP)" else "Restore from Backup (ZIP)")
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = { showDeleteDbConfirmDialog = true },
+                                modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("db_recovery_delete_button")
+                            ) {
+                                Text(
+                                    text = if (isCs) "Smazat lokální databázi a začít znovu" else "Delete Local Database & Reset",
+                                    color = RoseCritical
+                                )
+                            }
+                        }
+                    }
+
+                    if (showRestorePasswordDialog) {
+                        AlertDialog(
+                            onDismissRequest = { showRestorePasswordDialog = false },
+                            title = { Text(if (isCs) "Zašifrovaná záloha" else "Encrypted Backup") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = if (isCs) "Zadejte heslo použité při vytváření zálohy:" else "Enter password used when creating this backup:",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    OutlinedTextField(
+                                        value = restorePasswordInput,
+                                        onValueChange = { restorePasswordInput = it },
+                                        label = { Text(if (isCs) "Heslo" else "Password") },
+                                        singleLine = true,
+                                        visualTransformation = PasswordVisualTransformation(),
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        val uri = pendingRestoreUri ?: return@Button
+                                        runRestoreFromUri(uri, restorePasswordInput)
+                                    }
+                                ) {
+                                    Text(if (isCs) "Dešifrovat a obnovit" else "Decrypt & Restore")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = {
+                                    showRestorePasswordDialog = false
+                                    pendingRestoreUri = null
+                                    restorePasswordInput = ""
+                                }) {
+                                    Text(if (isCs) "Zrušit" else "Cancel")
+                                }
+                            }
+                        )
+                    }
+
+                    if (showDeleteDbConfirmDialog) {
+                        AlertDialog(
+                            onDismissRequest = { showDeleteDbConfirmDialog = false },
+                            title = { Text(if (isCs) "Smazat lokální databázi?" else "Delete Local Database?") },
+                            text = {
+                                Text(
+                                    if (isCs) {
+                                        "Nevratně odstraní lokální šifrovanou databázi a vytvoří novou prázdnou databázi."
+                                    } else {
+                                        "Permanently deletes the local encrypted database and resets to a fresh database."
+                                    }
+                                )
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showDeleteDbConfirmDialog = false
+                                        coroutineScope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                AppDatabase.deleteLocalDatabaseAndReset(this@MainActivity)
+                                            }
+                                            restartAppProcess()
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = RoseCritical)
+                                ) {
+                                    Text(if (isCs) "Smazat vše" else "Delete All")
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { showDeleteDbConfirmDialog = false }) {
+                                    Text(if (isCs) "Zrušit" else "Cancel")
+                                }
+                            }
+                        )
+                    }
+                    return@SignalLoggerTheme
+                }
+
                 if (isAppLocked) {
                     Surface(
                         modifier = Modifier.fillMaxSize().testTag("biometric_lock_screen"),
@@ -584,6 +945,25 @@ class MainActivity : FragmentActivity() {
                                     text = if (isCs) "Odemknout" else "Unlock",
                                     fontWeight = FontWeight.Bold
                                 )
+                            }
+                            if (!CryptoVaultManager.canUseBiometrics(this@MainActivity) &&
+                                !CryptoVaultManager.isDeviceSecure(this@MainActivity)
+                            ) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        try {
+                                            startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
+                                        } catch (_: Exception) {
+                                            try {
+                                                startActivity(Intent(Settings.ACTION_SETTINGS))
+                                            } catch (_: Exception) {}
+                                        }
+                                    },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text(if (isCs) "Nastavení zabezpečení" else "Security Settings")
+                                }
                             }
                         }
                     }
@@ -822,29 +1202,7 @@ class MainActivity : FragmentActivity() {
                                     handoverCountSim2 = handoverCountSim2,
                                     fieldsSelection = settings.fieldsSelection,
                                     lang = currentLang,
-                                    onStartLogging = {
-                                        val hasFineLoc = ContextCompat.checkSelfPermission(
-                                            this@MainActivity,
-                                            Manifest.permission.ACCESS_FINE_LOCATION
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (!hasFineLoc) {
-                                            Toast.makeText(
-                                                this@MainActivity,
-                                                if (isCs) "Pro spuštění záznamu povolte přesnou polohu." else "Grant fine location permission to start logging.",
-                                                Toast.LENGTH_LONG
-                                            ).show()
-                                            permissionLauncher.launch(requiredRuntimePermissions())
-                                        } else {
-                                            val intent = Intent(this@MainActivity, TelemetryLoggingService::class.java).apply {
-                                                action = TelemetryLoggingService.ACTION_START
-                                            }
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                                startForegroundService(intent)
-                                            } else {
-                                                startService(intent)
-                                            }
-                                        }
-                                    },
+                                    onStartLogging = { startLoggingFromForeground() },
                                     onPauseLogging = {
                                         val intent = Intent(this@MainActivity, TelemetryLoggingService::class.java).apply {
                                             action = TelemetryLoggingService.ACTION_PAUSE
@@ -1017,6 +1375,27 @@ class MainActivity : FragmentActivity() {
                                         exportCoverageGeoJsonLauncher.launch("GNSS_Coverage_${stamp}.geojson")
                                     },
                                     offlineMapOnly = settings.offlineMapOnly,
+                                    onToggleOfflineMapOnly = { enabled ->
+                                        app.updateSettings(settings.copy(offlineMapOnly = enabled))
+                                    },
+                                    offlineTileCacheMaxMb = settings.offlineTileCacheMaxMb,
+                                    onSelectTileCacheMaxMb = { mb ->
+                                        app.updateSettings(settings.copy(offlineTileCacheMaxMb = mb))
+                                    },
+                                    importedMbtilesPath = settings.importedMbtilesPath,
+                                    importedMbtilesName = settings.importedMbtilesName,
+                                    onImportMbtiles = {
+                                        importMbtilesLauncher.launch(arrayOf("*/*"))
+                                    },
+                                    onClearMbtiles = {
+                                        OfflineMapManager.deleteImportedMbtiles(settings.importedMbtilesPath)
+                                        app.updateSettings(settings.copy(importedMbtilesPath = "", importedMbtilesName = ""))
+                                    },
+                                    onClearOfflineCache = {
+                                        OfflineMapManager.clearAllTileCache(this@MainActivity)
+                                        offlineRegions = OfflineMapManager.getSavedRegions(this@MainActivity)
+                                        offlineCacheBytes = OfflineMapManager.getTotalCacheSizeBytes(this@MainActivity)
+                                    },
                                     replayState = replayState,
                                     onToggleReplayPlay = {
                                         replayState = replayState?.let { it.copy(isPlaying = !it.isPlaying) }
@@ -1233,8 +1612,38 @@ class MainActivity : FragmentActivity() {
                         learnedCellStats = learnedCellStats,
                         onClearLearnedCells = {
                             app.applicationScope.launch(Dispatchers.IO) {
-                                app.database.cellObservationDao().deleteAll()
-                                app.clearBtsDensityCache()
+                                try {
+                                    app.database.cellObservationDao().deleteAll()
+                                    app.clearBtsDensityCache()
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(this@MainActivity, e.message ?: "Error", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                        },
+                        onClearOldLearnedCells = {
+                            app.applicationScope.launch(Dispatchers.IO) {
+                                try {
+                                    val cutoffMs = System.currentTimeMillis() - 365L * 86_400_000L
+                                    val deleted = app.database.cellObservationDao().deleteOlderThan(cutoffMs)
+                                    app.clearBtsDensityCache()
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            if (isCs) "✓ Odstraněno $deleted starých pozorování buněk" else "✓ Deleted $deleted old cell observations",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(this@MainActivity, e.message ?: "Error", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             }
                         },
                         taCalStats = taCalStats,
@@ -1253,6 +1662,13 @@ class MainActivity : FragmentActivity() {
                             OfflineMapManager.clearAllTileCache(this@MainActivity)
                             offlineRegions = OfflineMapManager.getSavedRegions(this@MainActivity)
                             offlineCacheBytes = OfflineMapManager.getTotalCacheSizeBytes(this@MainActivity)
+                        },
+                        onImportMbtiles = {
+                            importMbtilesLauncher.launch(arrayOf("*/*"))
+                        },
+                        onClearMbtiles = {
+                            OfflineMapManager.deleteImportedMbtiles(settings.importedMbtilesPath)
+                            app.updateSettings(settings.copy(importedMbtilesPath = "", importedMbtilesName = ""))
                         },
                         pairedBtDevices = pairedBtDevices,
                         hasBtPermission = hasBtPermission,
@@ -1273,6 +1689,7 @@ class MainActivity : FragmentActivity() {
                             restoreBackupZipLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
                         },
                         biometricAvailable = biometricAvailable,
+                        isSqlCipherActive = AppDatabase.isSqlCipherHeader(getDatabasePath(AppDatabase.DB_NAME)),
                         onSaveSettings = { newSettings ->
                             app.updateSettings(newSettings)
                         }

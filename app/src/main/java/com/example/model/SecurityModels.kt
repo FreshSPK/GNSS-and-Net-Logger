@@ -65,7 +65,8 @@ data class TimeSyncDiagnostics(
     val clockDriftNanosPerSec: Double? = null,
     val clockBiasUncertaintyNanos: Double? = null,
     val ntpValidServersCount: Int = 0,
-    val lastNtpSyncElapsedMs: Long? = null
+    val lastNtpSyncElapsedMs: Long? = null,
+    val ntpSpreadMs: Long? = null
 )
 
 data class GnssSecurityMetrics(
@@ -142,7 +143,8 @@ data class SimRfSecurityMetrics(
     val isExactBtsPin: Boolean = false,
     val btsMatchType: String = "",
     val unknownCellInDenseDb: Boolean = false,
-    val tacNotInDbNear5km: Boolean = false
+    val tacNotInDbNear5km: Boolean = false,
+    val pingEvaluated: Boolean = true
 )
 
 enum class EnvironmentProfile(val labelCs: String, val labelEn: String) {

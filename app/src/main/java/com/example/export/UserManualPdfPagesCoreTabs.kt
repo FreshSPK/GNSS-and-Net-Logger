@@ -27,27 +27,27 @@ import com.example.export.ManualPdfStyle.withAlpha
 
 internal object UserManualPdfPagesCoreTabs {
 
-    fun drawPages7To11(
+    fun drawPages8To12(
         sink: UserManualPdfGenerator.ManualPageSink,
         isCs: Boolean,
         totalPages: Int
     ) {
-        drawPage7GnssTabAndSkyPlot(sink, isCs, totalPages)
-        drawPage8RawGnssAgcAndExternal(sink, isCs, totalPages)
-        drawPage9MapTabAndHeatmap(sink, isCs, totalPages)
-        drawPage10ChartsAndCompare(sink, isCs, totalPages)
-        drawPage11SpoofingShieldAndProfiles(sink, isCs, totalPages)
+        drawPage8GnssTabAndSkyPlot(sink, isCs, totalPages)
+        drawPage9RawGnssAgcAndExternal(sink, isCs, totalPages)
+        drawPage10MapTabAndHeatmap(sink, isCs, totalPages)
+        drawPage11ChartsAndCompare(sink, isCs, totalPages)
+        drawPage12SpoofingShieldAndProfiles(sink, isCs, totalPages)
     }
 
     // =========================================================================
-    // PAGE 7: Tab 3 (GNSS) — Constellations, L1+L5, DOP Math & SkyPlot (Fig. 3)
+    // PAGE 8: Tab 3 (GNSS) — Constellations, L1+L5, DOP Math & SkyPlot (Fig. 3)
     // =========================================================================
-    private fun drawPage7GnssTabAndSkyPlot(
+    private fun drawPage8GnssTabAndSkyPlot(
         sink: UserManualPdfGenerator.ManualPageSink,
         isCs: Boolean,
         totalPages: Int
     ) {
-        sink.drawPage(7, PAGE_WIDTH, PAGE_HEIGHT) { c ->
+        sink.drawPage(8, PAGE_WIDTH, PAGE_HEIGHT) { c ->
             c.drawColor(Color.WHITE)
             drawRunningHeader(
                 c,
@@ -70,12 +70,12 @@ internal object UserManualPdfPagesCoreTabs {
                 if (isCs) "Deduplikace L1 + L5/E5a & Filtry kvality" else "L1 + L5/E5a Deduplication & Outlier Gates",
                 if (isCs) {
                     "• Moderní čipy přijímají z jedné družice dva signály (např. GPS G05 na L1 1575,42 MHz i L5 1176,45 MHz). Funkce deduplicateSatellites() odděluje počet fyzických těles od počtu rádiových kanálů.\n" +
-                    "• Filtr polohy zahazuje neplatné fixy se zhoršením hAcc > 25 m i skoky rychlosti > 65 m/s (multipath teleportace), přičemž počítadlo skoků předává do antispofing enginu.\n" +
-                    "• Timeout výpadku: 2,5 s (0 satelitů), 5 s (< 4 satelity), 8 s bez aktualizace → vynuluje zobrazenou rychlost a DOP na „—“."
+                    "• Filtr polohy zahazuje neplatné fixy se zhoršením hAcc > 25 m i skoky rychlosti > 65 m/s (multipath teleportace), přičemž skoky předává do antispofing enginu.\n" +
+                    "• Timeout výpadku (checkFixTimeout): 2,5 s při 0 satelitech ve fixu nebo 8 s bez nového fixu → vynuluje zobrazenou rychlost a DOP na „—“."
                 } else {
                     "• Dual-frequency receivers track two signals per satellite (e.g., L1 1575.42 MHz & L5 1176.45 MHz). deduplicateSatellites() separates physical spacecraft count from total tracked RF channels.\n" +
                     "• Location gate rejects horizontal uncertainty > 25 m and > 65 m/s coordinate jumps while logging jump counts for anti-spoofing.\n" +
-                    "• Fix-loss timers (2.5s / 5s / 8s) clear stale velocity/accuracy/DOP readouts cleanly."
+                    "• Fix-loss timers (2.5s at 0 used SVs or 8s without fix) clear stale velocity/accuracy/DOP readouts cleanly."
                 },
                 CYAN,
                 if (isCs) "Interaktivní SkyPlot & Tabulka družic" else "Interactive SkyPlot & Satellite Table",
@@ -116,7 +116,7 @@ internal object UserManualPdfPagesCoreTabs {
                 eqFontSize = 9.0f
             ) + 6f
 
-            y = drawParagraph(
+            drawParagraph(
                 c, y,
                 if (isCs) {
                     "Intuice pro nespecialisty: DOP měří kvalitu rozmístění družic na obloze (pokud jsou všechny satelity v jednom rohu ulice, chyba triangulace násobně roste → vysoké DOP; při rovnoměrném rozložení klesá DOP pod 1,5). Výška h_WGS84 navíc platí k matematickému elipsoidu a je v ČR o ~45 m vyšší než nadmořská výška hladiny moře (H_MSL) z NMEA \$GNGGA."
@@ -126,19 +126,19 @@ internal object UserManualPdfPagesCoreTabs {
                 fontSize = 8.0f
             )
 
-            drawPageFooter(c, 7, totalPages, isCs)
+            drawPageFooter(c, 8, totalPages, isCs)
         }
     }
 
     // =========================================================================
-    // PAGE 8: Raw GNSS Measurements, AGC Jamming, RINEX 3.03 & BT Reference
+    // PAGE 9: Raw GNSS Measurements, AGC Jamming, RINEX 3.03 & BT Reference (M5)
     // =========================================================================
-    private fun drawPage8RawGnssAgcAndExternal(
+    private fun drawPage9RawGnssAgcAndExternal(
         sink: UserManualPdfGenerator.ManualPageSink,
         isCs: Boolean,
         totalPages: Int
     ) {
-        sink.drawPage(8, PAGE_WIDTH, PAGE_HEIGHT) { c ->
+        sink.drawPage(9, PAGE_WIDTH, PAGE_HEIGHT) { c ->
             c.drawColor(Color.WHITE)
             drawRunningHeader(
                 c,
@@ -180,7 +180,7 @@ internal object UserManualPdfPagesCoreTabs {
                     )
                 ),
                 AMBER,
-                eqFontSize = 9.1f,
+                eqFontSize = 9.0f,
                 footerLegend = if (isCs) {
                     "Kde ρ̇ = pseudorangeRate (m/s), f₀ = nosný kmitočet (Hz), t_ns = timeNanos, b_full = fullBiasNanos, b_sub = biasNanos, N_leap = přestupné sekundy."
                 } else {
@@ -197,8 +197,8 @@ internal object UserManualPdfPagesCoreTabs {
                 } else {
                     "Space GNSS arrives far below thermal noise (~ −130 dBm), so an Automatic Gain Control (AGC) amplifier before the ADC acts like a rapid volume knob. Under clean skies it holds high steady gain. When a jammer floods the band with noise, AGC immediately throttles gain down to avoid ADC saturation — triggering > 65% score after a 13 dB drop before 3D fix even collapses."
                 },
-                LIGHT_BG, AMBER, 8.4f, 7.7f
-            ) + 6f
+                LIGHT_BG, AMBER, 8.3f, 7.55f
+            ) + 5f
 
             y = drawKeyValueRowBox(
                 c, y,
@@ -211,8 +211,8 @@ internal object UserManualPdfPagesCoreTabs {
                     "• Code vs. Carrier Phase (ADR): Standard ranges use coarse modulation bits (~meter scale), whereas ADR tracks integer + fractional carrier wave cycles (L1 λ ≈ 19 cm) for millimeter continuity and PPK processing.\n" +
                     "• NMEA Listener verifies XOR checksums (*XX) on \$GNGGA/\$GNRMC sentences and matches baseband fixes within ±150 ms against Android LocationManager."
                 },
-                LIGHT_BG, CYAN, 8.4f, 7.7f
-            ) + 6f
+                LIGHT_BG, CYAN, 8.3f, 7.55f
+            ) + 5f
 
             y = drawSectionHeading(
                 c, y,
@@ -223,46 +223,46 @@ internal object UserManualPdfPagesCoreTabs {
 
             drawTwoColumnCards(
                 c, y,
-                if (isCs) "Raw GNSS .txt & RINEX 3.03 .obs (F11)" else "Raw .txt & RINEX 3.03 .obs Files (F11)",
+                if (isCs) "Raw GNSS .txt & RINEX 3.03 .obs (F11 / A13)" else "Raw .txt & RINEX 3.03 .obs Files (F11 / A13)",
                 if (isCs) {
-                    "Zapnutím v Nastavení zapisuje RawGnssLogger souběžně s relací dva soubory:\n" +
-                    "• session_X_gnss.txt: Standardní Google GnssLogger formát (# Raw, Fix).\n" +
-                    "• session_X.obs: RINEX 3.03 Observation Data s hlavičkou APPROX POSITION XYZ, kódy L1C/L5X, pseudovzdáleností C, fází L a Dopplerem D pro RTKLIB."
+                    "RawGnssLogger zapisuje souběžně:\n" +
+                    "• session_X_gnss.txt: Google GnssLogger (# Raw, Fix).\n" +
+                    "• session_X.obs: RINEX 3.03 pouze v pásmu L1/E1/B1 — pozorování C1C/L1C/D1C/S1C (GPS, Galileo, GLONASS s FCN & TOD UTC+3h) a C2I/L2I/D2I/S2I (BeiDou B1I). Filtruje neplatné stavy měření, neplatné ADR ponechá prázdné a LLI=1 značí cycle slip."
                 } else {
-                    "When enabled in Settings, RawGnssLogger streams two parallel files per session:\n" +
-                    "• session_X_gnss.txt: Google GnssLogger CSV (# Raw, Fix rows).\n" +
-                    "• session_X.obs: Standard RINEX 3.03 Observation file (APPROX POSITION XYZ, C/L/D observables) ready for RTKLIB."
+                    "RawGnssLogger streams two parallel files:\n" +
+                    "• session_X_gnss.txt: Google GnssLogger (# Raw, Fix).\n" +
+                    "• session_X.obs: Single-band L1/E1/B1 RINEX 3.03 emitting C1C/L1C/D1C/S1C (GPS, Galileo, GLONASS w/ SLOT/FRQ & UTC+3h TOD) and C2I/L2I/D2I/S2I (BeiDou B1I), filtering invalid states with blank ADR & LLI=1 cycle slips."
                 },
                 PURPLE,
                 if (isCs) "Externí Bluetooth SPP NMEA GNSS (F6)" else "External Bluetooth SPP NMEA GNSS (F6)",
                 if (isCs) {
                     "• Připojte spárovaný externí přijímač (např. u-blox F9P na střeše vozidla přes Bluetooth SPP RFCOMM).\n" +
-                    "• ExternalGnssEngine parsuje živé věty \$GPGGA/\$GNGGA/\$GPRMC a porovnává polohu i UTC s interním GNSS telefonu (kontrola gnss_external_ref)."
+                    "• ExternalGnssEngine parsuje živé věty \$GPGGA/\$GNGGA/\$GPRMC a porovnává polohu i UTC (s kompenzací zpoždění) proti internímu GNSS (gnss_external_ref)."
                 } else {
                     "• Connect any paired Bluetooth SPP NMEA receiver (e.g., vehicle roof u-blox F9P).\n" +
-                    "• ExternalGnssEngine parses \$GGA/\$RMC in real time to verify phone GNSS position and UTC (gnss_external_ref)."
+                    "• ExternalGnssEngine parses \$GGA/\$RMC in real time to verify phone GNSS position and latency-compensated UTC (gnss_external_ref)."
                 },
                 EMERALD
             )
 
-            drawPageFooter(c, 8, totalPages, isCs)
+            drawPageFooter(c, 9, totalPages, isCs)
         }
     }
 
     // =========================================================================
-    // PAGE 9: Tab 4 (Map) — 8 Modes, Offline OSM, 50m Heatmap & Synced Replay
+    // PAGE 10: Tab 4 (Map) — 8 Modes, Viewed-Tile Cache, .mbtiles, ODbL, 50m (M3, M12)
     // =========================================================================
-    private fun drawPage9MapTabAndHeatmap(
+    private fun drawPage10MapTabAndHeatmap(
         sink: UserManualPdfGenerator.ManualPageSink,
         isCs: Boolean,
         totalPages: Int
     ) {
-        sink.drawPage(9, PAGE_WIDTH, PAGE_HEIGHT) { c ->
+        sink.drawPage(10, PAGE_WIDTH, PAGE_HEIGHT) { c ->
             c.drawColor(Color.WHITE)
             drawRunningHeader(
                 c,
-                if (isCs) "KAPITOLA 4 • ZÁLOŽKA 4: MAPA (8 VRSTEV, OFFLINE OSM & 50m MŘÍŽKA)"
-                else "CHAPTER 4 • TAB 4: MAP (8 MODES, OFFLINE OSM & 50m COVERAGE GRID)"
+                if (isCs) "KAPITOLA 4 • ZÁLOŽKA 4: MAPA (8 VRSTEV, CACHE, MBTILES & 50m)"
+                else "CHAPTER 4 • TAB 4: MAP (8 MODES, TILE CACHE, MBTILES & 50m)"
             )
 
             var y = BODY_TOP_Y
@@ -279,7 +279,7 @@ internal object UserManualPdfPagesCoreTabs {
                 listOf("Δ S1−S2", "Rozdíl síly signálu SIM 1 − SIM 2: Zelená > +5 dB (S1 silnější) • Azurová −5..+5 dB • Růžová < −5 dB (S2)."),
                 listOf("Pokrytí (50m)", "F7 Agregované 50m čtverce mediánového RSRP ze všech/vybraných relací (filtr SIM, PLMN, RAT)."),
                 listOf("Rychlost", "Modrá < 10 km/h (chůze) • Azurová 10–50 (město) • Zelená 50–90 (silnice) • Červená > 90 km/h (dálnice)."),
-                listOf("Satelity", "Počet použitých ve fixu: Červená < 5 • Oranžová 5–20 • Azurová/Žlutá 21–30 • Zelená 31–50 • Modrofialová > 50."),
+                listOf("Satelity", "Počet použitých ve fixu: Červená < 5 • Oranžová 5–20 • Žlutá 21–30 • Zelená 31–50 • Fialová > 50."),
                 listOf("PDOP", "Geometrie družic: Zelená < 0,7 • Žlutá 0,7–1,5 • Oranžová 1,5–2,5 • Fialová 2,5–3,5 • Červená > 3,5."),
                 listOf("Přesnost (L1+L5)", "Zelená ≤ 2 m • Žlutá 2–5 m • Oranžová 5–12 m • Fialová 12–25 m • Červená > 25 m + živá kružnice CEP68."),
                 listOf("Jen BTS", "Skryje trasu a zobrazí pouze stožáry z DB BTS ČR (TM fialová, O2 modrá, VF červená) s popup detaily.")
@@ -288,24 +288,24 @@ internal object UserManualPdfPagesCoreTabs {
                 listOf("Δ S1−S2", "Difference SIM 1 − SIM 2: Green > +5 dB (SIM 1 stronger) • Cyan −5..+5 dB • Magenta < −5 dB (SIM 2)."),
                 listOf("Coverage (50m)", "F7 Multi-session 50 m × 50 m median RSRP squares with SIM / PLMN / RAT filters & GeoJSON export."),
                 listOf("Speed", "Blue < 10 km/h • Cyan 10–50 km/h • Green 50–90 km/h • Red > 90 km/h."),
-                listOf("Satellites", "Used SVs: Red < 5 • Amber 5–20 • Cyan/Yellow 21–30 • Green 31–50 • Blue/Violet > 50."),
+                listOf("Satellites", "Used SVs: Red < 5 • Amber 5–20 • Yellow 21–30 • Green 31–50 • Violet > 50."),
                 listOf("PDOP", "Geometry quality: Green < 0.7 • Yellow 0.7–1.5 • Orange 1.5–2.5 • Purple 2.5–3.5 • Red > 3.5."),
                 listOf("Accuracy (L1+L5)", "Green ≤ 2 m • Yellow 2–5 m • Orange 5–12 m • Purple 12–25 m • Red > 25 m (+ live CEP68 circle)."),
                 listOf("BTS Only", "Hides tracks to focus solely on Czech BTS towers (TM magenta, O2 blue, VF red) with sector popups.")
             )
-            y = drawTable(c, y, mHeaders, mRows, listOf(0.22f, 0.78f), DARK_NAVY, fontSize = 7.2f, cellPadV = 2.7f) + 8f
+            y = drawTable(c, y, mHeaders, mRows, listOf(0.22f, 0.78f), DARK_NAVY, fontSize = 7.15f, cellPadV = 2.6f) + 7f
 
             y = drawTwoColumnCards(
                 c, y,
-                if (isCs) "Prvky ovládání mapy & Offline OSM (F14)" else "Map Controls & Offline OSM Regions (F14)",
+                if (isCs) "Offline mapy: Cache & Import .mbtiles (A7 / M3)" else "Offline Maps: Viewed Cache & .mbtiles Import (A7 / M3)",
                 if (isCs) {
-                    "• Tmavý/Světlý režim mapy, +/- zoom, Auto-sledování polohy a přepínač SIM 1 / SIM 2.\n" +
-                    "• Čárkovaná RF linka spojuje telefon s právě obsluhujícími stožáry SIM 1 / SIM 2.\n" +
-                    "• Offline stahovač (ikona mraku): Umožní stáhnout viditelný výřez OSM dlaždic do interní cache (s ochranou limitu velikosti) a přepnout do režimu „Pouze offline mapa“ bez internetového provozu."
+                    "• Ukládání prohlížených dlaždic: Zobrazené výřezy OSM se ukládají do lokální cache s nastavitelným limitem (200 / 500 / 1000 MB, automatické oříznutí na 80 %).\n" +
+                    "• Import .mbtiles/.sqlite: V Nastavení nebo na Mapě načtěte legální lokální archiv (např. Geofabrik, OpenMapTiles, QGIS, MOBAC) — hromadné stahování z OSM je zakázáno.\n" +
+                    "• Přepínač „Pouze offline mapa“ zcela zablokuje mapový síťový provoz."
                 } else {
-                    "• Dark/Light tile theme, zoom +/- buttons, follow-me lock, and SIM 1 / SIM 2 slot toggle.\n" +
-                    "• Dashed RF Link Lines connect live position directly to matched serving BTS pins.\n" +
-                    "• Cloud Download icon (F14): Caches visible OSM bounding box tiles locally with tile-cap protection and supports zero-network 'Offline Map Only' mode."
+                    "• Viewed-Tile Cache: Automatically keeps browsed OSM tiles locally up to a selectable limit (200 / 500 / 1000 MB, trimming to 80%).\n" +
+                    "• Import .mbtiles/.sqlite: Load legal offline packages (Geofabrik, OpenMapTiles, QGIS, MOBAC) via SAF — bulk OSM scraping is disabled.\n" +
+                    "• 'Offline Map Only' blocks all map tile HTTP requests completely."
                 },
                 CYAN,
                 if (isCs) "50m mřížka pokrytí (F7) & Synchronní Replay (F10)" else "50m Coverage Grid (F7) & Synced Replay (F10)",
@@ -317,32 +317,32 @@ internal object UserManualPdfPagesCoreTabs {
                     "• Session Replay: Renders a crisp unobstructed color polyline; tap anywhere along the track to inspect the nearest point, or scrub/play at 0.5×–10×."
                 },
                 EMERALD
-            ) + 7f
+            ) + 6f
 
             drawCalloutCard(
                 c, y,
-                if (isCs) "Čitelnost barevné stopy v živé mapě i při přehrávání" else "Map Legibility Design (Live & Replay Polyline)",
+                if (isCs) "Atribuce OpenStreetMap & čitelnost barevné stopy" else "OpenStreetMap ODbL Attribution & Polyline Legibility",
                 if (isCs) {
-                    "Trasa na mapě používá zaoblené segmenty barevně kódované přímo dle zvolené metriky bez neprůhledných bodových překryvů, takže okamžitě vidíte přesnou úroveň RSRP, PDOP či přesnosti v každém úseku jízdy. Klepnutí na barevnou křivku přesně zaměří nejbližší naměřený bod."
+                    "Mapové podklady © přispěvatelé OpenStreetMap, licence ODbL (zobrazeno i na dolním okraji mapy). Trasa na mapě používá zaoblené segmenty kódované přímo dle zvolené metriky a čárkovaná RF linka spojuje polohu s obsluhující BTS."
                 } else {
-                    "Tracks use smooth rounded color-graded segments without opaque dot overlays so signal tiers (RSRP, Speed, Satellites, PDOP, Accuracy) remain completely clear across dense drives, while tapping anywhere on the polyline resolves the nearest sample."
+                    "Map data © OpenStreetMap contributors, ODbL license (shown in the map attribution overlay). Tracks render smooth rounded metric-colored polylines without cluttering dots, paired with dashed RF links to matched serving BTS towers."
                 },
                 CYAN_BG.withAlpha(110), CYAN
             )
 
-            drawPageFooter(c, 9, totalPages, isCs)
+            drawPageFooter(c, 10, totalPages, isCs)
         }
     }
 
     // =========================================================================
-    // PAGE 10: Tab 5 (Charts) — 11 Waveforms, Cursor Sync & Compare Mode
+    // PAGE 11: Tab 5 (Charts) — 11 Waveforms, Cursor Sync & Compare Mode (M10)
     // =========================================================================
-    private fun drawPage10ChartsAndCompare(
+    private fun drawPage11ChartsAndCompare(
         sink: UserManualPdfGenerator.ManualPageSink,
         isCs: Boolean,
         totalPages: Int
     ) {
-        sink.drawPage(10, PAGE_WIDTH, PAGE_HEIGHT) { c ->
+        sink.drawPage(11, PAGE_WIDTH, PAGE_HEIGHT) { c ->
             c.drawColor(Color.WHITE)
             drawRunningHeader(
                 c,
@@ -365,7 +365,7 @@ internal object UserManualPdfPagesCoreTabs {
                 listOf("4. Satelity (Ve fixu / Vid.)", "počet", "Porovnává použité vs. celkové družice – náhlý rozestup signalizuje multipath nebo spoofing."),
                 listOf("5. PDOP geometrie", "index", "Kvalita prostorového rozložení konstelací (< 1,5 výborná, > 3,5 zhoršená geometrie)."),
                 listOf("6. AGC Rušení pásma", "%", "Skóre komprese vstupního zisku GNSS přijímače (výstraha > 65 %)."),
-                listOf("7. Mobilní Ping RTT", "ms", "Latence TCP spojení 8.8.8.8:53 přes aktivní datovou SIM (detekce pasivního IMSI Catcheru)."),
+                listOf("7. Mobilní Ping RTT", "ms", "Latence TCP spojení na 8.8.8.8:53 (změnitelný cíl v Nastavení) přes mobilní data — výpadek při silném signálu ukazuje na aktivní falešnou BTS bez internetu."),
                 listOf("8. Akcelerometr |a|", "m/s²", "Celkové zrychlení √(ax²+ay²+az²); klid = 9,81 m/s² bez vibrací."),
                 listOf("9. Gyroskop ω_z", "rad/s", "Úhlová rychlost otáčení telefonu pro křížovou kontrolu směru jízdy proti kurzu GNSS."),
                 listOf("10. Kompas (Azimut)", "°", "Geomagnetický azimut (0–360°) odvozený z vektoru gravitace a magnetometru."),
@@ -377,13 +377,13 @@ internal object UserManualPdfPagesCoreTabs {
                 listOf("4. Satellites (Used / View)", "count", "Tracks locked vs. visible spacecraft; sudden divergence flags multipath or spoofing."),
                 listOf("5. PDOP Geometry", "index", "3D constellation dilution of precision (< 1.5 optimal, > 3.5 degraded sky view)."),
                 listOf("6. AGC Jamming Score", "%", "GNSS RF front-end gain compression index (critical alert > 65%)."),
-                listOf("7. Cellular Ping RTT", "ms", "TCP 8.8.8.8:53 round-trip latency over active cellular data bearer."),
+                listOf("7. Cellular Ping RTT", "ms", "TCP latency to 8.8.8.8:53 (configurable/toggleable in Settings) over cellular data — outage under strong RF points to an active rogue BTS lacking internet."),
                 listOf("8. Accelerometer |a|", "m/s²", "Total acceleration magnitude √(ax²+ay²+az²); stationary rests near 9.81 m/s²."),
                 listOf("9. Gyroscope ω_z", "rad/s", "Angular rotation rate used against GNSS course turns."),
                 listOf("10. Compass Azimuth", "°", "Tilt-compensated magnetic heading (0–360°) from gravity + magnetometer."),
                 listOf("11. Battery Temperature", "°C", "Thermal behavior under sustained 5G uplink load or windshield sun.")
             )
-            y = drawTable(c, y, cHeaders, cRows, listOf(0.28f, 0.11f, 0.61f), PURPLE, fontSize = 7.2f, cellPadV = 2.9f) + 8f
+            y = drawTable(c, y, cHeaders, cRows, listOf(0.27f, 0.10f, 0.63f), PURPLE, fontSize = 7.0f, cellPadV = 2.65f) + 7f
 
             y = drawSectionHeading(
                 c, y,
@@ -414,19 +414,19 @@ internal object UserManualPdfPagesCoreTabs {
                 EMERALD
             )
 
-            drawPageFooter(c, 10, totalPages, isCs)
+            drawPageFooter(c, 11, totalPages, isCs)
         }
     }
 
     // =========================================================================
-    // PAGE 11: Tab 6 (Spoofing) — Risk Index Formula, Profiles, Hysteresis, Geohash
+    // PAGE 12: Tab 6 (Spoofing) — Risk Index 0.4/0.4/0.2, Profiles, Geohash (M8, M12)
     // =========================================================================
-    private fun drawPage11SpoofingShieldAndProfiles(
+    private fun drawPage12SpoofingShieldAndProfiles(
         sink: UserManualPdfGenerator.ManualPageSink,
         isCs: Boolean,
         totalPages: Int
     ) {
-        sink.drawPage(11, PAGE_WIDTH, PAGE_HEIGHT) { c ->
+        sink.drawPage(12, PAGE_WIDTH, PAGE_HEIGHT) { c ->
             c.drawColor(Color.WHITE)
             drawRunningHeader(
                 c,
@@ -452,7 +452,7 @@ internal object UserManualPdfPagesCoreTabs {
                         "14"
                     ),
                     LatexEq(
-                        "R_{\\mathrm{Total}} = \\mathrm{clamp}\\!\\left(\\max\\!\\left(w_{\\max},\\; 0.4\\,R_{\\mathrm{GNSS}} + 0.4\\,R_{\\mathrm{RF}} + 0.25\\,R_{\\mathrm{Time}}\\right),\\, 0,\\, 100\\right) \\;\\; [\\%]",
+                        "R_{\\mathrm{Total}} = \\mathrm{clamp}\\!\\left(\\max\\!\\left(w_{\\max},\\; 0.4\\,R_{\\mathrm{GNSS}} + 0.4\\,R_{\\mathrm{RF}} + 0.2\\,R_{\\mathrm{Time}}\\right),\\, 0,\\, 100\\right) \\;\\; [\\%]",
                         "15",
                         if (isCs) "CRIT ≥ 65 % | WARN ≥ 25 %" else "CRIT ≥ 65% | WARN ≥ 25%"
                     )
@@ -460,11 +460,11 @@ internal object UserManualPdfPagesCoreTabs {
                 CRIMSON,
                 eqFontSize = 9.0f,
                 footerLegend = if (isCs) {
-                    "Kde w_k je scoreImpact(k) aktivních kontrol v kategoriích GNSS (G), Mobilní RF (C) a Čas (T); w_max je nejvyšší dílčí dopad."
+                    "Kde w_k je scoreImpact(k) aktivních kontrol v kategoriích GNSS (G), Mobilní RF (C) a Čas (T); váhy 0,4 + 0,4 + 0,2 = 1,0 a w_max zaručí průchod jediného kritického nálezu."
                 } else {
-                    "Where w_k is scoreImpact(k) for active checks across GNSS (G), Cellular RF (C), and Time (T); w_max is peak single impact."
+                    "Where w_k is scoreImpact(k) for active checks in GNSS (G), Cellular RF (C), and Time (T); normalized weights sum to 1.0 (0.4 + 0.4 + 0.2), bounded below by peak impact w_max."
                 }
-            ) + 7f
+            ) + 6f
 
             y = drawSectionHeading(
                 c, y,
@@ -476,10 +476,11 @@ internal object UserManualPdfPagesCoreTabs {
             y = drawParagraph(
                 c, y,
                 if (isCs) {
-                    "Rychlá jízda po dálnici či ve vlaku způsobuje přirozeně vyšší ΔTA, odrazy signálu a hladkou akceleraci bez chůze. Režim AUTO automaticky přepíná profil každou epochu podle pravidla: > 90 km/h → DÁLNICE; 7–90 km/h a 1–4 BTS do 2 km → VENKOV; < 7 km/h a < 8 satelitů → BUDOVA; jinak MĚSTO."
+                    "Rychlá jízda po dálnici či ve vlaku způsobuje přirozeně vyšší ΔTA, odrazy signálu a hladkou akceleraci bez chůze. Režim AUTO přepíná profil každou epochu takto: > 90 km/h → DÁLNICE; 7–90 km/h a 1–4 BTS do 2 km → VENKOV; < 7 km/h a 1–7 satelitů → BUDOVA; jinak MĚSTO. Pozn.: AUTO nikdy nezvolí profil VLAK automaticky — ve vlaku jej vyberte ručně v Nastavení."
                 } else {
-                    "High-speed highway or rail travel naturally widens Timing Advance tolerance and suppresses walking motion. When set to AUTO, resolveProfile selects: speed > 90 km/h → HIGHWAY; 7–90 km/h & 1–4 BTS within 2 km → RURAL; < 7 km/h & 1–7 SVs → INDOOR; else CITY."
-                }
+                    "High-speed highway or rail travel naturally widens Timing Advance tolerances and suppresses walking cadence. On AUTO, resolveProfile selects: > 90 km/h → HIGHWAY; 7–90 km/h & 1–4 BTS within 2 km → RURAL; < 7 km/h & 1–7 SVs → INDOOR; else CITY. Note: AUTO never selects TRAIN automatically — choose TRAIN manually when riding rail."
+                },
+                fontSize = 8.1f
             ) + 5f
 
             val profHeaders = if (isCs) listOf("Profil", "TA násobitel", "Skok C/N0", "NMEA násobitel", "IMU klid min.", "FSPL rezerva", "Vypnout IMU?")
@@ -491,33 +492,35 @@ internal object UserManualPdfPagesCoreTabs {
                 listOf(if (isCs) "VLAK (TRAIN)" else "TRAIN", "1.8× (2.7/6.3 km)", "+12.0 dB", "1.8× (≥ 63 m)", "999 s", "+16 dB", "Ano / Yes"),
                 listOf(if (isCs) "BUDOVA (INDOOR)" else "INDOOR", "1.2× (1.8/4.2 km)", "+10.0 dB", "1.6× (≥ 56 m)", "10 s", "+10 dB", "Ne / No")
             )
-            y = drawTable(c, y, profHeaders, profRows, listOf(0.18f, 0.19f, 0.12f, 0.15f, 0.12f, 0.12f, 0.12f), DARK_NAVY, fontSize = 7.0f, cellPadV = 2.8f) + 7f
+            y = drawTable(c, y, profHeaders, profRows, listOf(0.18f, 0.19f, 0.12f, 0.15f, 0.12f, 0.12f, 0.12f), DARK_NAVY, fontSize = 7.0f, cellPadV = 2.7f) + 6f
 
             drawTwoColumnCards(
                 c, y,
                 if (isCs) "Hystereze alarmů, TTS & vypínače kontrol (F5/F17)" else "Alarm Hysteresis, TTS Voice & Per-Check Toggles",
                 if (isCs) {
-                    "• Hystereze (0–30 s): Nový poplach se vyhlásí až po nepřetržitém trvání po zvolenou dobu (eliminuje 1s zákmit při přejezdu mostu), s cooldownem 30 s.\n" +
-                    "• Režim výstrah: Zvuk (tón + volitelné hlasové TTS hlášení typu hrozby), Vibrace nebo Tichý.\n" +
-                    "• Každý z 31 testů lze v Nastavení individuálně vypnout — vypnutý test má stav NOT_EVALUATED a přispívá 0 %."
+                    "• Hystereze (0–30 s): Nový poplach se vyhlásí až po nepřetržitém trvání po zvolenou dobu (eliminuje 1s zákmit), s cooldownem 30 s.\n" +
+                    "• Režim výstrah: Zvuk (tón + volitelné TTS hlášení typu hrozby), Vibrace nebo Tichý.\n" +
+                    "• Každý z 31 testů lze v Nastavení individuálně vypnout — vypnutý test má stav NOT_EVALUATED (0 %)."
                 } else {
-                    "• Hysteresis (0–30s): Threats must persist continuously before triggering sound/notification alerts (eliminating single-epoch spikes), with a 30s cooldown.\n" +
-                    "• Alert Modes: Sound (audible beep + optional TTS voice callout), Vibrate, or Silent.\n" +
-                    "• Each of the 31 checks can be toggled individually in Settings — disabled checks report NOT_EVALUATED (0% risk)."
+                    "• Hysteresis (0–30s): Threats must persist continuously before firing sound/notification alerts (filtering single-epoch spikes), with a 30s cooldown.\n" +
+                    "• Alert Modes: Sound (tone + optional TTS callout), Vibrate, or Silent.\n" +
+                    "• Each of the 31 checks can be toggled in Settings — disabled checks return NOT_EVALUATED (0%)."
                 },
                 AMBER,
-                if (isCs) "Lokální naučená mapa buněk – Geohash (F1)" else "On-Device Learned Cell Map – 6-Char Geohash (F1)",
+                if (isCs) "Lokální naučená mapa buněk – Geohash (F1 / A6)" else "Learned Geohash Cell Map (F1 / A6)",
                 if (isCs) {
-                    "• Aplikace si při každém fixu tiše buduje lokální mapu (cell_observations) v 6znakové mřížce Geohash (~1,2 × 0,6 km) a vyhodnocuje 9buňkové okolí (střed + 8 sousedů).\n" +
-                    "• Pokud má oblast ≥ 5 naučených buněk a najednou se objeví zcela neznámé Cell ID nebo změna PCI/TAC/ARFCN u známého CI, spustí se kontrola sim*_unknown_cell."
+                    "• Kontrola se zapne, až aplikace v okolí (9 polí 6znakového Geohashe ≈ 3,6 × 1,8 km) nasbírá pozorování z ≥ 5 různých dnů.\n" +
+                    "• Buňka je považována za známou, byla-li viděna alespoň ve 2 různých dnech; konflikty PCI/TAC platí do stáří 180 dnů.\n" +
+                    "• Během aktivního RF/SIM alarmu (≥ WARNING) ani v 2G síti se nové buňky neučí."
                 } else {
-                    "• Silently records observed (plmn, rat, ci, pci, tac, arfcn) tuples inside a 6-char Geohash grid (~1.2 × 0.6 km) plus its 8 neighbors.\n" +
-                    "• Once an area has ≥ 5 historical cells, unseen Cell IDs or PCI/TAC/ARFCN conflicts immediately raise sim*_unknown_cell."
+                    "• Activates only after the 9-cell 6-char Geohash neighborhood (~3.6 × 1.8 km) spans observations across ≥ 5 distinct calendar days.\n" +
+                    "• A cell becomes known once observed on ≥ 2 distinct days; PCI/TAC conflict window is 180 days.\n" +
+                    "• Learning is suppressed during ≥ WARNING cell/SIM anomalies and on 2G GSM."
                 },
                 PURPLE
             )
 
-            drawPageFooter(c, 11, totalPages, isCs)
+            drawPageFooter(c, 12, totalPages, isCs)
         }
     }
 }

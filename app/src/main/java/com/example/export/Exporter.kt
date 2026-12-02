@@ -79,7 +79,7 @@ object Exporter {
     }
 
     private fun writeCsvHeader(writer: BufferedWriter, session: LogSession, isoFormat: SimpleDateFormat) {
-        writer.append("# Signal & GNSS Field Logger - Session Export (v1.10)\n")
+        writer.append("# Signal & GNSS Field Logger - Session Export (v1.11)\n")
         writer.append("# Author: Ing. Jan Kufa, Ph.D. (VUT FEKT UREL)\n")
         writer.append("# Session: ${cleanHeaderTitle(session.title)} (ID: ${session.id})\n")
         writer.append("# Start: ${isoFormat.format(Date(session.startTimeMs))}\n")
@@ -366,7 +366,7 @@ object Exporter {
 <kml xmlns="http://www.opengis.net/kml/2.2">
   <Document>
     <name>${escapeXml(session.title)}</name>
-    <description>Recorded by GNSS &amp; Net Logger v1.10 (Ing. Jan Kufa, Ph.D. - VUT Brno FEKT UREL)</description>
+    <description>Recorded by GNSS &amp; Net Logger v1.11 (Ing. Jan Kufa, Ph.D. - VUT Brno FEKT UREL)</description>
     <Style id="rsrpStrong"><LineStyle><color>ff81b910</color><width>5</width></LineStyle></Style>
     <Style id="rsrpGood"><LineStyle><color>ff16cc84</color><width>5</width></LineStyle></Style>
     <Style id="rsrpFair"><LineStyle><color>ff0b9ef5</color><width>5</width></LineStyle></Style>
@@ -426,7 +426,7 @@ object Exporter {
     private fun writeGpxHeader(writer: BufferedWriter, session: LogSession, isoFormat: SimpleDateFormat) {
         writer.append(
             """<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="GNSS &amp; Net Logger v1.10 - VUT FEKT UREL" xmlns="http://www.topografix.com/GPX/1/1">
+<gpx version="1.1" creator="GNSS &amp; Net Logger v1.11 - VUT FEKT UREL" xmlns="http://www.topografix.com/GPX/1/1">
   <metadata>
     <name>${escapeXml(session.title)}</name>
     <time>${isoFormat.format(Date(session.startTimeMs))}</time>
@@ -625,7 +625,7 @@ object Exporter {
         val isoFormat = createIsoFormat()
         val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
         writer.apply {
-            append("# GNSS & Net Logger v1.10 - Security Incidents Export\n")
+            append("# GNSS & Net Logger v1.11 - Security Incidents Export\n")
             append("Id,TimestampMs,TimestampIso,SessionId,CheckId,Category,Severity,TitleCs,TitleEn,DetailCs,Latitude,Longitude,UserVerdict,UserNote\n")
             for (inc in incidents) {
                 append("${inc.id},")
@@ -729,7 +729,7 @@ object Exporter {
         val isoFormat = createIsoFormat()
         val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
         writer.apply {
-            append("# GNSS & Net Logger v1.10 - Session Analytics Summary Export\n")
+            append("# GNSS & Net Logger v1.11 - Session Analytics Summary Export\n")
             append("SessionId,Title,StartIso,StartMs,DurationSec,DistanceKm,PointCount,Sim1_5GSA_pct,Sim1_5GNSA_pct,Sim1_4G_pct,Sim1_3G_pct,Sim1_2G_pct,Sim1_NoService_pct,Sim2_TechShares,Sim1Handovers,Sim2Handovers,LongestNoServiceSim1Sec,LongestNoServiceSim2Sec,AvgGnssHAcc_m,WorstGnssHAcc_m,BatteryDrain_pct_h,MaxRiskScore,AlertsCount\n")
             for (s in rows) {
                 fun sim1Pct(tech: String): String {

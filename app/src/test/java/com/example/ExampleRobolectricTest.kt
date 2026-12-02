@@ -477,7 +477,7 @@ class ExampleRobolectricTest {
                 AboutAndHelpDialog(lang = "CS", onDismiss = {})
             }
         }
-        composeTestRule.onNodeWithText("Release v1.10").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Release v1.11").assertIsDisplayed()
         composeTestRule.onNodeWithTag("author_github_link").assertIsDisplayed()
         composeTestRule.onNodeWithText("GitHub: https://github.com/FreshSPK/GNSS-and-Net-Logger").assertIsDisplayed()
     }
@@ -888,11 +888,11 @@ class ExampleRobolectricTest {
     @Test
     fun testAboutDialogShowsPdfManualButtonsAndLocalizedFilenames() {
         assertEquals(
-            "GNSS_Net_Logger_v1.10_Manual_CS.pdf",
+            "GNSS_Net_Logger_v1.11_Manual_CS.pdf",
             com.example.export.UserManualPdfGenerator.manualFilename(isCs = true)
         )
         assertEquals(
-            "GNSS_Net_Logger_v1.10_Manual_EN.pdf",
+            "GNSS_Net_Logger_v1.11_Manual_EN.pdf",
             com.example.export.UserManualPdfGenerator.manualFilename(isCs = false)
         )
 

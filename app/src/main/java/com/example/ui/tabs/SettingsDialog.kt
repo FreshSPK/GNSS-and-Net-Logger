@@ -1,5 +1,6 @@
 package com.example.ui.tabs
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -11,17 +12,21 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Fingerprint
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.SaveAlt
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +42,7 @@ import com.example.model.LoggingSettings
 import com.example.model.OfflineRegionMetadata
 import com.example.model.SecurityCheckCatalog
 import com.example.model.TaCalibrationStats
+import com.example.security.CryptoVaultManager
 import com.example.telemetry.PairedBluetoothDeviceInfo
 import com.example.ui.theme.*
 import java.util.Locale
@@ -53,6 +59,7 @@ fun SettingsDialog(
     onOpenBtsDatabase: () -> Unit = {},
     learnedCellStats: LearnedCellStats? = null,
     onClearLearnedCells: () -> Unit = {},
+    onClearOldLearnedCells: () -> Unit = {},
     taCalStats: TaCalibrationStats? = null,
     onClearTaCal: () -> Unit = {},
     verdictStats: List<CheckVerdictStatRow> = emptyList(),
@@ -60,12 +67,15 @@ fun SettingsDialog(
     offlineCacheBytes: Long = 0L,
     onDeleteOfflineRegion: (String) -> Unit = {},
     onClearOfflineCache: () -> Unit = {},
+    onImportMbtiles: () -> Unit = {},
+    onClearMbtiles: () -> Unit = {},
     pairedBtDevices: List<PairedBluetoothDeviceInfo> = emptyList(),
     hasBtPermission: Boolean = true,
     onRequestBtPermission: () -> Unit = {},
     onExportBackupZip: (String?) -> Unit = {},
     onRestoreBackupZip: () -> Unit = {},
     biometricAvailable: Boolean = true,
+    isSqlCipherActive: Boolean = settings.localEncryptionEnabled,
     onSaveSettings: (LoggingSettings) -> Unit
 ) {
     var isDemo by remember { mutableStateOf(settings.isDemoMode) }
@@ -86,7 +96,7 @@ fun SettingsDialog(
     var fontScaleMultiplier by remember { mutableStateOf(settings.fontScaleMultiplier) }
     var keepScreenOn by remember { mutableStateOf(settings.keepScreenOn) }
 
-    // v1.10 local states
+    // v1.10 & v1.11 local states
     var environmentProfile by remember { mutableStateOf(settings.environmentProfile) }
     var disabledSecurityChecks by remember { mutableStateOf(settings.disabledSecurityChecks) }
     var alertHysteresisSeconds by remember { mutableStateOf(settings.alertHysteresisSeconds) }
@@ -96,14 +106,26 @@ fun SettingsDialog(
     var externalGnssDeviceAddress by remember { mutableStateOf(settings.externalGnssDeviceAddress) }
     var externalGnssDeviceName by remember { mutableStateOf(settings.externalGnssDeviceName) }
     var offlineMapOnly by remember { mutableStateOf(settings.offlineMapOnly) }
+    var offlineTileCacheMaxMb by remember { mutableStateOf(settings.offlineTileCacheMaxMb) }
     var rawGnssRinexEnabled by remember { mutableStateOf(settings.rawGnssRinexEnabled) }
     var localEncryptionEnabled by remember { mutableStateOf(settings.localEncryptionEnabled) }
     var biometricLockEnabled by remember { mutableStateOf(settings.biometricLockEnabled) }
+    var lockTimeoutSeconds by remember { mutableStateOf(settings.lockTimeoutSeconds) }
+    var hideInRecents by remember { mutableStateOf(settings.hideInRecents) }
+    var pingEnabled by remember { mutableStateOf(settings.pingEnabled) }
+    var pingHost by remember { mutableStateOf(settings.pingHost) }
+    var customPingHostMode by remember {
+        mutableStateOf(settings.pingHost !in setOf("8.8.8.8", "1.1.1.1"))
+    }
+    var sntpEnabled by remember { mutableStateOf(settings.sntpEnabled) }
 
     var showSecurityChecksList by remember { mutableStateOf(false) }
     var showClearLearnedConfirm by remember { mutableStateOf(false) }
+    var showClearOldLearnedConfirm by remember { mutableStateOf(false) }
     var showBackupPasswordDialog by remember { mutableStateOf(false) }
     var backupPasswordText by remember { mutableStateOf("") }
+    var showNetworkTargetsDetails by remember { mutableStateOf(false) }
+    val uriHandler = LocalUriHandler.current
 
     val effectiveIsCs = remember(selectedLang, lang) {
         if (selectedLang == "SYSTEM") {
@@ -604,6 +626,105 @@ fun SettingsDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                // A16: Network Communication, Ping, SNTP & Online BTS Lookups
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(imageVector = Icons.Default.Public, contentDescription = null, tint = CyanTertiary, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (effectiveIsCs) "Síťová komunikace (Ping, SNTP, Online dotazy)" else "Network Communication (Ping, SNTP, Online Lookups)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = CyanTertiary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (effectiveIsCs) "Periodický síťový Ping (TCP :53)" else "Periodic Network Ping (TCP :53)",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (effectiveIsCs) {
+                                "Bez pingu se kontrola ztráty paketů při silném RF (pingLossWithStrongRf) nevyhodnocuje"
+                            } else {
+                                "When disabled, pingLossWithStrongRf stays NOT_EVALUATED"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = pingEnabled,
+                        onCheckedChange = { pingEnabled = it },
+                        modifier = Modifier.testTag("settings_ping_enabled_switch")
+                    )
+                }
+                if (pingEnabled) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = !customPingHostMode && pingHost == "8.8.8.8",
+                            onClick = { customPingHostMode = false; pingHost = "8.8.8.8" },
+                            label = { Text("8.8.8.8", fontSize = 10.5.sp) }
+                        )
+                        FilterChip(
+                            selected = !customPingHostMode && pingHost == "1.1.1.1",
+                            onClick = { customPingHostMode = false; pingHost = "1.1.1.1" },
+                            label = { Text("1.1.1.1", fontSize = 10.5.sp) }
+                        )
+                        FilterChip(
+                            selected = customPingHostMode,
+                            onClick = { customPingHostMode = true },
+                            label = { Text(if (effectiveIsCs) "Vlastní IP" else "Custom IP", fontSize = 10.5.sp) }
+                        )
+                    }
+                    if (customPingHostMode) {
+                        OutlinedTextField(
+                            value = pingHost,
+                            onValueChange = { pingHost = it.trim() },
+                            label = { Text(if (effectiveIsCs) "Cílová IPv4/host adresa pingu" else "Custom Ping Host/IP") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (effectiveIsCs) "SNTP časová referenční kontrola" else "SNTP Network Time Reference",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (effectiveIsCs) {
+                                "Porovnává GNSS a systémový čas proti CESNET / Cloudflare / cz.pool.ntp.org (UDP :123)"
+                            } else {
+                                "Cross-checks GNSS & system time against CESNET / Cloudflare / cz.pool.ntp.org (UDP :123)"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = sntpEnabled,
+                        onCheckedChange = { sntpEnabled = it },
+                        modifier = Modifier.testTag("settings_sntp_enabled_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
                 // S20 Online Lookups Toggle (opt-in)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -617,7 +738,7 @@ fun SettingsDialog(
                             } else {
                                 "Online lookups (BeaconDB, Nominatim, Overpass, RUIAN)"
                             },
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold
                         )
                         Text(
@@ -626,11 +747,57 @@ fun SettingsDialog(
                             } else {
                                 "Sends coordinates or serving cell IDs to external services to locate BTS masts (default: off)"
                             },
-                            style = MaterialTheme.typography.bodySmall,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Switch(checked = autoGeocodeBts, onCheckedChange = { autoGeocodeBts = it })
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                TextButton(
+                    onClick = { showNetworkTargetsDetails = !showNetworkTargetsDetails },
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (effectiveIsCs) {
+                            if (showNetworkTargetsDetails) "Skrýt seznam síťových cílů ▲" else "Zobrazit všechny síťové cíle aplikace ▼"
+                        } else {
+                            if (showNetworkTargetsDetails) "Hide network endpoints ▲" else "View all app network endpoints ▼"
+                        },
+                        fontSize = 10.5.sp,
+                        color = CyanTertiary
+                    )
+                }
+                if (showNetworkTargetsDetails) {
+                    Surface(
+                        color = DarkSlate900.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val items = if (effectiveIsCs) {
+                                listOf(
+                                    "• Mapové dlaždice: tile.openstreetmap.org (vypínatelné přes Pouze offline mapy)",
+                                    "• NTP čas (SNTP): tik.cesnet.cz, tak.cesnet.cz, time.cloudflare.com, cz.pool.ntp.org",
+                                    "• Ping odezva (TCP :53): ${pingHost.ifBlank { "8.8.8.8" }} (lze vypnout výše)",
+                                    "• Geokódování BTS (opt-in): nominatim.openstreetmap.org, overpass-api.de, ags.cuzk.cz (ČÚZK RÚIAN)",
+                                    "• BeaconDB BTS lookup (opt-in): api.beacondb.net"
+                                )
+                            } else {
+                                listOf(
+                                    "• Map tiles: tile.openstreetmap.org (disabled in Offline-Only mode)",
+                                    "• NTP time (SNTP): tik.cesnet.cz, tak.cesnet.cz, time.cloudflare.com, cz.pool.ntp.org",
+                                    "• Latency ping (TCP :53): ${pingHost.ifBlank { "8.8.8.8" }} (toggleable above)",
+                                    "• BTS geocoding (opt-in): nominatim.openstreetmap.org, overpass-api.de, ags.cuzk.cz (ČÚZK RÚIAN)",
+                                    "• BeaconDB cell lookup (opt-in): api.beacondb.net"
+                                )
+                            }
+                            items.forEach { line ->
+                                Text(text = line, style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp), color = TextSecondaryDark)
+                            }
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -803,6 +970,13 @@ fun SettingsDialog(
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(if (effectiveIsCs) "Vymazat naučenou mapu buněk" else "Clear Learned Cell Map", fontSize = 11.sp, color = RoseCritical)
                         }
+                        OutlinedButton(
+                            onClick = { showClearOldLearnedConfirm = true },
+                            enabled = obsCnt > 0,
+                            modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("clear_old_learned_cells_button")
+                        ) {
+                            Text(if (effectiveIsCs) "Vymazat buňky starší než 1 rok" else "Delete Cells Older Than 1 Year", fontSize = 11.sp, color = AmberWarning)
+                        }
                     }
                 }
 
@@ -904,17 +1078,59 @@ fun SettingsDialog(
                         modifier = Modifier.testTag("settings_offline_map_only_switch")
                     )
                 }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (effectiveIsCs) "Ukládat prohlížené dlaždice (limit mezipaměti)" else "Cache Viewed Tiles (Disk Limit)",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(200 to "200 MB", 500 to "500 MB", 1000 to "1000 MB").forEach { (mb, label) ->
+                        FilterChip(
+                            selected = offlineTileCacheMaxMb == mb,
+                            onClick = { offlineTileCacheMaxMb = mb },
+                            label = { Text(label, fontSize = 10.5.sp) }
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 val cacheMb = offlineCacheBytes / (1024.0 * 1024.0)
                 Text(
                     text = if (effectiveIsCs) {
-                        "Cache OSM: ${String.format(Locale.US, "%.1f", cacheMb)} MB • Stažených oblastí: ${offlineRegions.size}"
+                        "Využito mezipaměti OSM: ${String.format(Locale.US, "%.1f", cacheMb)} MB / $offlineTileCacheMaxMb MB"
                     } else {
-                        "OSM Cache: ${String.format(Locale.US, "%.1f", cacheMb)} MB • Regions: ${offlineRegions.size}"
+                        "OSM Cache Used: ${String.format(Locale.US, "%.1f", cacheMb)} MB / $offlineTileCacheMaxMb MB"
                     },
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
                     color = TextSecondaryDark
                 )
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onImportMbtiles,
+                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("import_mbtiles_button")
+                ) {
+                    Icon(imageVector = Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp), tint = CyanTertiary)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (effectiveIsCs) "Importovat offline mapu (.mbtiles/.sqlite)" else "Import Offline Map (.mbtiles/.sqlite)", fontSize = 11.sp)
+                }
+                if (settings.importedMbtilesName.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (effectiveIsCs) "Aktivní MBTiles: ${settings.importedMbtilesName}" else "Active MBTiles: ${settings.importedMbtilesName}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp),
+                            color = EmeraldSignal,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = onClearMbtiles, modifier = Modifier.minimumInteractiveComponentSize()) {
+                            Icon(imageVector = Icons.Default.Delete, contentDescription = "Remove MBTiles", tint = RoseCritical, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
                 offlineRegions.forEach { reg ->
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -934,6 +1150,34 @@ fun SettingsDialog(
                 if (offlineCacheBytes > 0L || offlineRegions.isNotEmpty()) {
                     OutlinedButton(onClick = onClearOfflineCache, modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize()) {
                         Text(if (effectiveIsCs) "Vymazat cache map" else "Clear Map Cache", fontSize = 11.sp, color = RoseCritical)
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Surface(
+                    color = DarkSlate900.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (effectiveIsCs) {
+                                "Podmínky OpenStreetMap zakazují hromadné stahování dlaždic ze serverů tile.openstreetmap.org. Prohlížené dlaždice se automaticky ukládají do mezipaměti výše. Pro celé oblasti použijte legální balíček .mbtiles/.sqlite (např. OpenMapTiles, MapTiler nebo vlastní export v QGIS/MOBAC)."
+                            } else {
+                                "OpenStreetMap tile usage policy prohibits bulk downloading from tile.openstreetmap.org. Viewed tiles are cached automatically up to the limit above. For full offline regions, import a legal .mbtiles/.sqlite package (e.g. OpenMapTiles, MapTiler, or QGIS/MOBAC export)."
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                            color = TextSecondaryDark
+                        )
+                        TextButton(
+                            onClick = { uriHandler.openUri("https://operations.osmfoundation.org/policies/tiles/") },
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text(
+                                text = if (effectiveIsCs) "Pravidla OSM Tile Usage Policy ↗" else "OSM Tile Usage Policy ↗",
+                                fontSize = 10.5.sp,
+                                color = CyanTertiary
+                            )
+                        }
                     }
                 }
 
@@ -1022,9 +1266,9 @@ fun SettingsDialog(
                                 text = if (!biometricAvailable) {
                                     if (effectiveIsCs) "Biometrie/PIN není v systému nastavena" else "No system biometrics/PIN configured"
                                 } else if (effectiveIsCs) {
-                                    "Ověří otisk prstu, obličej nebo PIN při spuštění aplikace"
+                                    "Ověří otisk prstu, obličej nebo PIN při startu i po návratu z pozadí"
                                 } else {
-                                    "Requires fingerprint, face, or device PIN on startup"
+                                    "Requires fingerprint, face, or device PIN on startup and resume"
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1036,6 +1280,62 @@ fun SettingsDialog(
                         enabled = biometricAvailable || biometricLockEnabled,
                         onCheckedChange = { biometricLockEnabled = it },
                         modifier = Modifier.testTag("settings_biometric_lock_switch")
+                    )
+                }
+
+                if (biometricLockEnabled) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (effectiveIsCs) "Zamknout po odchodu na pozadí" else "Lock Timeout After Background",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            0 to (if (effectiveIsCs) "Ihned" else "Immediately"),
+                            60 to "1 min",
+                            300 to "5 min"
+                        ).forEach { (sec, label) ->
+                            FilterChip(
+                                selected = lockTimeoutSeconds == sec,
+                                onClick = { lockTimeoutSeconds = sec },
+                                label = { Text(label, fontSize = 10.5.sp) }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(imageVector = Icons.Default.VisibilityOff, contentDescription = null, tint = CyanTertiary, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Column {
+                            Text(
+                                text = if (effectiveIsCs) "Skrýt obsah v přehledu aplikací" else "Hide Content in App Switcher",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (effectiveIsCs) {
+                                    "Nastaví FLAG_SECURE proti snímkům obrazovky a náhledu v přehledu úloh"
+                                } else {
+                                    "Applies FLAG_SECURE to block screenshots and recents preview"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = hideInRecents,
+                        onCheckedChange = { hideInRecents = it },
+                        modifier = Modifier.testTag("settings_hide_in_recents_switch")
                     )
                 }
 
@@ -1334,9 +1634,15 @@ fun SettingsDialog(
                             externalGnssDeviceAddress = externalGnssDeviceAddress,
                             externalGnssDeviceName = externalGnssDeviceName,
                             offlineMapOnly = offlineMapOnly,
+                            offlineTileCacheMaxMb = offlineTileCacheMaxMb,
                             rawGnssRinexEnabled = rawGnssRinexEnabled,
                             localEncryptionEnabled = localEncryptionEnabled,
-                            biometricLockEnabled = biometricLockEnabled
+                            biometricLockEnabled = biometricLockEnabled,
+                            lockTimeoutSeconds = lockTimeoutSeconds,
+                            hideInRecents = hideInRecents,
+                            pingEnabled = pingEnabled,
+                            pingHost = pingHost.ifBlank { "8.8.8.8" },
+                            sntpEnabled = sntpEnabled
                         )
                     )
                     onDismiss()
@@ -1384,34 +1690,121 @@ fun SettingsDialog(
         )
     }
 
+    if (showClearOldLearnedConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearOldLearnedConfirm = false },
+            title = { Text(if (effectiveIsCs) "Vymazat stará pozorování buněk?" else "Delete Old Learned Cells?") },
+            text = {
+                Text(
+                    if (effectiveIsCs) {
+                        "Odstraní naučené buňky (F1), které nebyly viděny déle než 1 rok (365 dní)."
+                    } else {
+                        "Removes learned cell observations (F1) last seen more than 1 year (365 days) ago."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearOldLearnedConfirm = false
+                        onClearOldLearnedCells()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AmberWarning, contentColor = DarkSlate900)
+                ) {
+                    Text(if (effectiveIsCs) "Vymazat staré" else "Delete Old")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearOldLearnedConfirm = false }) {
+                    Text(if (effectiveIsCs) "Zrušit" else "Cancel")
+                }
+            }
+        )
+    }
+
     if (showBackupPasswordDialog) {
+        val encryptionRequired = localEncryptionEnabled || isSqlCipherActive
+        val strength = CryptoVaultManager.evaluatePasswordStrength(backupPasswordText)
+        val isPasswordValid = if (encryptionRequired) {
+            backupPasswordText.length >= CryptoVaultManager.MIN_BACKUP_PASSWORD_LEN
+        } else {
+            backupPasswordText.isEmpty() || backupPasswordText.length >= CryptoVaultManager.MIN_BACKUP_PASSWORD_LEN
+        }
+        val strengthLabel = when (strength) {
+            CryptoVaultManager.PasswordStrength.EMPTY -> ""
+            CryptoVaultManager.PasswordStrength.TOO_SHORT -> if (effectiveIsCs) "Příliš krátké (min. 8 znaků)" else "Too short (min 8 chars)"
+            CryptoVaultManager.PasswordStrength.WEAK -> if (effectiveIsCs) "Slabé" else "Weak"
+            CryptoVaultManager.PasswordStrength.MEDIUM -> if (effectiveIsCs) "Střední" else "Medium"
+            CryptoVaultManager.PasswordStrength.STRONG -> if (effectiveIsCs) "Silné" else "Strong"
+        }
+        val strengthColor = when (strength) {
+            CryptoVaultManager.PasswordStrength.STRONG -> EmeraldSignal
+            CryptoVaultManager.PasswordStrength.MEDIUM -> AmberWarning
+            CryptoVaultManager.PasswordStrength.WEAK,
+            CryptoVaultManager.PasswordStrength.TOO_SHORT -> RoseCritical
+            CryptoVaultManager.PasswordStrength.EMPTY -> TextSecondaryDark
+        }
+
         AlertDialog(
             onDismissRequest = { showBackupPasswordDialog = false },
-            title = { Text(if (effectiveIsCs) "Heslo pro zálohu ZIP (volitelné)" else "Backup ZIP Password (Optional)") },
+            title = {
+                Text(
+                    if (encryptionRequired) {
+                        if (effectiveIsCs) "Heslo pro šifrovanou zálohu ZIP (povinné)" else "Encrypted Backup Password (Required)"
+                    } else {
+                        if (effectiveIsCs) "Heslo pro zálohu ZIP (volitelné)" else "Backup ZIP Password (Optional)"
+                    }
+                )
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = if (effectiveIsCs) {
-                            "Zadejte heslo pro šifrování AES-256-GCM, nebo ponechte prázdné pro nezašifrovaný ZIP."
+                        text = if (encryptionRequired) {
+                            if (effectiveIsCs) {
+                                "Lokální šifrování databáze je zapnuté. Pro export zálohy na jiné zařízení zadejte heslo (min. ${CryptoVaultManager.MIN_BACKUP_PASSWORD_LEN} znaků) — použije se AES-256-GCM (PBKDF2 600k)."
+                            } else {
+                                "Local database encryption is enabled. Enter a password (min ${CryptoVaultManager.MIN_BACKUP_PASSWORD_LEN} chars) for AES-256-GCM (PBKDF2 600k) portable backup."
+                            }
                         } else {
-                            "Enter a password for AES-256-GCM encryption, or leave empty for an unencrypted ZIP."
+                            if (effectiveIsCs) {
+                                "Zadejte heslo (min. ${CryptoVaultManager.MIN_BACKUP_PASSWORD_LEN} znaků) pro AES-256-GCM (PBKDF2 600k), nebo ponechte prázdné pro nezašifrovaný ZIP."
+                            } else {
+                                "Enter a password (min ${CryptoVaultManager.MIN_BACKUP_PASSWORD_LEN} chars) for AES-256-GCM encryption, or leave empty for an unencrypted ZIP."
+                            }
                         },
                         style = MaterialTheme.typography.bodySmall
                     )
                     OutlinedTextField(
                         value = backupPasswordText,
                         onValueChange = { backupPasswordText = it },
-                        label = { Text(if (effectiveIsCs) "Heslo (volitelné)" else "Password (optional)") },
+                        label = {
+                            Text(
+                                if (encryptionRequired) {
+                                    if (effectiveIsCs) "Heslo (min. 8 znaků)" else "Password (min 8 chars)"
+                                } else {
+                                    if (effectiveIsCs) "Heslo (volitelné)" else "Password (optional)"
+                                }
+                            )
+                        },
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().testTag("backup_password_input")
                     )
+                    if (strength != CryptoVaultManager.PasswordStrength.EMPTY) {
+                        Text(
+                            text = (if (effectiveIsCs) "Síla hesla: " else "Password strength: ") + strengthLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = strengthColor,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
+                    enabled = isPasswordValid,
                     onClick = {
-                        val pwd = backupPasswordText.takeIf { it.isNotBlank() }
+                        val pwd = backupPasswordText.takeIf { it.isNotEmpty() }
                         backupPasswordText = ""
                         showBackupPasswordDialog = false
                         onExportBackupZip(pwd)

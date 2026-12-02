@@ -25,33 +25,6 @@ class TelemetryWidgetProvider : AppWidgetProvider() {
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == ACTION_TOGGLE_LOGGING) {
-            val isLogging = TelemetryLoggingService.isLogging.value
-            if (isLogging) {
-                val stopIntent = Intent(context, TelemetryLoggingService::class.java).apply {
-                    action = TelemetryLoggingService.ACTION_STOP
-                }
-                context.startService(stopIntent)
-            } else {
-                val hasLoc = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
-                    PackageManager.PERMISSION_GRANTED
-                if (!hasLoc) {
-                    context.startActivity(Intent(context, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    })
-                } else {
-                    val startIntent = Intent(context, TelemetryLoggingService::class.java).apply {
-                        action = TelemetryLoggingService.ACTION_START
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        context.startForegroundService(startIntent)
-                    } else {
-                        context.startService(startIntent)
-                    }
-                }
-            }
-            updateWidgetsIfDue(context, force = true)
-        }
     }
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
@@ -111,7 +84,8 @@ class TelemetryWidgetProvider : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val toggleIntent = Intent(context, TelemetryWidgetProvider::class.java).apply {
+            val toggleIntent = Intent(context, WidgetToggleReceiver::class.java).apply {
+                component = ComponentName(context, WidgetToggleReceiver::class.java)
                 action = ACTION_TOGGLE_LOGGING
             }
             val togglePi = PendingIntent.getBroadcast(

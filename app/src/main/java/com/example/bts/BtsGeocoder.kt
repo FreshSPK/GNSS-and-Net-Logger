@@ -41,6 +41,18 @@ object BtsGeocoder {
     private val overpassMutex = Mutex()
     private var lastOverpassElapsedMs: Long = 0L
 
+    @Volatile
+    private var appVersionName: String = "1.11"
+
+    fun setAppVersion(versionName: String) {
+        if (versionName.isNotBlank()) {
+            appVersionName = versionName.trim()
+        }
+    }
+
+    private fun buildUserAgent(version: String = appVersionName): String =
+        "GNSSNetLogger/$version (+https://github.com/FreshSPK/GNSS-and-Net-Logger)"
+
     private fun readBoundedText(stream: InputStream, maxBytes: Int = MAX_RESPONSE_BYTES): String {
         val buffer = ByteArray(8192)
         val out = ByteArrayOutputStream()
@@ -96,6 +108,7 @@ object BtsGeocoder {
         rawUmisteni: String,
         searchCenterHint: Pair<Double, Double>? = null
     ): BtsGeocodeResult? {
+        val appVer = com.example.SignalLoggerApp.getAppVersionName(context).also { setAppVersion(it) }
         val hasAddressDetail = rawUmisteni.isNotBlank() && BtsGeoUtils.hasStreetOrNumberHint(rawUmisteni)
 
         if (hasAddressDetail) {
@@ -104,7 +117,7 @@ object BtsGeocoder {
             tryPlatformGeocoder(context, cleaned)?.let { (lat, lon) ->
                 return BtsGeocodeResult(lat, lon, "GEOCODER")
             }
-            tryNominatimGeocoder(context.packageName, cleaned)?.let { (lat, lon) ->
+            tryNominatimGeocoder(appVer, cleaned)?.let { (lat, lon) ->
                 return BtsGeocodeResult(lat, lon, "NOMINATIM")
             }
         } else if (rawUmisteni.isNotBlank()) {
@@ -128,11 +141,12 @@ object BtsGeocoder {
      */
     suspend fun geocodeCzechLocation(context: Context, rawUmisteni: String): Pair<Double, Double>? {
         if (rawUmisteni.isBlank()) return null
+        val appVer = com.example.SignalLoggerApp.getAppVersionName(context).also { setAppVersion(it) }
         if (BtsGeoUtils.hasStreetOrNumberHint(rawUmisteni)) {
             tryCuZkRuianGeocoder(rawUmisteni)?.let { return it.latitude to it.longitude }
             val query = BtsGeoUtils.cleanLocationForGeocoding(rawUmisteni)
             tryPlatformGeocoder(context, query)?.let { return it }
-            tryNominatimGeocoder(context.packageName, query)?.let { return it }
+            tryNominatimGeocoder(appVer, query)?.let { return it }
         } else {
             val anchor = fetchMunicipalityCenterForSearch(rawUmisteni)
             if (anchor != null) {
@@ -161,7 +175,7 @@ object BtsGeocoder {
                     requestMethod = "GET"
                     connectTimeout = 5000
                     readTimeout = 5000
-                    setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
+                    setRequestProperty("User-Agent", buildUserAgent())
                 }
                 if (conn.responseCode == 200) {
                     val body = readBoundedText(conn.inputStream)
@@ -196,7 +210,7 @@ object BtsGeocoder {
                 requestMethod = "GET"
                 connectTimeout = 4500
                 readTimeout = 4500
-                setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
+                setRequestProperty("User-Agent", buildUserAgent())
             }
             if (conn.responseCode == 200) {
                 val body = readBoundedText(conn.inputStream)
@@ -279,7 +293,7 @@ object BtsGeocoder {
                     connectTimeout = 6000
                     readTimeout = 8000
                     setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-                    setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
+                    setRequestProperty("User-Agent", buildUserAgent())
                 }
                 conn.outputStream.use { os -> os.write(postBody.toByteArray(Charsets.UTF_8)) }
                 val code = conn.responseCode
@@ -442,7 +456,7 @@ object BtsGeocoder {
                     connectTimeout = 5000
                     readTimeout = 5000
                     setRequestProperty("Content-Type", "application/json")
-                    setRequestProperty("User-Agent", "GNSSNetLogger/1.9 (VUT-FEKT)")
+                    setRequestProperty("User-Agent", buildUserAgent())
                 }
                 conn.outputStream.use { os ->
                     os.write(payload.toByteArray(Charsets.UTF_8))
@@ -543,7 +557,7 @@ object BtsGeocoder {
         }
     }
 
-    private suspend fun tryNominatimGeocoder(packageName: String, query: String): Pair<Double, Double>? {
+    private suspend fun tryNominatimGeocoder(appVersion: String, query: String): Pair<Double, Double>? {
         return withContext(Dispatchers.IO) {
             val encoded = URLEncoder.encode(query, "UTF-8")
             val url = URL("https://nominatim.openstreetmap.org/search?format=json&limit=3&countrycodes=cz&addressdetails=1&q=$encoded")
@@ -555,7 +569,7 @@ object BtsGeocoder {
                         requestMethod = "GET"
                         connectTimeout = 5000
                         readTimeout = 5000
-                        setRequestProperty("User-Agent", "$packageName/1.9 (VUT-FEKT-SignalLogger)")
+                        setRequestProperty("User-Agent", buildUserAgent(appVersion))
                     }
                     val code = conn.responseCode
                     if (code == 200) {

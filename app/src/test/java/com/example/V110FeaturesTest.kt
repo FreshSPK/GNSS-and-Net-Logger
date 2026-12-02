@@ -114,7 +114,10 @@ class V110FeaturesTest {
         assertEquals(9, ring.size)
         assertTrue(ring.contains(GeohashUtils.encode(49.2266, 16.5750, 6)))
 
+        val baseMs = 1_700_000_000_000L
+        val dayMs = 86_400_000L
         val areaHistory = (0 until 6).map { idx ->
+            val ts = baseMs + idx * dayMs
             CellObservationEntity(
                 plmn = "23001",
                 rat = "LTE",
@@ -123,13 +126,16 @@ class V110FeaturesTest {
                 tac = 31001,
                 arfcn = 1300,
                 gridId = ring[0],
-                firstSeenMs = 1_700_000_000_000L + idx * 3_600_000L,
-                lastSeenMs = 1_700_000_000_000L + idx * 3_600_000L,
+                firstSeenMs = baseMs,
+                lastSeenMs = ts,
                 seenCount = 4,
-                maxRsrp = -78
+                maxRsrp = -78,
+                seenDays = 3,
+                lastSeenDay = ts / dayMs
             )
         }
-        // Unseen cell in explored grid -> unknown = true
+        val evalNowMs = baseMs + 6 * dayMs
+        // Unseen cell in explored grid (>= 5 distinct calendar days) -> unknown = true
         val evalUnknown = LearnedCellEvaluator.evaluate(
             plmn = "23001",
             ciLong = 999999L,
@@ -137,12 +143,13 @@ class V110FeaturesTest {
             tac = 31001,
             arfcn = 1300,
             areaObs = areaHistory,
-            sameCiObs = emptyList()
+            sameCiObs = emptyList(),
+            nowMs = evalNowMs
         )
         assertTrue(evalUnknown.unknown)
         assertFalse(evalUnknown.conflict)
 
-        // Same CI with conflicting PCI/TAC -> conflict = true
+        // Same CI with conflicting PCI/TAC within 180 days & seenDays >= 2 -> conflict = true
         val evalConflict = LearnedCellEvaluator.evaluate(
             plmn = "23001",
             ciLong = 5000L,
@@ -150,7 +157,8 @@ class V110FeaturesTest {
             tac = 99999,
             arfcn = 1300,
             areaObs = areaHistory,
-            sameCiObs = listOf(areaHistory.first())
+            sameCiObs = listOf(areaHistory.first()),
+            nowMs = evalNowMs
         )
         assertTrue(evalConflict.conflict)
     }
@@ -450,13 +458,13 @@ class V110FeaturesTest {
         controller.pause().stop().destroy()
     }
 
-    // Verify 23-page User & Technical Manual rendering (CS & EN) across all pages onto real Canvas
+    // Verify 27-page User & Technical Manual rendering (CS & EN) across all pages onto real Canvas
     @Test
     fun testUserManualPdfGenerator20Pages() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("GNSS_Net_Logger_v1.10_Manual_CS.pdf", com.example.export.UserManualPdfGenerator.manualFilename(true))
-        assertEquals("GNSS_Net_Logger_v1.10_Manual_EN.pdf", com.example.export.UserManualPdfGenerator.manualFilename(false))
-        assertEquals(23, com.example.export.UserManualPdfGenerator.TOTAL_PAGES)
+        assertEquals("GNSS_Net_Logger_v1.11_Manual_CS.pdf", com.example.export.UserManualPdfGenerator.manualFilename(true))
+        assertEquals("GNSS_Net_Logger_v1.11_Manual_EN.pdf", com.example.export.UserManualPdfGenerator.manualFilename(false))
+        assertEquals(27, com.example.export.UserManualPdfGenerator.TOTAL_PAGES)
 
         for (isCs in listOf(true, false)) {
             val renderedPages = mutableListOf<Int>()
@@ -484,7 +492,7 @@ class V110FeaturesTest {
                     }
                 }
             )
-            assertEquals((1..23).toList(), renderedPages)
+            assertEquals((1..27).toList(), renderedPages)
         }
     }
 }

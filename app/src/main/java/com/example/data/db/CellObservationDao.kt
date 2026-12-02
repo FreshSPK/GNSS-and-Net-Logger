@@ -40,19 +40,25 @@ interface CellObservationDao {
         for (item in items) {
             val prev = findExact(item.plmn, item.rat, item.ci, item.pci, item.tac, item.arfcn, item.gridId)
             if (prev == null) {
-                merged.add(item)
+                val itemDay = if (item.lastSeenDay > 0L) item.lastSeenDay else (item.lastSeenMs / 86_400_000L)
+                merged.add(item.copy(seenDays = item.seenDays.coerceAtLeast(1), lastSeenDay = itemDay))
             } else {
                 val bestRsrp = when {
                     prev.maxRsrp == null -> item.maxRsrp
                     item.maxRsrp == null -> prev.maxRsrp
                     else -> maxOf(prev.maxRsrp, item.maxRsrp)
                 }
+                val prevDay = if (prev.lastSeenDay > 0L) prev.lastSeenDay else (prev.lastSeenMs / 86_400_000L)
+                val itemDay = if (item.lastSeenDay > 0L) item.lastSeenDay else (item.lastSeenMs / 86_400_000L)
+                val nextDays = if (itemDay != prevDay) prev.seenDays + 1 else prev.seenDays.coerceAtLeast(1)
                 merged.add(
                     prev.copy(
                         firstSeenMs = minOf(prev.firstSeenMs, item.firstSeenMs),
                         lastSeenMs = maxOf(prev.lastSeenMs, item.lastSeenMs),
                         seenCount = prev.seenCount + item.seenCount,
-                        maxRsrp = bestRsrp
+                        maxRsrp = bestRsrp,
+                        seenDays = nextDays,
+                        lastSeenDay = maxOf(prevDay, itemDay)
                     )
                 )
             }
@@ -84,6 +90,9 @@ interface CellObservationDao {
             "FROM cell_observations"
     )
     suspend fun getStats(): LearnedCellStats
+
+    @Query("DELETE FROM cell_observations WHERE lastSeenMs < :cutoffMs")
+    suspend fun deleteOlderThan(cutoffMs: Long): Int
 
     @Query("DELETE FROM cell_observations")
     suspend fun deleteAll()

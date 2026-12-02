@@ -19,7 +19,7 @@ import java.io.RandomAccessFile
         SecurityIncidentEntity::class,
         CoverageGridEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -38,9 +38,25 @@ abstract class AppDatabase : RoomDatabase() {
         }
     }
 
+    enum class DbOpenState {
+        UNINITIALIZED,
+        READY,
+        KEY_UNAVAILABLE
+    }
+
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
+
+        private val _dbOpenState = kotlinx.coroutines.flow.MutableStateFlow(DbOpenState.UNINITIALIZED)
+        val dbOpenState: kotlinx.coroutines.flow.StateFlow<DbOpenState> = _dbOpenState
+
+        private val _encryptionStatusMessage = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        val encryptionStatusMessage: kotlinx.coroutines.flow.StateFlow<String?> = _encryptionStatusMessage
+
+        fun clearEncryptionStatusMessage() {
+            _encryptionStatusMessage.value = null
+        }
 
         val MIGRATION_2_3 = object : Migration(2, 3) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -213,7 +229,15 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        const val CURRENT_DB_VERSION = 9
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cell_observations ADD COLUMN seenDays INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE cell_observations ADD COLUMN lastSeenDay INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE cell_observations SET lastSeenDay = CAST(lastSeenMs / 86400000 AS INTEGER) WHERE lastSeenDay = 0 AND lastSeenMs > 0")
+            }
+        }
+
+        const val CURRENT_DB_VERSION = 10
         const val DB_NAME = "signal_gnss_logger.db"
 
         private fun readSqliteUserVersion(dbFile: File): Int? {
@@ -252,14 +276,25 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private fun cleanupUnencryptedDbBackups(context: Context) {
+            try {
+                File(context.filesDir, "db_backup").deleteRecursively()
+                File(context.filesDir, "pre_restore_backup").deleteRecursively()
+            } catch (_: Exception) {
+            }
+        }
+
         fun closeInstance() {
             synchronized(this) {
                 try {
-                    INSTANCE?.checkpointWal()
+                    if (_dbOpenState.value == DbOpenState.READY) {
+                        INSTANCE?.checkpointWal()
+                    }
                     INSTANCE?.close()
                 } catch (_: Exception) {
                 } finally {
                     INSTANCE = null
+                    _dbOpenState.value = DbOpenState.UNINITIALIZED
                 }
             }
         }
@@ -275,31 +310,109 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        private fun tryBuildEncryptedFactory(context: Context, dbFile: File): androidx.sqlite.db.SupportSQLiteOpenHelper.Factory? {
-            return try {
-                val prefs = context.getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
-                val wantEncryption = prefs.getBoolean("local_encryption_enabled", false)
-                val fileIsEncrypted = isSqlCipherHeader(dbFile)
-                if (!wantEncryption && !fileIsEncrypted) return null
+        private data class FactoryAttempt(
+            val factory: androidx.sqlite.db.SupportSQLiteOpenHelper.Factory?,
+            val state: DbOpenState
+        )
 
+        private fun tryBuildEncryptedFactory(context: Context, dbFile: File): FactoryAttempt {
+            val prefs = context.getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
+            val wantEncryption = prefs.getBoolean("local_encryption_enabled", false)
+            val fileIsEncrypted = isSqlCipherHeader(dbFile)
+
+            if (!wantEncryption && !fileIsEncrypted) {
+                return FactoryAttempt(factory = null, state = DbOpenState.READY)
+            }
+
+            return try {
                 System.loadLibrary("sqlcipher")
-                val passphrase = CryptoVaultManager.getOrCreateDbPassphrase(context) ?: return null
-                // If an existing unencrypted DB exists and encryption was newly toggled on, keep using plain until migrated via helper,
-                // OR if DB doesn't exist / is already encrypted, open with SQLCipher.
-                if (dbFile.exists() && !fileIsEncrypted) {
-                    migratePlainToEncrypted(context, dbFile, passphrase)
+
+                if (fileIsEncrypted) {
+                    val existingPass = CryptoVaultManager.getExistingDbPassphrase(context)
+                        ?: return FactoryAttempt(factory = null, state = DbOpenState.KEY_UNAVAILABLE)
+
+                    // Probe decryption before Room touches the file
+                    val probeOk = try {
+                        net.zetetic.database.sqlcipher.SQLiteDatabase.openDatabase(
+                            dbFile.absolutePath,
+                            existingPass,
+                            null,
+                            net.zetetic.database.sqlcipher.SQLiteDatabase.OPEN_READONLY,
+                            null
+                        ).use { probeDb ->
+                            probeDb.rawQuery("SELECT count(*) FROM sqlite_master", null).use { c ->
+                                c.moveToFirst()
+                            }
+                        }
+                        true
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!probeOk) {
+                        return FactoryAttempt(factory = null, state = DbOpenState.KEY_UNAVAILABLE)
+                    }
+                    cleanupUnencryptedDbBackups(context)
+                    FactoryAttempt(
+                        factory = net.zetetic.database.sqlcipher.SupportOpenHelperFactory(existingPass),
+                        state = DbOpenState.READY
+                    )
+                } else {
+                    // Unencrypted (or new) DB while local_encryption_enabled == true
+                    val passphrase = CryptoVaultManager.getOrCreateDbPassphrase(context)
+                    if (passphrase == null) {
+                        prefs.edit().putBoolean("local_encryption_enabled", false).apply()
+                        _encryptionStatusMessage.value =
+                            "SQLCipher encryption unavailable (Keystore error). Database stays unencrypted."
+                        return FactoryAttempt(factory = null, state = DbOpenState.READY)
+                    }
+                    if (dbFile.exists() && dbFile.length() >= 16L) {
+                        val ok = migratePlainToEncrypted(context, dbFile, passphrase)
+                        if (!ok) {
+                            prefs.edit().putBoolean("local_encryption_enabled", false).apply()
+                            _encryptionStatusMessage.value =
+                                "Database encryption migration failed. Original unencrypted database kept intact."
+                            return FactoryAttempt(factory = null, state = DbOpenState.READY)
+                        }
+                    }
+                    cleanupUnencryptedDbBackups(context)
+                    FactoryAttempt(
+                        factory = net.zetetic.database.sqlcipher.SupportOpenHelperFactory(passphrase),
+                        state = DbOpenState.READY
+                    )
                 }
-                net.zetetic.database.sqlcipher.SupportOpenHelperFactory(passphrase)
+            } catch (t: Throwable) {
+                if (fileIsEncrypted) {
+                    FactoryAttempt(factory = null, state = DbOpenState.KEY_UNAVAILABLE)
+                } else {
+                    prefs.edit().putBoolean("local_encryption_enabled", false).apply()
+                    _encryptionStatusMessage.value =
+                        "SQLCipher library load failed (${t.message}). Database stays unencrypted."
+                    FactoryAttempt(factory = null, state = DbOpenState.READY)
+                }
+            }
+        }
+
+        private fun querySingleLong(
+            db: net.zetetic.database.sqlcipher.SQLiteDatabase,
+            sql: String
+        ): Long? {
+            return try {
+                db.rawQuery(sql, null).use { c ->
+                    if (c.moveToFirst()) c.getLong(0) else null
+                }
             } catch (_: Throwable) {
                 null
             }
         }
 
-        private fun migratePlainToEncrypted(context: Context, dbFile: File, passphrase: ByteArray) {
-            try {
-                val encTemp = File(dbFile.parentFile, "${DB_NAME}.enc.tmp")
+        private fun migratePlainToEncrypted(context: Context, dbFile: File, passphrase: ByteArray): Boolean {
+            val encTemp = File(dbFile.parentFile, "${DB_NAME}.enc.tmp")
+            return try {
                 if (encTemp.exists()) encTemp.delete()
                 val passStr = String(passphrase, Charsets.UTF_8).replace("'", "''")
+                var srcSessions: Long? = null
+                var srcRecords: Long? = null
+
                 val plainDb = net.zetetic.database.sqlcipher.SQLiteDatabase.openDatabase(
                     dbFile.absolutePath,
                     null,
@@ -308,18 +421,122 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                 plainDb.use { db ->
                     val userVer = db.version
+                    srcSessions = querySingleLong(db, "SELECT count(*) FROM log_sessions")
+                    srcRecords = querySingleLong(db, "SELECT count(*) FROM telemetry_records")
                     db.execSQL("ATTACH DATABASE '${encTemp.absolutePath}' AS encrypted KEY '$passStr';")
                     db.rawExecSQL("SELECT sqlcipher_export('encrypted');")
                     db.execSQL("PRAGMA encrypted.user_version = $userVer;")
                     db.execSQL("DETACH DATABASE encrypted;")
                 }
-                if (encTemp.exists() && encTemp.length() > 0L) {
-                    File("${dbFile.absolutePath}-wal").delete()
-                    File("${dbFile.absolutePath}-shm").delete()
-                    dbFile.delete()
-                    encTemp.renameTo(dbFile)
+
+                if (!encTemp.exists() || encTemp.length() < 16L) {
+                    encTemp.delete()
+                    return false
                 }
+
+                // Verify encrypted DB by opening it with the key and matching row counts
+                val verified = net.zetetic.database.sqlcipher.SQLiteDatabase.openDatabase(
+                    encTemp.absolutePath,
+                    passphrase,
+                    null,
+                    net.zetetic.database.sqlcipher.SQLiteDatabase.OPEN_READONLY,
+                    null
+                ).use { encDb ->
+                    val dstSessions = querySingleLong(encDb, "SELECT count(*) FROM log_sessions")
+                    val dstRecords = querySingleLong(encDb, "SELECT count(*) FROM telemetry_records")
+                    (srcSessions == null || dstSessions == srcSessions) &&
+                        (srcRecords == null || dstRecords == srcRecords)
+                }
+                if (!verified) {
+                    encTemp.delete()
+                    return false
+                }
+
+                File("${dbFile.absolutePath}-wal").delete()
+                File("${dbFile.absolutePath}-shm").delete()
+                dbFile.delete()
+                if (!encTemp.renameTo(dbFile)) {
+                    encTemp.copyTo(dbFile, overwrite = true)
+                    encTemp.delete()
+                }
+                cleanupUnencryptedDbBackups(context)
+                true
             } catch (_: Throwable) {
+                encTemp.delete()
+                false
+            }
+        }
+
+        fun migratePlainToEncryptedAfterRestore(context: Context, dbFile: File): Boolean {
+            return try {
+                if (!dbFile.exists() || isSqlCipherHeader(dbFile)) return false
+                System.loadLibrary("sqlcipher")
+                val passphrase = CryptoVaultManager.getOrCreateDbPassphrase(context) ?: return false
+                migratePlainToEncrypted(context, dbFile, passphrase)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        fun exportPlainCopy(context: Context, destFile: File): Boolean {
+            val appCtx = context.applicationContext
+            val dbFile = appCtx.getDatabasePath(DB_NAME)
+            if (!dbFile.exists()) return false
+            getInstance(appCtx).checkpointWal()
+
+            if (!isSqlCipherHeader(dbFile)) {
+                dbFile.copyTo(destFile, overwrite = true)
+                return destFile.exists() && !isSqlCipherHeader(destFile)
+            }
+
+            return try {
+                System.loadLibrary("sqlcipher")
+                val passphrase = CryptoVaultManager.getExistingDbPassphrase(appCtx) ?: return false
+                if (destFile.exists()) destFile.delete()
+                val encDb = net.zetetic.database.sqlcipher.SQLiteDatabase.openDatabase(
+                    dbFile.absolutePath,
+                    passphrase,
+                    null,
+                    net.zetetic.database.sqlcipher.SQLiteDatabase.OPEN_READONLY,
+                    null
+                )
+                encDb.use { db ->
+                    val userVer = db.version
+                    val escapedPath = destFile.absolutePath.replace("'", "''")
+                    db.execSQL("ATTACH DATABASE '$escapedPath' AS plain KEY '';")
+                    db.rawExecSQL("SELECT sqlcipher_export('plain');")
+                    db.execSQL("PRAGMA plain.user_version = $userVer;")
+                    db.execSQL("DETACH DATABASE plain;")
+                }
+                destFile.exists() && destFile.length() >= 16L && !isSqlCipherHeader(destFile)
+            } catch (_: Throwable) {
+                destFile.delete()
+                false
+            }
+        }
+
+        fun retryOpen(context: Context): AppDatabase {
+            synchronized(this) {
+                closeInstance()
+                return getInstance(context)
+            }
+        }
+
+        fun deleteLocalDatabaseAndReset(context: Context): AppDatabase {
+            val appCtx = context.applicationContext
+            synchronized(this) {
+                closeInstance()
+                val dbFile = appCtx.getDatabasePath(DB_NAME)
+                File("${dbFile.absolutePath}-wal").delete()
+                File("${dbFile.absolutePath}-shm").delete()
+                dbFile.delete()
+                cleanupUnencryptedDbBackups(appCtx)
+                CryptoVaultManager.clearDbPassphrase(appCtx)
+                appCtx.getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("local_encryption_enabled", false)
+                    .apply()
+                return getInstance(appCtx)
             }
         }
 
@@ -328,8 +545,19 @@ abstract class AppDatabase : RoomDatabase() {
                 INSTANCE ?: run {
                     val appCtx = context.applicationContext
                     val dbFile = appCtx.getDatabasePath(DB_NAME)
-                    val cipherFactory = tryBuildEncryptedFactory(appCtx, dbFile)
-                    if (cipherFactory == null) {
+                    val attempt = tryBuildEncryptedFactory(appCtx, dbFile)
+                    _dbOpenState.value = attempt.state
+
+                    if (attempt.state == DbOpenState.KEY_UNAVAILABLE) {
+                        // Return safe in-memory stub without touching the encrypted DB file on disk
+                        val stub = Room.inMemoryDatabaseBuilder(appCtx, AppDatabase::class.java)
+                            .allowMainThreadQueries()
+                            .build()
+                        INSTANCE = stub
+                        return@run stub
+                    }
+
+                    if (attempt.factory == null) {
                         backupDatabaseIfNeeded(appCtx)
                     }
                     val builder = Room.databaseBuilder(
@@ -344,11 +572,12 @@ abstract class AppDatabase : RoomDatabase() {
                             MIGRATION_5_6,
                             MIGRATION_6_7,
                             MIGRATION_7_8,
-                            MIGRATION_8_9
+                            MIGRATION_8_9,
+                            MIGRATION_9_10
                         )
                         .fallbackToDestructiveMigrationFrom(1)
-                    if (cipherFactory != null) {
-                        builder.openHelperFactory(cipherFactory)
+                    if (attempt.factory != null) {
+                        builder.openHelperFactory(attempt.factory)
                     }
                     val instance = builder.build()
                     INSTANCE = instance

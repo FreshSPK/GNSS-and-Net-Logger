@@ -373,7 +373,7 @@ class GnssTelemetryEngine(
                 verticalAccuracyM = vAcc,
                 isMockLocation = isMock,
                 fixTimestampMs = loc.time.takeIf { it > 0L },
-                fixElapsedMs = if (loc.time > 0L) nowElapsed else null,
+                fixElapsedMs = if (loc.time > 0L) (loc.elapsedRealtimeNanos / 1_000_000L).takeIf { it > 0L } ?: nowElapsed else null,
                 jumpEventsCount = jumpEventsCount,
                 jumpsLast120s = jumpTimestampsElapsed.size,
                 lastJumpSpeedMs = lastJumpSpeedMs,

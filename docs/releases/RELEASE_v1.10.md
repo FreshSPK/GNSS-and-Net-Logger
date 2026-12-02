@@ -4,8 +4,8 @@
 **Release Title:** `GNSS & Net Logger v1.10 – Forensic Cell Map, Environment Profiles, 50m Coverage Heatmap, Synced Replay, RINEX 3.03, Offline Maps & Encrypted Vault`  
 **Author:** Ing. Jan Kufa, Ph.D. — Department of Radio Electronics (UREL), FEKT, Brno University of Technology (VUT Brno)  
 **Repository:** [https://github.com/FreshSPK/GNSS-and-Net-Logger](https://github.com/FreshSPK/GNSS-and-Net-Logger)  
-**Package:** [`APK/GNSS_Net_Logger_v1.10.apk.zip`](APK/GNSS_Net_Logger_v1.10.apk.zip)  
-**Manuals (23 Pages):** [English PDF (`_EN.pdf`)](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf) · [Český PDF (`_CS.pdf`)](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf)
+**Package:** [`APK/GNSS_Net_Logger_v1.10.apk.zip`](../../APK/GNSS_Net_Logger_v1.10.apk.zip)  
+**Manuals (23 Pages in v1.10):** Exportable in-app (`Info ⓘ`); superseded by `v1.11` 27-page manual + 2-page Quick Guide.
 
 ---
 
@@ -25,7 +25,7 @@
 #### 📊 Analytics, 50m Coverage Heatmap, Replay & Raw GNSS (`F7–F12`)
 * **50 m Multi-Session Coverage Grid (`F7`, `coverage_grid`):** Aggregates median RSRP/SINR polygons with a dedicated **Map** layer (filtered by SIM / PLMN / RAT) and **GeoJSON** export (`≥ 3` samples).
 * **Deep Session Analytics (`F8`):** RAT technology shares, 10-bin RSRP/SINR histograms, handover coordinates, longest no-service outages, battery drain (`%/h`), and multi-session **Summary CSV** export.
-* **Charts Compare Mode (`F9`) & Synced Replay (`F10`):** Overlay **SIM 1 vs. SIM 2** or **Session A vs. Session B** in *Charts*, plus `0.5×–10×` **Synced Map + Charts Replay** (`SessionReplayPlayer`).
+* **Charts Compare Mode (`F9`) & Synced Replay (`F10`):** Overlay **SIM 1 vs. SIM 2** or **Session A vs. B** in *Charts*, plus `0.5×–10×` **Synced Map + Charts Replay** (`SessionReplayPlayer`).
 * **Raw GNSS & RINEX 3.03 (`F11`):** Logs raw pseudorange, Doppler, and carrier phase to **`.txt` (GnssLogger)** and **RINEX 3.03 `.obs`** with SAF export.
 * **Auto-Waypoints (`F12`):** Automatically tags no-service outages, critical alarms, and RAT transitions alongside manual checkpoints.
 
@@ -33,7 +33,7 @@
 * **Offline OSM Maps (`F14`):** Bounded regional OSM tile downloader (`OfflineMapManager`) with size limits, cache purge, and *Offline Map Only* mode.
 * **Full ZIP Backup/Restore & CSV Import (`F15`):** Exports Room DB + preferences to an optional **AES-256 encrypted ZIP**, restores from ZIP, and imports CSV tracks into *History*.
 * **Quick Settings Tile & Home Widget (`F16`):** System tile (`QuickLogTileService`) and launcher widget (`TelemetryWidgetProvider`) with live logging status, SIM 1 RSRP, and Risk Index.
-* **SQLCipher & Biometric Lock (`F18`):** Optional Android Keystore-backed **SQLCipher** database encryption and startup `BiometricPrompt` gate, backed by **Room v9 (`MIGRATION_8_9`)** and the **23-page User & Technical Manual** ([`docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_EN.pdf)).
+* **SQLCipher & Biometric Lock (`F18`):** Optional Android Keystore-backed **SQLCipher** database encryption and startup `BiometricPrompt` gate, backed by **Room v9 (`MIGRATION_8_9`)**.
 
 ---
 
@@ -59,7 +59,7 @@
 * **Offline mapy OSM (`F14`):** Správce stažení regionů (`OfflineMapManager`) s limitem dlaždic, promazáním cache a režimem *Pouze offline mapa*.
 * **Záloha/obnova ZIP & import CSV (`F15`):** Export DB a nastavení do volitelně **AES-256 šifrovaného ZIPu**, obnova ze zálohy a import CSV stop do *Historie*.
 * **Dlaždice Rychlého nastavení & Widget (`F16`):** Systémová dlaždice (`QuickLogTileService`) a widget na plochu (`TelemetryWidgetProvider`) se stavem záznamu, RSRP a Risk Indexem.
-* **SQLCipher & Biometrický zámek (`F18`):** Volitelné šifrování lokální DB pomocí **SQLCipher** (Android Keystore) a biometrický zámek při startu, postaveno na **Room v9 (`MIGRATION_8_9`)** s novým **23stránkovým technickým manuálem** ([`docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf`](docs/GNSS_Net_Logger_v1.10_Manual_CS.pdf)).
+* **SQLCipher & Biometrický zámek (`F18`):** Volitelné šifrování lokální DB pomocí **SQLCipher** (Android Keystore) a biometrický zámek při startu, postaveno na **Room v9 (`MIGRATION_8_9`)**.
 
 ---
 

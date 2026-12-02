@@ -40,6 +40,8 @@ class CellularTelemetryEngine(
     @Volatile
     private var pingEnabled = true
     @Volatile
+    private var pingHost: String = "8.8.8.8"
+    @Volatile
     private var pingIntervalMs = 10_000L
     @Volatile
     private var uiInForeground = true
@@ -83,6 +85,15 @@ class CellularTelemetryEngine(
         if (pingEnabled == enabled) return
         pingEnabled = enabled
         reconcilePingJob()
+    }
+
+    fun setPingHost(host: String) {
+        val cleaned = host.trim().ifBlank { "8.8.8.8" }
+        if (pingHost == cleaned) return
+        pingHost = cleaned
+        if (pingJob?.isActive == true) {
+            startPingMonitor()
+        }
     }
 
     fun setPingIntervalMs(intervalMs: Long) {
@@ -173,7 +184,8 @@ class CellularTelemetryEngine(
         pingJob?.cancel()
         pingJob = scope.launch(Dispatchers.IO) {
             while (isActive && isRunning && pingEnabled && (uiInForeground || isLoggingActive)) {
-                val pingResult = measureSocketPing(byteArrayOf(8, 8, 8, 8), 53, 2000)
+                val targetHost = pingHost
+                val pingResult = measureSocketPing(targetHost, 53, 2000)
                 _cellularState.update {
                     it.copy(
                         pingRttMs = pingResult.first,
@@ -216,10 +228,14 @@ class CellularTelemetryEngine(
         }
     }
 
-    private fun measureSocketPing(ipBytes: ByteArray, port: Int, timeoutMs: Int): Pair<Long?, Boolean> {
+    private fun measureSocketPing(host: String, port: Int, timeoutMs: Int): Pair<Long?, Boolean> {
         val cellNet = findCellularNetwork() ?: return Pair(null, false)
         return try {
-            val addr = InetAddress.getByAddress(ipBytes)
+            val addr = try {
+                cellNet.getByName(host)
+            } catch (_: Exception) {
+                InetAddress.getByName(host)
+            }
             val startTime = SystemClock.elapsedRealtime()
             cellNet.socketFactory.createSocket().use { socket ->
                 socket.connect(InetSocketAddress(addr, port), timeoutMs)

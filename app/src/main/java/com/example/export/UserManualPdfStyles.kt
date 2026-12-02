@@ -74,7 +74,7 @@ internal object ManualPdfStyle {
         c.drawRect(0f, 0f, PAGE_WIDTH.toFloat(), 32f, fillPaint(DARK_NAVY))
         c.drawRect(0f, 32f, PAGE_WIDTH.toFloat(), 34.5f, fillPaint(CYAN))
         c.drawText(chapterLabel, MARGIN, 21f, textPaint(8.6f, Color.WHITE, bold = true))
-        c.drawText("v1.10", PAGE_WIDTH - MARGIN - 25f, 21f, textPaint(8.6f, Color.parseColor("#38BDF8"), bold = true))
+        c.drawText("v1.11", PAGE_WIDTH - MARGIN - 25f, 21f, textPaint(8.6f, Color.parseColor("#38BDF8"), bold = true))
     }
 
     fun drawPageFooter(c: Canvas, pageNum: Int, totalPages: Int, isCs: Boolean) {
@@ -82,7 +82,7 @@ internal object ManualPdfStyle {
         c.drawLine(MARGIN, y - 8f, PAGE_WIDTH - MARGIN, y - 8f, strokePaint(CARD_BORDER, 0.8f))
         val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         c.drawText(
-            "GNSS & Net Logger v1.10 • Ing. Jan Kufa, Ph.D. (VUT FEKT UREL) • $dateStr",
+            "GNSS & Net Logger v1.11 • Ing. Jan Kufa, Ph.D. (VUT FEKT UREL) • $dateStr",
             MARGIN, y + 4f, textPaint(7.4f, MUTED)
         )
         val pageLabel = if (isCs) "Strana $pageNum / $totalPages" else "Page $pageNum / $totalPages"
@@ -496,9 +496,9 @@ internal object ManualPdfStyle {
             if (isCs) "SecurityAnalyzer (31 testů)\nProfily, Geohash & Risk Index" else "SecurityAnalyzer (31 checks)\nProfiles, Geohash & Risk Index")
 
         drawDiagramBox(c, col3X, topY + 12f, colW, 30f, Color.parseColor("#E2E8F0"), DARK_NAVY,
-            if (isCs) "Compose M3 (7 záložek)\nOSM / Offline • Widget / Tile" else "Compose M3 (7 Tabs)\nOSM / Offline • Widget / Tile")
+            if (isCs) "Compose M3 (7 záložek)\nOSM / MBTiles • Widget" else "Compose M3 (7 Tabs)\nOSM / MBTiles • Widget")
         drawDiagramBox(c, col3X, topY + 48f, colW, 30f, EMERALD_BG, EMERALD,
-            if (isCs) "Room v9 (+SQLCipher) & Export\nCSV, KML, GPX, GeoJSON, RINEX" else "Room v9 (+SQLCipher) & Exports\nCSV, KML, GPX, GeoJSON, RINEX")
+            if (isCs) "Room v10 (+SQLCipher) & Export\nCSV, KML, GPX, GeoJSON, RINEX" else "Room v10 (+SQLCipher) & Exports\nCSV, KML, GPX, GeoJSON, RINEX")
 
         drawArrow(c, col1X + colW, topY + 12f, col2X, topY + 25f, CYAN)
         drawArrow(c, col1X + colW, topY + 42f, col2X, topY + 33f, EMERALD)

@@ -31,36 +31,51 @@ class QuickLogTileService : TileService() {
             val stopIntent = Intent(this, TelemetryLoggingService::class.java).apply {
                 action = TelemetryLoggingService.ACTION_STOP
             }
-            startService(stopIntent)
+            try {
+                startService(stopIntent)
+            } catch (_: IllegalStateException) {
+            } catch (_: SecurityException) {
+            }
         } else {
             val hasLoc = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED
             if (!hasLoc) {
-                val launch = Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    val pi = android.app.PendingIntent.getActivity(
-                        this, 3001, launch,
-                        android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-                    )
-                    startActivityAndCollapse(pi)
-                } else {
-                    @Suppress("DEPRECATION")
-                    startActivityAndCollapse(launch)
-                }
+                launchMainToStartLogging()
                 return
             }
             val startIntent = Intent(this, TelemetryLoggingService::class.java).apply {
                 action = TelemetryLoggingService.ACTION_START
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(startIntent)
-            } else {
-                startService(startIntent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(startIntent)
+                } else {
+                    startService(startIntent)
+                }
+            } catch (_: IllegalStateException) {
+                launchMainToStartLogging()
+            } catch (_: SecurityException) {
+                launchMainToStartLogging()
             }
         }
         refreshTile()
+    }
+
+    private fun launchMainToStartLogging() {
+        val launch = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(MainActivity.EXTRA_START_LOGGING, true)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val pi = android.app.PendingIntent.getActivity(
+                this, 3001, launch,
+                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            startActivityAndCollapse(pi)
+        } else {
+            @Suppress("DEPRECATION")
+            startActivityAndCollapse(launch)
+        }
     }
 
     private fun refreshTile() {

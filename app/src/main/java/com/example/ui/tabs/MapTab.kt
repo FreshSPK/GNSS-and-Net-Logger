@@ -38,9 +38,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,15 +70,21 @@ import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.events.MapListener
 import org.osmdroid.events.ScrollEvent
 import org.osmdroid.events.ZoomEvent
+import org.osmdroid.tileprovider.MapTileProviderBasic
+import org.osmdroid.tileprovider.modules.OfflineTileProvider
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.tileprovider.tilesource.XYTileSource
+import org.osmdroid.tileprovider.util.SimpleRegisterReceiver
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.CopyrightOverlay
 import org.osmdroid.views.overlay.FolderOverlay
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polygon
 import org.osmdroid.views.overlay.Polyline
 import kotlinx.coroutines.delay
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -329,6 +337,14 @@ fun MapTab(
     onRebuildCoverage: () -> Unit = {},
     onExportCoverageGeoJson: () -> Unit = {},
     offlineMapOnly: Boolean = false,
+    onToggleOfflineMapOnly: (Boolean) -> Unit = {},
+    offlineTileCacheMaxMb: Int = 500,
+    onSelectTileCacheMaxMb: (Int) -> Unit = {},
+    importedMbtilesPath: String = "",
+    importedMbtilesName: String = "",
+    onImportMbtiles: () -> Unit = {},
+    onClearMbtiles: () -> Unit = {},
+    onClearOfflineCache: () -> Unit = {},
     replayState: SessionReplayState? = null,
     onToggleReplayPlay: () -> Unit = {},
     onSeekReplay: (Int) -> Unit = {},
@@ -341,8 +357,10 @@ fun MapTab(
 ) {
     val isCs = lang != "EN"
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val coroutineScope = rememberCoroutineScope()
     var mapViewInstance by remember { mutableStateOf<MapView?>(null) }
+    var copyrightOverlay by remember { mutableStateOf<CopyrightOverlay?>(null) }
     var locationMarker by remember { mutableStateOf<Marker?>(null) }
     var selectedPointMarker by remember { mutableStateOf<Marker?>(null) }
     var replayCursorMarker by remember { mutableStateOf<Marker?>(null) }
@@ -355,9 +373,6 @@ fun MapTab(
     var covPlmnFilter by remember { mutableStateOf<String?>(null) }
     var covRatFilter by remember { mutableStateOf<String?>(null) }
     var showOfflineDownloadDialog by remember { mutableStateOf(false) }
-    var offlineRegionName by remember { mutableStateOf("") }
-    var offlineDownloadProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var offlineDownloadStatus by remember { mutableStateOf<String?>(null) }
 
     var autoFollow by remember { mutableStateOf(true) }
     var showBtsLayer by remember { mutableStateOf(true) }
@@ -416,13 +431,47 @@ fun MapTab(
     }
 
     // Enforce F14 offlineMapOnly on MapView
-    LaunchedEffect(mapViewInstance, offlineMapOnly) {
+    LaunchedEffect(mapViewInstance, offlineMapOnly, importedMbtilesPath) {
         val mv = mapViewInstance ?: return@LaunchedEffect
-        mv.setUseDataConnection(!offlineMapOnly)
+        val mbtilesFile = importedMbtilesPath.takeIf { it.isNotBlank() }?.let { File(it) }
+        if (mbtilesFile != null && mbtilesFile.exists()) {
+            val info = OfflineMapManager.readMbtilesInfo(mbtilesFile)
+            val ext = when (info?.format?.lowercase()) {
+                "jpg", "jpeg" -> ".jpg"
+                "webp" -> ".webp"
+                else -> ".png"
+            }
+            val srcName = info?.providerName?.takeIf { it.isNotBlank() }
+                ?: info?.name?.takeIf { it.isNotBlank() }
+                ?: mbtilesFile.nameWithoutExtension
+            runCatching {
+                val offlineProvider = OfflineTileProvider(SimpleRegisterReceiver(context), arrayOf(mbtilesFile))
+                mv.setTileProvider(offlineProvider)
+                mv.setTileSource(
+                    XYTileSource(
+                        srcName,
+                        info?.minZoom ?: 0,
+                        info?.maxZoom ?: 18,
+                        256,
+                        ext,
+                        arrayOf(""),
+                        "© OpenStreetMap contributors"
+                    )
+                )
+                mv.setUseDataConnection(false)
+            }
+        } else {
+            if (mv.tileProvider is OfflineTileProvider) {
+                mv.setTileProvider(MapTileProviderBasic(context, TileSourceFactory.MAPNIK))
+            }
+            mv.setTileSource(TileSourceFactory.MAPNIK)
+            mv.setUseDataConnection(!offlineMapOnly)
+        }
+        mv.invalidate()
     }
 
     // Apply dark or light tile color filter when darkMapMode or MapView changes
-    LaunchedEffect(mapViewInstance, darkMapMode) {
+    LaunchedEffect(mapViewInstance, darkMapMode, importedMbtilesPath) {
         val mv = mapViewInstance ?: return@LaunchedEffect
         if (darkMapMode) {
             val invertMatrix = ColorMatrix(
@@ -434,8 +483,10 @@ fun MapTab(
                 )
             )
             mv.overlayManager.tilesOverlay.setColorFilter(ColorMatrixColorFilter(invertMatrix))
+            copyrightOverlay?.setTextColor(AndroidColor.argb(230, 226, 232, 240))
         } else {
             mv.overlayManager.tilesOverlay.setColorFilter(null)
+            copyrightOverlay?.setTextColor(AndroidColor.argb(230, 15, 23, 42))
         }
         mv.invalidate()
     }
@@ -1309,12 +1360,24 @@ fun MapTab(
 
                         override fun longPressHelper(p: GeoPoint?): Boolean = false
                     })
+                    val cOverlay = CopyrightOverlay(ctx).apply {
+                        setAlignRight(false)
+                        setAlignBottom(true)
+                        setTextSize(10)
+                        setTextColor(
+                            if (darkMapMode) AndroidColor.argb(230, 226, 232, 240)
+                            else AndroidColor.argb(230, 15, 23, 42)
+                        )
+                    }
+                    copyrightOverlay = cOverlay
+
                     overlays.add(0, tapEventsOverlay)
                     overlays.add(1, coverageFolder)
                     overlays.add(2, accuracyFolder)
                     overlays.add(3, routeFolder)
                     overlays.add(4, btsFolder)
                     overlays.add(5, markersFolder)
+                    overlays.add(6, cOverlay)
 
                     val marker = Marker(this).apply {
                         position = initPos
@@ -1345,6 +1408,7 @@ fun MapTab(
                 if (mapViewInstance === mv) {
                     mapViewInstance = null
                 }
+                copyrightOverlay = null
                 locationMarker = null
                 selectedPointMarker = null
                 replayCursorMarker = null
@@ -1447,17 +1511,13 @@ fun MapTab(
                     colors = CardDefaults.cardColors(containerColor = DarkSlate800.copy(alpha = 0.95f))
                 ) {
                     IconButton(
-                        onClick = {
-                            offlineDownloadStatus = null
-                            offlineDownloadProgress = null
-                            showOfflineDownloadDialog = true
-                        },
+                        onClick = { showOfflineDownloadDialog = true },
                         modifier = Modifier.size(48.dp).testTag("download_offline_area_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.CloudDownload,
-                            contentDescription = if (isCs) "Stáhnout offline dlaždice" else "Download Offline Tiles",
-                            tint = if (offlineMapOnly) EmeraldSignal else CyanTertiary,
+                            contentDescription = if (isCs) "Offline mapy a cache" else "Offline Maps & Cache",
+                            tint = if (offlineMapOnly || importedMbtilesPath.isNotBlank()) EmeraldSignal else CyanTertiary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -2279,101 +2339,143 @@ fun MapTab(
         }
     }
 
-    // F14: Offline Tile Download Dialog
+    // A7: OSM-policy-compliant Offline Maps & Tile Cache Dialog (replaces bulk download)
     if (showOfflineDownloadDialog) {
-        val bbox = mapViewInstance?.boundingBox
-        val est = remember(bbox) {
-            if (bbox != null) {
-                OfflineMapManager.estimateTileCount(bbox.latSouth, bbox.latNorth, bbox.lonWest, bbox.lonEast)
-            } else null
-        }
+        val cacheSizeMb = OfflineMapManager.getTotalCacheSizeBytes(context) / (1024.0 * 1024.0)
         AlertDialog(
-            onDismissRequest = { if (offlineDownloadProgress == null) showOfflineDownloadDialog = false },
+            onDismissRequest = { showOfflineDownloadDialog = false },
             containerColor = DarkSlate800,
             title = {
                 Text(
-                    text = if (isCs) "Stáhnout offline mapu výřezu" else "Download Offline Map Area",
+                    text = if (isCs) "Offline mapy & cache" else "Offline Maps & Cache",
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = offlineRegionName,
-                        onValueChange = { offlineRegionName = it },
-                        label = { Text(if (isCs) "Název oblasti (např. Brno FEKT)" else "Region name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth().testTag("offline_region_name_input")
-                    )
-                    if (est != null) {
-                        val sizeMb = est.estimatedBytes / (1024.0 * 1024.0)
-                        Text(
-                            text = if (isCs) {
-                                "Zoom ${OfflineMapManager.OFFLINE_MIN_ZOOM}–${OfflineMapManager.OFFLINE_MAX_ZOOM}: ${est.tileCount} dlaždic (~${String.format(Locale.US, "%.1f", sizeMb)} MB)"
-                            } else {
-                                "Zoom ${OfflineMapManager.OFFLINE_MIN_ZOOM}–${OfflineMapManager.OFFLINE_MAX_ZOOM}: ${est.tileCount} tiles (~${String.format(Locale.US, "%.1f", sizeMb)} MB)"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (est.exceedsLimit) RoseCritical else CyanTertiary
-                        )
-                        if (est.exceedsLimit) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isCs) {
-                                    "Překročen limit ${OfflineMapManager.MAX_TILES_PER_REGION} dlaždic! Přibližte mapu na menší výřez."
-                                } else {
-                                    "Exceeds ${OfflineMapManager.MAX_TILES_PER_REGION} tile limit! Zoom in to select a smaller area."
-                                },
-                                fontSize = 11.sp,
-                                color = RoseCritical
+                                text = if (isCs) "Pouze offline mapa" else "Offline map only",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimaryDark
+                            )
+                            Text(
+                                text = if (isCs) "Nestahovat nové dlaždice ze sítě" else "Do not fetch new online map tiles",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextSecondaryDark
+                            )
+                        }
+                        Switch(
+                            checked = offlineMapOnly,
+                            onCheckedChange = onToggleOfflineMapOnly,
+                            modifier = Modifier.testTag("map_dialog_offline_only_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = DarkSlate700)
+
+                    Text(
+                        text = if (isCs) "Ukládat prohlížené dlaždice (max velikost)" else "Cache viewed tiles (max size)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CyanTertiary
+                    )
+                    Text(
+                        text = if (isCs) {
+                            String.format(Locale.US, "Obsazeno v cache: %.1f MB / %d MB", cacheSizeMb, offlineTileCacheMaxMb)
+                        } else {
+                            String.format(Locale.US, "Cache used: %.1f MB / %d MB", cacheSizeMb, offlineTileCacheMaxMb)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondaryDark
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(200, 500, 1000).forEach { mb ->
+                            FilterChip(
+                                selected = offlineTileCacheMaxMb == mb,
+                                onClick = { onSelectTileCacheMaxMb(mb) },
+                                label = { Text("${mb} MB") }
                             )
                         }
                     }
-                    offlineDownloadProgress?.let { (cur, tot) ->
-                        val frac = if (tot > 0) (cur.toFloat() / tot.toFloat()).coerceIn(0f, 1f) else 0f
-                        LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxWidth())
-                        Text(text = "$cur / $tot", fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    OutlinedButton(
+                        onClick = { onClearOfflineCache() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isCs) "Vyčistit cache dlaždic" else "Clear Tile Cache")
                     }
-                    offlineDownloadStatus?.let { st ->
-                        Text(text = st, fontSize = 11.sp, color = EmeraldSignal, fontWeight = FontWeight.Bold)
+
+                    HorizontalDivider(color = DarkSlate700)
+
+                    Text(
+                        text = if (isCs) "Importovaná offline mapa (.mbtiles / .sqlite)" else "Imported Offline Map (.mbtiles / .sqlite)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CyanTertiary
+                    )
+                    if (importedMbtilesPath.isNotBlank()) {
+                        Text(
+                            text = if (isCs) "Aktivní: ${importedMbtilesName.ifBlank { importedMbtilesPath }}" else "Active: ${importedMbtilesName.ifBlank { importedMbtilesPath }}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = EmeraldSignal
+                        )
+                        OutlinedButton(
+                            onClick = { onClearMbtiles() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(if (isCs) "Odebrat importovanou mapu" else "Remove Imported Map", color = RoseCritical)
+                        }
+                    } else {
+                        Text(
+                            text = if (isCs) "Žádná lokální MBTiles/SQLite mapa není načtena." else "No local MBTiles/SQLite archive loaded.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondaryDark
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            showOfflineDownloadDialog = false
+                            onImportMbtiles()
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("map_dialog_import_mbtiles_button"),
+                        colors = ButtonDefaults.buttonColors(containerColor = CyanPrimary, contentColor = DarkSlate900)
+                    ) {
+                        Text(
+                            text = if (isCs) "Importovat offline mapu (.mbtiles/.sqlite)" else "Import Offline Map (.mbtiles/.sqlite)",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Text(
+                        text = if (isCs) {
+                            "Hromadné stahování dlaždic ze serverů OpenStreetMap porušuje pravidla provozu OSM. Pro plně offline provoz importujte legální MBTiles archiv (MapTiler, Protomaps, BBBike, Geofabrik nebo vlastní export z QGIS/MOBAC)."
+                        } else {
+                            "Bulk tile scraping from OpenStreetMap servers violates the OSM Tile Usage Policy. For full offline operation, import a legal MBTiles archive (MapTiler, Protomaps, BBBike, Geofabrik, or QGIS/MOBAC)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondaryDark
+                    )
+                    TextButton(
+                        onClick = { uriHandler.openUri("https://operations.osmfoundation.org/policies/tiles/") },
+                        contentPadding = PaddingValues(0.dp)
+                    ) {
+                        Text(
+                            text = if (isCs) "Pravidla používání dlaždic OSM (operations.osmfoundation.org)" else "OSM Tile Usage Policy (operations.osmfoundation.org)",
+                            style = MaterialTheme.typography.bodySmall.copy(textDecoration = TextDecoration.Underline),
+                            color = CyanTertiary
+                        )
                     }
                 }
             },
             confirmButton = {
-                Button(
-                    enabled = bbox != null && est != null && !est.exceedsLimit && offlineDownloadProgress == null && !offlineMapOnly,
-                    modifier = Modifier.testTag("confirm_download_offline_button"),
-                    onClick = {
-                        val mv = mapViewInstance ?: return@Button
-                        val box = mv.boundingBox
-                        val rName = offlineRegionName.trim().ifBlank { "Offline ${SimpleDateFormat("MMdd_HHmm", Locale.US).format(Date())}" }
-                        offlineDownloadProgress = 0 to (est?.tileCount ?: 1)
-                        OfflineMapManager.downloadBoundingBox(
-                            context = context,
-                            mapView = mv,
-                            regionName = rName,
-                            bbox = box,
-                            onProgress = { d, t -> offlineDownloadProgress = d to t },
-                            onComplete = { res ->
-                                offlineDownloadProgress = null
-                                offlineDownloadStatus = res.fold(
-                                    onSuccess = { meta ->
-                                        if (isCs) "✓ Oblast „${meta.name}“ uložena (${meta.tileCount} dlaždic)"
-                                        else "✓ Region \"${meta.name}\" cached (${meta.tileCount} tiles)"
-                                    },
-                                    onFailure = { e -> e.message ?: "Error" }
-                                )
-                            }
-                        )
-                    }
-                ) {
-                    Text(if (isCs) "Stáhnout" else "Download")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    enabled = offlineDownloadProgress == null,
-                    onClick = { showOfflineDownloadDialog = false }
-                ) {
+                TextButton(onClick = { showOfflineDownloadDialog = false }) {
                     Text(if (isCs) "Zavřít" else "Close")
                 }
             }
