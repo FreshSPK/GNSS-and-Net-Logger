@@ -109,7 +109,7 @@ internal object UserManualPdfPagesReference {
 
             y = drawTwoColumnCards(
                 c, y,
-                if (isCs) "Právní upozornění & Trezor v1.11" else "Legal Notice & Vault v1.11",
+                if (isCs) "Právní upozornění & Trezor v1.12" else "Legal Notice & Vault v1.12",
                 if (isCs) {
                     "• Rušení GNSS i mobilních sítí je v ČR trestné; aplikace útoky pouze simuluje v Demo režimu.\n" +
                     "• Zálohy ZIP (v2 AES-GCM, heslo ≥ 8 znaků) obsahují i při zapnutém SQLCipher přenositelnou SQLite kopii pro obnovu na jiném telefonu."
@@ -135,8 +135,8 @@ internal object UserManualPdfPagesReference {
 
             drawCalloutCard(
                 c, y,
-                if (isCs) "GNSS & Net Logger v1.11 • Kompletní 27stránkový manuál & Autor"
-                else "GNSS & Net Logger v1.11 • Full 27-Page Manual & Author",
+                if (isCs) "GNSS & Net Logger v1.12 • Kompletní 27stránkový manuál & Autor"
+                else "GNSS & Net Logger v1.12 • Full 27-Page Manual & Author",
                 if (isCs) {
                     "Podrobná fyzika všech 31 detektorů, rovnice (1)–(26) a plná tabulka diagnostiky jsou v kompletním 27stránkovém PDF manuálu v dialogu O aplikaci.\n" +
                     "Autor: Ing. Jan Kufa, Ph.D. (ÚREL FEKT VUT v Brně) • kufa@vut.cz • github.com/FreshSPK/GNSS-and-Net-Logger"
@@ -499,7 +499,7 @@ internal object UserManualPdfPagesReference {
                     "• coverage_grid: F7 50 m median RSRP/SINR polygons."
                 },
                 PURPLE,
-                if (isCs) "SQLCipher, Zámek & Přenositelná záloha v1.11 (M2)" else "SQLCipher, App Lock & Portable Vault v1.11 (M2)",
+                if (isCs) "SQLCipher, Zámek & Přenositelná záloha v1.12 (M2)" else "SQLCipher, App Lock & Portable Vault v1.12 (M2)",
                 if (isCs) {
                     "• SQLCipher: Náhodný 256bitový klíč DB je uložen zašifrovaný (wrapped) klíčem z Android Keystore (AES-GCM).\n" +
                     "• Zámek aplikace: Biometrika nebo PIN/gesto (DEVICE_CREDENTIAL) s automatickým uzamčením na pozadí (0 / 1 / 5 min) a skrytím náhledu (FLAG_SECURE).\n" +
@@ -654,7 +654,7 @@ internal object UserManualPdfPagesReference {
             var y = BODY_TOP_Y
             y = drawSectionHeading(
                 c, y,
-                if (isCs) "Kapesní tahák barevných škál, symbolů a stavů v1.11 (M12)"
+                if (isCs) "Kapesní tahák barevných škál, symbolů a stavů v1.12 (M12)"
                 else "Consolidated Field Legends (Map, SkyPlot, Security & BTS)",
                 EMERALD
             )
@@ -752,23 +752,23 @@ internal object UserManualPdfPagesReference {
             var y = BODY_TOP_Y
             y = drawSectionHeading(
                 c, y,
-                if (isCs) "Historie hlavních verzí (v1.8 → v1.11) (M18)" else "Major Release History (v1.8 → v1.11) (M18)",
+                if (isCs) "Historie hlavních verzí (v1.8 → v1.12) (M18)" else "Major Release History (v1.8 → v1.12) (M18)",
                 CYAN
             )
 
             val vHeaders = if (isCs) listOf("Verze", "Hlavní milníky a vylepšení") else listOf("Version", "Key Milestones & Improvements")
             val vRows = if (isCs) listOf(
-                listOf("v1.8", "ČÚZK RÚIAN GeocodeSOE + OSM Overpass pro přesné BTS stožáry, BeaconDB fallback, lokální DB BTS ČR a výpočet ΔTA + FSPL."),
-                listOf("v1.9", "Dual-SIM izolace DSDS, 31 forenzních kontrol spoofingu/rušení, trojúhelník hodin (GNSS/NITZ/NTP), vylepšení SkyPlotu a 3D KML/GPX/GeoJSON exporty."),
-                listOf("v1.10", "Naučená Geohash mapa buněk (F1), forenzní snapshoty + přehodnocení (F2), profily prostředí (F4), 50m mřížka (F7), Compare (F9), Replay (F10), RINEX 3.03, SQLCipher."),
-                listOf("v1.11", "Room v10 + bezpečný přenosný ZIP v2 (AES-GCM, 600k PBKDF2, obnova SQLCipher mezi telefony), .mbtiles SAF import (bez bulk OSM), opravy RINEX GLONASS/ADR, 5denní Geohash, konfigurace Ping/SNTP, normální váhy Risk Indexu 0.4/0.4/0.2, 27s manuál + 2s Rychlá příručka.")
+                listOf("v1.9", "Dual-SIM izolace DSDS, 31 forenzních kontrol spoofingu/rušení, trojúhelník hodin, SkyPlot a 3D KML/GPX/GeoJSON."),
+                listOf("v1.10", "Geohash mapa (F1), snapshoty + přehodnocení (F2), profily (F4), 50m mřížka (F7), Compare/Replay, RINEX 3.03, SQLCipher."),
+                listOf("v1.11", "Room v10 + přenosný ZIP v2 (AES-GCM, 600k PBKDF2), .mbtiles SAF import, GLONASS RINEX, 5denní Geohash, Ping/SNTP volby."),
+                listOf("v1.12", "Room v11: opravy 2G/3G RSSI/RSCP/TA/BSIC, 3G ČR (+2), AGC L1/L5 warm-up, AGC+C/N0, almanach YUMA/Galileo, Full Tracking, 5G NR TA, Ping okno 10 pokusů (host:port), Datový test (Cloudflare speed.cloudflare.com, t0–t3, CBR 1 Mbit/s ≈ 450 MB/h, TrafficStats, iperf3 TCP/UDP), No-BTS-DB režim (X/Y, TA multilaterace).")
             ) else listOf(
-                listOf("v1.8", "ČÚZK RÚIAN GeocodeSOE + OSM Overpass exact mast resolution, BeaconDB fallback, Czech BTS DB & ΔTA + FSPL physics."),
-                listOf("v1.9", "Dual-SIM DSDS isolation, 31 forensic spoofing/jamming checks, 3-clock UTC triangle, SkyPlot upgrades & 3D KML/GPX/GeoJSON."),
-                listOf("v1.10", "Learned Geohash cell map (F1), forensic snapshots + re-evaluation (F2), environment profiles (F4), 50m heatmap (F7), Compare (F9), Replay (F10), RINEX 3.03, SQLCipher."),
-                listOf("v1.11", "Room v10 + portable v2 AES-GCM ZIP (600k PBKDF2, cross-device SQLCipher restore), .mbtiles SAF import, GLONASS/ADR RINEX fixes, 5-day Geohash, configurable Ping/SNTP, 0.4/0.4/0.2 Risk Index weights, 27-page handbook + 2-page Quick Guide.")
+                listOf("v1.9", "Dual-SIM DSDS isolation, 31 forensic checks, 3-clock UTC triangle, SkyPlot upgrades & 3D KML/GPX/GeoJSON."),
+                listOf("v1.10", "Geohash map (F1), forensic snapshots (F2), profiles (F4), 50m grid (F7), Compare/Replay, RINEX 3.03, SQLCipher."),
+                listOf("v1.11", "Room v10 + portable ZIP v2 (AES-GCM, 600k PBKDF2), .mbtiles SAF import, GLONASS RINEX, 5-day Geohash, Ping/SNTP options."),
+                listOf("v1.12", "Room v11: 2G/3G RSSI/RSCP/TA/BSIC fixes, 3G-in-CZ (+2), L1/L5 AGC warm-up, AGC+C/N0, YUMA/Galileo almanac, Full Tracking, 5G NR TA, 10-sample Ping (host:port), Data Throughput Test (speed.cloudflare.com, t0–t3, CBR 1 Mbit/s ≈ 450 MB/h, TrafficStats, iperf3 TCP/UDP), No-BTS-DB mode (X/Y, TA multilateration).")
             )
-            y = drawTable(c, y, vHeaders, vRows, listOf(0.11f, 0.89f), CYAN, fontSize = 6.9f, cellPadV = 2.4f) + 7f
+            y = drawTable(c, y, vHeaders, vRows, listOf(0.11f, 0.89f), CYAN, fontSize = 6.6f, cellPadV = 2.2f) + 7f
 
             y = drawSectionHeading(
                 c, y,

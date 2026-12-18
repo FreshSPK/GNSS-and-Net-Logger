@@ -18,7 +18,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
 
@@ -51,6 +50,13 @@ class CellularTelemetryEngine(
     private var taMultiplierMode = 1
     @Volatile
     private var nrGnbIdLenByPlmn: Map<String, Int> = emptyMap()
+    @Volatile
+    private var throughputTestActive = false
+    private val pingHistory = ArrayDeque<Boolean>() // true = success, false = loss
+    private val pingHistoryLock = Any()
+    private val lastTaBySlot = ConcurrentHashMap<Int, Pair<Int, Long>>()
+    private val lastCqiBySlot = ConcurrentHashMap<Int, Pair<Int, Long>>()
+    private val lastNeighborsSigBySlot = ConcurrentHashMap<Int, Pair<String, Long>>()
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val rfDispatcher = Dispatchers.IO.limitedParallelism(1)
@@ -91,6 +97,7 @@ class CellularTelemetryEngine(
         val cleaned = host.trim().ifBlank { "8.8.8.8" }
         if (pingHost == cleaned) return
         pingHost = cleaned
+        synchronized(pingHistoryLock) { pingHistory.clear() }
         if (pingJob?.isActive == true) {
             startPingMonitor()
         }
@@ -103,6 +110,10 @@ class CellularTelemetryEngine(
         if (pingJob?.isActive == true) {
             startPingMonitor()
         }
+    }
+
+    fun setThroughputTestActive(active: Boolean) {
+        throughputTestActive = active
     }
 
     fun setActivityContext(isUiForeground: Boolean, isLogging: Boolean) {
@@ -119,7 +130,15 @@ class CellularTelemetryEngine(
             pingJob?.cancel()
             pingJob = null
             if (!pingEnabled) {
-                _cellularState.update { it.copy(pingRttMs = null, pingPacketLoss = false) }
+                synchronized(pingHistoryLock) { pingHistory.clear() }
+                _cellularState.update {
+                    it.copy(
+                        pingRttMs = null,
+                        pingPacketLoss = false,
+                        pingLossPct = null,
+                        pingSampleCount = 0
+                    )
+                }
             }
         }
     }
@@ -184,66 +203,57 @@ class CellularTelemetryEngine(
         pingJob?.cancel()
         pingJob = scope.launch(Dispatchers.IO) {
             while (isActive && isRunning && pingEnabled && (uiInForeground || isLoggingActive)) {
-                val targetHost = pingHost
-                val pingResult = measureSocketPing(targetHost, 53, 2000)
-                _cellularState.update {
-                    it.copy(
-                        pingRttMs = pingResult.first,
-                        pingPacketLoss = pingResult.second
-                    )
+                if (!throughputTestActive) {
+                    val (targetHost, targetPort) = parseHostPort(pingHost, defaultPort = 53)
+                    val (rtt, measured, failed) = measureSocketPing(targetHost, targetPort, 2000)
+                    if (measured) {
+                        val (lossPct, sampleCount, alarmLoss) = synchronized(pingHistoryLock) {
+                            pingHistory.addLast(!failed)
+                            while (pingHistory.size > PING_WINDOW_SIZE) {
+                                pingHistory.removeFirst()
+                            }
+                            val total = pingHistory.size
+                            val losses = pingHistory.count { !it }
+                            val pct = if (total > 0) (losses * 100f / total) else 0f
+                            Triple(pct, total, total >= 3 && pct >= PING_LOSS_ALARM_PCT)
+                        }
+                        _cellularState.update {
+                            it.copy(
+                                pingRttMs = rtt,
+                                pingPacketLoss = alarmLoss,
+                                pingLossPct = lossPct,
+                                pingSampleCount = sampleCount
+                            )
+                        }
+                    }
                 }
                 delay(pingIntervalMs.coerceIn(2500L, 60_000L))
             }
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun findCellularNetwork(): Network? {
-        val cm = connectivityManager ?: return null
-        return try {
-            val active = cm.activeNetwork
-            val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
-            if (active != null && activeCaps != null &&
-                activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            ) {
-                return active
-            }
-            val nets = cm.allNetworks
-            var fallback: Network? = null
-            for (net in nets) {
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                ) {
-                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
-                        return net
-                    }
-                    if (fallback == null) fallback = net
-                }
-            }
-            fallback
-        } catch (_: Exception) {
-            null
-        }
-    }
+    private fun findCellularNetwork(): Network? = findCellularNetwork(connectivityManager)
 
-    private fun measureSocketPing(host: String, port: Int, timeoutMs: Int): Pair<Long?, Boolean> {
-        val cellNet = findCellularNetwork() ?: return Pair(null, false)
+    /**
+     * Returns (rttMs, wasMeasured, isFailure).
+     * B9: strictly resolves DNS via cellular Network (no fallback to default Wi-Fi/VPN resolver).
+     */
+    private fun measureSocketPing(host: String, port: Int, timeoutMs: Int): Triple<Long?, Boolean, Boolean> {
+        val cellNet = findCellularNetwork() ?: return Triple(null, false, false)
+        val addr = try {
+            cellNet.getByName(host)
+        } catch (_: Exception) {
+            return Triple(null, false, false)
+        }
         return try {
-            val addr = try {
-                cellNet.getByName(host)
-            } catch (_: Exception) {
-                InetAddress.getByName(host)
-            }
             val startTime = SystemClock.elapsedRealtime()
             cellNet.socketFactory.createSocket().use { socket ->
                 socket.connect(InetSocketAddress(addr, port), timeoutMs)
             }
             val rtt = SystemClock.elapsedRealtime() - startTime
-            Pair(rtt, false)
+            Triple(rtt, true, false)
         } catch (_: Exception) {
-            Pair(null, true)
+            Triple(null, true, true)
         }
     }
 
@@ -740,6 +750,9 @@ class CellularTelemetryEngine(
         var csiRsrq: Int? = null
         var csiSinr: Float? = null
         var ta: Int? = null
+        var taMicros: Int? = null
+        var rscp: Int? = null
+        var bsic: Int? = null
         var nrBand: String? = null
         var nrArfcn: Int? = null
         var nrPci: Int? = null
@@ -837,6 +850,12 @@ class CellularTelemetryEngine(
                             rsrq = ssRsrq ?: csiRsrq
                             sinr = ssSinr ?: csiSinr
                             servingRsrp = rsrp
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                val rawTaUs = try { ss.timingAdvanceMicros } catch (_: Exception) { Int.MAX_VALUE }
+                                if (rawTaUs in 0..2000 && rawTaUs != Int.MAX_VALUE) {
+                                    taMicros = rawTaUs
+                                }
+                            }
                         }
                     } else if (servingCell is CellInfoGsm) {
                         tech = "2G GSM"
@@ -846,12 +865,15 @@ class CellularTelemetryEngine(
                         if (!mcc.isNullOrEmpty() && !mnc.isNullOrEmpty()) plmn = "$mcc$mnc"
                         tac = if (id.lac != Int.MAX_VALUE && id.lac > 0) id.lac.toString() else "N/A"
                         ci = if (id.cid != Int.MAX_VALUE && id.cid > 0) id.cid.toString() else "N/A"
-                        arfcn = if (id.arfcn != Int.MAX_VALUE) id.arfcn else 0
-                        band = "GSM 900/1800"
+                        bsic = id.bsic.takeIf { it != Int.MAX_VALUE && it in 0..63 }
+                        arfcn = if (id.arfcn != Int.MAX_VALUE && id.arfcn > 0) id.arfcn else 0
+                        band = BandMapper.gsmArfcnToBand(arfcn)
+                        dlFreq = BandMapper.gsmArfcnToDlFreqMhz(arfcn)
                         val ss = servingCell.cellSignalStrength
-                        rsrp = BandMapper.sanitizeMetric(ss.dbm)
+                        rsrp = null
                         rssi = BandMapper.sanitizeMetric(ss.dbm)
-                        servingRsrp = rsrp
+                        ta = ss.timingAdvance.takeIf { it in 0..63 }
+                        servingRsrp = null
                     } else if (servingCell is CellInfoWcdma) {
                         tech = "3G UMTS"
                         val id = servingCell.cellIdentity
@@ -860,11 +882,12 @@ class CellularTelemetryEngine(
                         if (!mcc.isNullOrEmpty() && !mnc.isNullOrEmpty()) plmn = "$mcc$mnc"
                         tac = if (id.lac != Int.MAX_VALUE && id.lac > 0) id.lac.toString() else "N/A"
                         ci = if (id.cid != Int.MAX_VALUE && id.cid > 0) id.cid.toString() else "N/A"
-                        arfcn = if (id.uarfcn != Int.MAX_VALUE) id.uarfcn else 0
-                        band = "Band 1 (2100)"
+                        arfcn = if (id.uarfcn != Int.MAX_VALUE && id.uarfcn > 0) id.uarfcn else 0
+                        band = BandMapper.umtsUarfcnToBand(arfcn)
                         val ss = servingCell.cellSignalStrength
-                        rsrp = BandMapper.sanitizeMetric(ss.dbm)
-                        servingRsrp = rsrp
+                        rsrp = null
+                        rscp = BandMapper.sanitizeMetric(ss.dbm)
+                        servingRsrp = null
                     }
                 }
             }
@@ -971,14 +994,18 @@ class CellularTelemetryEngine(
                                 }
                             } else if (css is CellSignalStrengthGsm) {
                                 if (tech == "Searching") tech = "2G GSM"
-                                if (rsrp == null) rsrp = BandMapper.sanitizeMetric(css.dbm)
+                                if (rssi == null) rssi = BandMapper.sanitizeMetric(css.dbm)
+                                if (ta == null) ta = css.timingAdvance.takeIf { it in 0..63 }
+                            } else if (css is CellSignalStrengthWcdma) {
+                                if (tech == "Searching") tech = "3G UMTS"
+                                if (rscp == null) rscp = BandMapper.sanitizeMetric(css.dbm)
                             }
                         }
                     } else {
                         @Suppress("DEPRECATION")
                         val gsmLevel = ss.gsmSignalStrength
-                        if (gsmLevel in 0..31 && rsrp == null) {
-                            rsrp = -113 + (2 * gsmLevel)
+                        if (gsmLevel in 0..31 && rssi == null) {
+                            rssi = -113 + (2 * gsmLevel)
                             tech = "Cellular"
                         }
                     }
@@ -1144,8 +1171,15 @@ class CellularTelemetryEngine(
             }
         }
 
-        // Distance from Timing Advance
-        val estimatedDist = ta?.let { BandMapper.calculateLteDistanceMeters(it, multiplierMode = taMultiplierMode) }
+        // Distance from Timing Advance (LTE TA steps, GSM 553.5 m/step, or 5G NR microseconds on API 34+)
+        val estimatedDist = when {
+            taMicros != null -> taMicros!! * 1e-6 * 299_792_458.0 / 2.0
+            ta != null && (tech.contains("2G") || tech.contains("GSM")) ->
+                BandMapper.calculateGsmDistanceMeters(ta!!)
+            ta != null ->
+                BandMapper.calculateLteDistanceMeters(ta!!, multiplierMode = taMultiplierMode)
+            else -> null
+        }
 
         // Bandwidth & Aggregated CA Bandwidth (5G NR + LTE-A via ServiceState.cellBandwidths & PhysicalChannelConfig)
         val hasPhoneStatePerm = ContextCompat.checkSelfPermission(
@@ -1471,6 +1505,32 @@ class CellularTelemetryEngine(
 
         val operatorName = if (displayName.isNotBlank()) displayName else tm.networkOperatorName.ifEmpty { "Cellular" }
 
+        val nowRefresh = SystemClock.elapsedRealtime()
+        val effectiveTaKey = taMicros ?: ta
+        val taUpdatedAt: Long? = if (effectiveTaKey != null) {
+            val prev = lastTaBySlot[slotIndex]
+            if (prev == null || prev.first != effectiveTaKey) {
+                lastTaBySlot[slotIndex] = effectiveTaKey to nowRefresh
+                nowRefresh
+            } else prev.second
+        } else null
+        val cqiUpdatedAt: Long? = if (cqi != null) {
+            val prev = lastCqiBySlot[slotIndex]
+            if (prev == null || prev.first != cqi) {
+                lastCqiBySlot[slotIndex] = cqi!! to nowRefresh
+                nowRefresh
+            } else prev.second
+        } else null
+        val sortedNeighbors = neighbors.sortedByDescending { it.rsrp }
+        val neighSig = sortedNeighbors.joinToString(",") { "${it.pci}:${it.rsrp}" }
+        val neighborsUpdatedAt: Long? = if (sortedNeighbors.isNotEmpty()) {
+            val prev = lastNeighborsSigBySlot[slotIndex]
+            if (prev == null || prev.first != neighSig) {
+                lastNeighborsSigBySlot[slotIndex] = neighSig to nowRefresh
+                nowRefresh
+            } else prev.second
+        } else null
+
         return SimCellInfo(
             slotIndex = slotIndex,
             subscriptionId = subId,
@@ -1511,8 +1571,14 @@ class CellularTelemetryEngine(
             csiSinr = csiSinr,
             timingAdvance = ta,
             estimatedDistanceM = estimatedDist,
-            neighbors = neighbors.sortedByDescending { it.rsrp },
-            anomalies = detectedAnomalies
+            neighbors = sortedNeighbors,
+            anomalies = detectedAnomalies,
+            rscp = rscp,
+            bsic = bsic,
+            timingAdvanceMicros = taMicros,
+            taUpdatedElapsedMs = taUpdatedAt,
+            cqiUpdatedElapsedMs = cqiUpdatedAt,
+            neighborsUpdatedElapsedMs = neighborsUpdatedAt
         )
     }
 
@@ -1555,6 +1621,69 @@ class CellularTelemetryEngine(
     }
 
     companion object {
+        const val PING_WINDOW_SIZE = 10
+        const val PING_LOSS_ALARM_PCT = 30f
+
+        /**
+         * Parses a ping destination formatted as "host" or "host:port" (also supports "[ipv6]:port").
+         * Falls back to defaultPort when no valid port (1..65535) is specified.
+         */
+        fun parseHostPort(raw: String, defaultPort: Int = 53): Pair<String, Int> {
+            val trimmed = raw.trim().ifBlank { "8.8.8.8" }
+            if (trimmed.startsWith("[")) {
+                val closeIdx = trimmed.indexOf(']')
+                if (closeIdx > 1) {
+                    val host = trimmed.substring(1, closeIdx)
+                    val after = trimmed.substring(closeIdx + 1)
+                    val port = if (after.startsWith(":")) after.substring(1).toIntOrNull()?.takeIf { it in 1..65535 } else null
+                    return host to (port ?: defaultPort)
+                }
+            }
+            val colonCount = trimmed.count { it == ':' }
+            if (colonCount == 1) {
+                val host = trimmed.substringBefore(':').trim()
+                val port = trimmed.substringAfter(':').trim().toIntOrNull()?.takeIf { it in 1..65535 }
+                if (host.isNotEmpty()) {
+                    return host to (port ?: defaultPort)
+                }
+            }
+            return trimmed to defaultPort
+        }
+
+        /**
+         * Shared helper to pick an active cellular Network (never Wi-Fi/VPN) for bound sockets/HTTP.
+         */
+        @Suppress("DEPRECATION")
+        fun findCellularNetwork(cm: ConnectivityManager?): Network? {
+            if (cm == null) return null
+            return try {
+                val active = cm.activeNetwork
+                val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
+                if (active != null && activeCaps != null &&
+                    activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                ) {
+                    return active
+                }
+                val nets = cm.allNetworks
+                var fallback: Network? = null
+                for (net in nets) {
+                    val caps = cm.getNetworkCapabilities(net) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    ) {
+                        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                            return net
+                        }
+                        if (fallback == null) fallback = net
+                    }
+                }
+                fallback
+            } catch (_: Exception) {
+                null
+            }
+        }
+
         /**
          * Resolves cellular RAT generation cleanly distinguishing 4G LTE, 5G NSA (EN-DC active NR vs LTE anchor),
          * and 5G SA (Standalone gNodeB).

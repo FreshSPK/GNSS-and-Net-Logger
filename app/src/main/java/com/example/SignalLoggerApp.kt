@@ -5,11 +5,13 @@ import android.content.Context
 import com.example.analytics.SessionAnalytics
 import com.example.bts.BtsGeoUtils
 import com.example.bts.BtsRepository
+import com.example.bts.TaMultilateration
 import com.example.data.db.AppDatabase
 import com.example.export.RawGnssLogger
 import com.example.model.AlertSoundMode
 import com.example.model.AnomalySeverity
 import com.example.model.AnomalyType
+import com.example.model.BtsCoverage
 import com.example.model.CellularAnomaly
 import com.example.model.ChartPoint
 import com.example.model.EnvironmentProfile
@@ -19,18 +21,21 @@ import com.example.model.LogTriggerMode
 import com.example.model.LoggingSettings
 import com.example.model.MapTrailPoint
 import com.example.model.SimCellInfo
+import com.example.model.WaypointType
 import com.example.security.BtsDensityResult
 import com.example.security.GeohashUtils
 import com.example.security.LearnedCellCheckResult
 import com.example.security.LearnedCellEvaluator
 import com.example.security.SecurityAlertNotifier
 import com.example.security.SecurityMonitorEngine
+import com.example.security.SkyGeometryValidator
 import com.example.service.TelemetryLoggingService
 import com.example.telemetry.CellularTelemetryEngine
 import com.example.telemetry.DemoSimulationEngine
 import com.example.telemetry.EnvironmentSensorEngine
 import com.example.telemetry.ExternalGnssEngine
 import com.example.telemetry.GnssTelemetryEngine
+import com.example.telemetry.ThroughputEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -62,9 +67,9 @@ class SignalLoggerApp : Application() {
         fun getAppVersionName(context: Context): String {
             return try {
                 val info = context.packageManager.getPackageInfo(context.packageName, 0)
-                info.versionName?.takeIf { it.isNotBlank() } ?: "1.11"
+                info.versionName?.takeIf { it.isNotBlank() } ?: "1.12"
             } catch (_: Exception) {
-                "1.11"
+                "1.12"
             }
         }
     }
@@ -82,6 +87,8 @@ class SignalLoggerApp : Application() {
     val securityAlertNotifier by lazy { SecurityAlertNotifier(this) }
     val rawGnssLogger by lazy { RawGnssLogger(this) }
     val demoEngine by lazy { DemoSimulationEngine() }
+    val throughputEngine by lazy { ThroughputEngine(this, applicationScope) }
+    val taMultilateration by lazy { TaMultilateration(database.learnedBtsPositionDao()) }
 
     private val _settings = MutableStateFlow(LoggingSettings())
     val settings: StateFlow<LoggingSettings> = _settings.asStateFlow()
@@ -89,6 +96,8 @@ class SignalLoggerApp : Application() {
     private val deepScanActive = AtomicBoolean(false)
     private val btsDensityCache = ConcurrentHashMap<String, BtsDensityResult>()
     private val pendingDensityKeys = ConcurrentHashMap.newKeySet<String>()
+    private val btsCoverageCache = ConcurrentHashMap<String, BtsCoverage>()
+    private val pendingCoverageKeys = ConcurrentHashMap.newKeySet<String>()
     private val learnedCellCache = ConcurrentHashMap<String, LearnedCellCheckResult>()
     private val pendingLearnedKeys = ConcurrentHashMap.newKeySet<String>()
 
@@ -182,6 +191,21 @@ class SignalLoggerApp : Application() {
         val pingEnabled = sp.getBoolean("ping_enabled", true)
         val pingHost = sp.getString("ping_host", "8.8.8.8")?.takeIf { it.isNotBlank() } ?: "8.8.8.8"
         val sntpEnabled = sp.getBoolean("sntp_enabled", true)
+        val no3gRaw = sp.getString("no_3g_plmn_prefixes", "230") ?: "230"
+        val no3gPrefixes = no3gRaw.split(",").map { it.filter { ch -> ch.isDigit() } }.filter { it.isNotEmpty() }.toSet()
+        val gnssFullTrackingMode = sp.getString("gnss_full_tracking_mode", "ON_LOGGING") ?: "ON_LOGGING"
+        val almanacCheckEnabled = sp.getBoolean("almanac_check_enabled", true)
+        val btsCoverageMode = sp.getString("bts_coverage_mode", "AUTO") ?: "AUTO"
+        val taLearningEnabled = sp.getBoolean("ta_learning_enabled", false)
+        val audioCellChangeBeep = sp.getBoolean("audio_cell_change_beep", false)
+        val tputServerUrl = sp.getString("throughput_server_url", ThroughputEngine.DEFAULT_SERVER)?.takeIf { it.isNotBlank() } ?: ThroughputEngine.DEFAULT_SERVER
+        val tputBackupUrl = sp.getString("throughput_backup_url", "") ?: ""
+        val tputTargetKbps = sp.getInt("throughput_target_kbps", 1000).coerceIn(64, 50_000)
+        val tputDataLimitMb = sp.getInt("throughput_data_limit_mb", 500).coerceIn(10, 10_000)
+        val tputConfirmRoaming = sp.getBoolean("throughput_confirm_roaming", true)
+        val iperfHost = sp.getString("iperf_server_host", "") ?: ""
+        val iperfPort = sp.getInt("iperf_server_port", 5201).coerceIn(1, 65535)
+        val iperfUdp = sp.getBoolean("iperf_use_udp", false)
 
         applyTileCacheLimits(offlineCacheMb)
 
@@ -223,7 +247,21 @@ class SignalLoggerApp : Application() {
             hideInRecents = hideRecents,
             pingEnabled = pingEnabled,
             pingHost = pingHost,
-            sntpEnabled = sntpEnabled
+            sntpEnabled = sntpEnabled,
+            no3gPlmnPrefixes = no3gPrefixes,
+            gnssFullTrackingMode = gnssFullTrackingMode,
+            almanacCheckEnabled = almanacCheckEnabled,
+            btsCoverageMode = btsCoverageMode,
+            taLearningEnabled = taLearningEnabled,
+            audioCellChangeBeep = audioCellChangeBeep,
+            throughputServerUrl = tputServerUrl,
+            throughputBackupUrl = tputBackupUrl,
+            throughputTargetKbps = tputTargetKbps,
+            throughputDataLimitMb = tputDataLimitMb,
+            throughputConfirmRoaming = tputConfirmRoaming,
+            iperfServerHost = iperfHost,
+            iperfServerPort = iperfPort,
+            iperfUseUdp = iperfUdp
         )
         _settings.value = loaded
         wasDemoMode = loaded.isDemoMode
@@ -356,7 +394,55 @@ class SignalLoggerApp : Application() {
             pingEnabled = loaded.pingEnabled && loaded.fieldsSelection.logPing,
             sntpEnabled = loaded.sntpEnabled
         )
+        securityEngine.configureNo3gPlmnPrefixes(loaded.no3gPlmnPrefixes)
+        securityEngine.setBtsCoverageMode(loaded.btsCoverageMode)
+        securityEngine.setAlmanacCheckEnabled(loaded.almanacCheckEnabled)
+        securityEngine.setBtsCoverageLookup { plmn, lat, lon ->
+            val key = "$plmn|${(lat * 100.0).toInt()}|${(lon * 100.0).toInt()}"
+            btsCoverageCache[key]?.let { return@setBtsCoverageLookup it }
+            if (pendingCoverageKeys.add(key)) {
+                applicationScope.launch(Dispatchers.IO) {
+                    try {
+                        val cov = btsRepository.coverageAt(plmn, lat, lon)
+                        if (btsCoverageCache.size > 100) btsCoverageCache.clear()
+                        btsCoverageCache[key] = cov
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                    } finally {
+                        pendingCoverageKeys.remove(key)
+                    }
+                }
+            }
+            BtsCoverage.NONE
+        }
+        throughputEngine.setOnActiveStateChanged { active ->
+            cellularEngine.setThroughputTestActive(active)
+            securityEngine.setThroughputTestActive(active)
+        }
+        throughputEngine.setOnSpeedtestWaypoint { summary ->
+            if (TelemetryLoggingService.isLogging.value) {
+                val i = android.content.Intent(this, TelemetryLoggingService::class.java).apply {
+                    action = TelemetryLoggingService.ACTION_ADD_WAYPOINT
+                    putExtra(TelemetryLoggingService.EXTRA_WAYPOINT_NOTE, summary)
+                    putExtra(TelemetryLoggingService.EXTRA_WAYPOINT_TYPE, WaypointType.SPEEDTEST.code)
+                }
+                runCatching { startService(i) }
+            }
+        }
+        gnssEngine.setEnvironmentProfile(loaded.environmentProfile)
+        gnssEngine.setFullTrackingMode(loaded.gnssFullTrackingMode)
+        gnssEngine.setLoggingActive(TelemetryLoggingService.isLogging.value)
         com.example.bts.BtsGeocoder.setAppVersion(getAppVersionName(this))
+        if (!loaded.isDemoMode && loaded.almanacCheckEnabled) {
+            applicationScope.launch(Dispatchers.IO) {
+                try {
+                    SkyGeometryValidator.refreshAlmanacIfDue(this@SignalLoggerApp)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {}
+            }
+        }
         applicationScope.launch {
             externalGnssEngine.state.collect { extState ->
                 securityEngine.setExternalGnssState(extState)
@@ -378,8 +464,11 @@ class SignalLoggerApp : Application() {
     fun clearBtsDensityCache() {
         btsDensityCache.clear()
         pendingDensityKeys.clear()
+        btsCoverageCache.clear()
+        pendingCoverageKeys.clear()
         learnedCellCache.clear()
         pendingLearnedKeys.clear()
+        btsRepository.invalidateCoverageCache()
     }
 
     private suspend fun enrichSimCell(
@@ -483,6 +572,7 @@ class SignalLoggerApp : Application() {
             cellularEngine.start()
             gnssEngine.start()
             environmentEngine.start()
+            throughputEngine.startPassiveMonitor()
             externalGnssEngine.configure(
                 enabled = current.externalGnssEnabled,
                 address = current.externalGnssDeviceAddress,
@@ -492,6 +582,7 @@ class SignalLoggerApp : Application() {
             cellularEngine.stop()
             gnssEngine.stop()
             environmentEngine.stop()
+            throughputEngine.stopPassiveMonitor()
             externalGnssEngine.stop()
         }
         wasLiveTelemetryRunning = isLiveNow
@@ -566,6 +657,7 @@ class SignalLoggerApp : Application() {
                             )
                             distM >= maxOf(6.0, g.horizontalAccuracyM * 1.8)
                         }
+                        val tp = throughputEngine.state.value
                         if (shouldAddTrail) {
                             TelemetryLoggingService.addMapTrailPoint(
                                 MapTrailPoint(
@@ -578,12 +670,16 @@ class SignalLoggerApp : Application() {
                                     satellitesInView = g.satellitesInView,
                                     pdop = g.pdop,
                                     timestampMs = now,
-                                    horizontalAccuracyM = g.horizontalAccuracyM
+                                    horizontalAccuracyM = g.horizontalAccuracyM,
+                                    tputDlKbps = tp.dlKbps,
+                                    tputTargetKbps = if (tp.isRunning) tp.targetKbps.toFloat() else null,
+                                    tputStallMs = tp.stallMs.takeIf { it > 0L }
                                 )
                             )
                         }
                     }
 
+                    val tp = throughputEngine.state.value
                     TelemetryLoggingService.addChartPoint(
                         ChartPoint(
                             timestampMs = now,
@@ -602,7 +698,12 @@ class SignalLoggerApp : Application() {
                             compassAzimuth = e.motion.compassAzimuthDeg,
                             batteryTempC = e.battery.temperatureC,
                             sim1Operator = c.sim1.displayName.ifBlank { "SIM 1" },
-                            sim2Operator = c.sim2.displayName.ifBlank { "SIM 2" }
+                            sim2Operator = c.sim2.displayName.ifBlank { "SIM 2" },
+                            tputDlKbps = tp.dlKbps,
+                            tputUlKbps = tp.ulKbps,
+                            tputTargetKbps = if (tp.isRunning) tp.targetKbps.toFloat() else null,
+                            mobileRxKbps = tp.mobileRxKbps,
+                            mobileTxKbps = tp.mobileTxKbps
                         )
                     )
                 }
@@ -687,6 +788,20 @@ class SignalLoggerApp : Application() {
             .putBoolean("ping_enabled", newSettings.pingEnabled)
             .putString("ping_host", newSettings.pingHost)
             .putBoolean("sntp_enabled", newSettings.sntpEnabled)
+            .putString("no_3g_plmn_prefixes", newSettings.no3gPlmnPrefixes.joinToString(","))
+            .putString("gnss_full_tracking_mode", newSettings.gnssFullTrackingMode)
+            .putBoolean("almanac_check_enabled", newSettings.almanacCheckEnabled)
+            .putString("bts_coverage_mode", newSettings.btsCoverageMode)
+            .putBoolean("ta_learning_enabled", newSettings.taLearningEnabled)
+            .putBoolean("audio_cell_change_beep", newSettings.audioCellChangeBeep)
+            .putString("throughput_server_url", newSettings.throughputServerUrl)
+            .putString("throughput_backup_url", newSettings.throughputBackupUrl)
+            .putInt("throughput_target_kbps", newSettings.throughputTargetKbps)
+            .putInt("throughput_data_limit_mb", newSettings.throughputDataLimitMb)
+            .putBoolean("throughput_confirm_roaming", newSettings.throughputConfirmRoaming)
+            .putString("iperf_server_host", newSettings.iperfServerHost)
+            .putInt("iperf_server_port", newSettings.iperfServerPort)
+            .putBoolean("iperf_use_udp", newSettings.iperfUseUdp)
             .apply()
 
         applyTileCacheLimits(newSettings.offlineTileCacheMaxMb)
@@ -706,6 +821,20 @@ class SignalLoggerApp : Application() {
             pingEnabled = newSettings.pingEnabled && newSettings.fieldsSelection.logPing,
             sntpEnabled = newSettings.sntpEnabled
         )
+        securityEngine.configureNo3gPlmnPrefixes(newSettings.no3gPlmnPrefixes)
+        securityEngine.setBtsCoverageMode(newSettings.btsCoverageMode)
+        securityEngine.setAlmanacCheckEnabled(newSettings.almanacCheckEnabled)
+        gnssEngine.setEnvironmentProfile(newSettings.environmentProfile)
+        gnssEngine.setFullTrackingMode(newSettings.gnssFullTrackingMode)
+        if (!newSettings.isDemoMode && newSettings.almanacCheckEnabled && !SkyGeometryValidator.hasAlmanacLoaded()) {
+            applicationScope.launch(Dispatchers.IO) {
+                try {
+                    SkyGeometryValidator.refreshAlmanacIfDue(this@SignalLoggerApp)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {}
+            }
+        }
         reconcileEngines()
     }
 
@@ -725,6 +854,8 @@ class SignalLoggerApp : Application() {
         cellularEngine.stop()
         gnssEngine.stop()
         environmentEngine.stop()
+        throughputEngine.stop("shutdown")
+        throughputEngine.stopPassiveMonitor()
         externalGnssEngine.stop()
         rawGnssLogger.stopSession()
         securityAlertNotifier.shutdown()

@@ -792,6 +792,92 @@ fun ChartsTab(
                 xStartLabel = customXStart,
                 xEndLabel = customXEnd
             )
+
+            // T6: Throughput time series (vs target) and Flow × SINR scatter
+            val tputDlSeries = if (activeSourceRecords != null) {
+                activeSourceRecords.map { it.tputDlKbps ?: it.tputUlKbps }
+            } else {
+                effectivePoints.map { it.tputDlKbps ?: it.tputUlKbps }
+            }
+            val tputTgtLast = if (activeSourceRecords != null) {
+                activeSourceRecords.lastOrNull { it.tputTargetKbps != null }?.tputTargetKbps
+            } else {
+                effectivePoints.lastOrNull { it.tputTargetKbps != null }?.tputTargetKbps?.toInt()
+            }
+            if (tputDlSeries.any { it != null }) {
+                Spacer(modifier = Modifier.height(14.dp))
+                val lastFlow = tputDlSeries.lastOrNull { it != null }?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
+                val maxFlow = maxOf(
+                    (tputDlSeries.filterNotNull().maxOrNull() ?: 1000f) * 1.15f,
+                    (tputTgtLast?.toFloat() ?: 1000f) * 1.25f
+                )
+                RealtimeSparklineChart(
+                    title = if (isCs) "Datový tok vs cíl (${tputTgtLast ?: "—"} kb/s)" else "Throughput vs Target (${tputTgtLast ?: "—"} kbps)",
+                    currentValue = lastFlow,
+                    unit = "kb/s",
+                    values = tputDlSeries,
+                    timestampsMs = timestamps,
+                    lineColor = EmeraldSignal,
+                    minY = 0f,
+                    maxY = maxFlow,
+                    externalCursorIndex = replayCursorIdx,
+                    xStartLabel = customXStart,
+                    xEndLabel = customXEnd
+                )
+
+                val scatterPairs = if (activeSourceRecords != null) {
+                    activeSourceRecords.mapNotNull { r ->
+                        val f = r.tputDlKbps ?: r.tputUlKbps
+                        val s = r.sim1Sinr
+                        if (f != null && s != null && f.isFinite() && s.isFinite()) s to f else null
+                    }
+                } else {
+                    effectivePoints.mapNotNull { p ->
+                        val f = p.tputDlKbps ?: p.tputUlKbps
+                        val s = p.sinrSim1
+                        if (f != null && s != null && f.isFinite() && s.isFinite()) s to f else null
+                    }
+                }
+                if (scatterPairs.size >= 2) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = DarkSlate800)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = if (isCs) "Korelace: Datový tok × SINR (dB)" else "Scatter: Throughput × SINR (dB)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = CyanTertiary,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            androidx.compose.foundation.Canvas(
+                                modifier = Modifier.fillMaxWidth().height(120.dp)
+                            ) {
+                                val minX = -5f
+                                val maxX = 30f
+                                val maxY = maxFlow.coerceAtLeast(100f)
+                                scatterPairs.forEach { (sinr, flow) ->
+                                    val px = ((sinr - minX) / (maxX - minX)).coerceIn(0f, 1f) * size.width
+                                    val py = size.height - (flow / maxY).coerceIn(0f, 1f) * size.height
+                                    drawCircle(
+                                        color = EmeraldSignal.copy(alpha = 0.8f),
+                                        radius = 4.dp.toPx(),
+                                        center = androidx.compose.ui.geometry.Offset(px, py)
+                                    )
+                                }
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("-5 dB", style = MaterialTheme.typography.bodySmall, color = TextSecondaryDark)
+                                Text("SINR", style = MaterialTheme.typography.bodySmall, color = TextSecondaryDark)
+                                Text("+30 dB", style = MaterialTheme.typography.bodySmall, color = TextSecondaryDark)
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(24.dp))

@@ -72,7 +72,15 @@ data class GnssState(
     val gnssHardwareUtcElapsedMs: Long? = null,
     val hasGnssClockData: Boolean = false,
     // v1.9 Rolling jump window (last 120s)
-    val jumpsLast120s: Int = 0
+    val jumpsLast120s: Int = 0,
+    // v1.12 B4: AGC warm-up state & separate L5/E5a baseline
+    val agcWarmedUp: Boolean = false,
+    val agcSamplesCount: Int = 0,
+    val avgAgcL5Db: Double? = null,
+    val agcL5BaselineDb: Double? = null,
+    // v1.12 B5/B7: full tracking state & 5-min rolling C/N0 baseline
+    val fullTrackingEnabled: Boolean = false,
+    val cn0BaselineDbHz: Float? = null
 )
 
 data class CellNeighbor(
@@ -179,7 +187,14 @@ data class SimCellInfo(
     val nrArfcn: Int? = null,
     val nrPci: Int? = null,
     val nrDlFreqMhz: Double? = null,
-    val btsMatch: BtsMatchInfo? = null
+    val btsMatch: BtsMatchInfo? = null,
+    // v1.12 B1/B2/B8/V2: 3G WCDMA RSCP, 2G GSM BSIC, 5G NR TA µs, freshness timestamps
+    val rscp: Int? = null,
+    val bsic: Int? = null,
+    val timingAdvanceMicros: Int? = null,
+    val taUpdatedElapsedMs: Long? = null,
+    val cqiUpdatedElapsedMs: Long? = null,
+    val neighborsUpdatedElapsedMs: Long? = null
 )
 
 data class CellularState(
@@ -188,6 +203,8 @@ data class CellularState(
     val activeSimSlot: Int = 0,
     val pingRttMs: Long? = null,
     val pingPacketLoss: Boolean = false,
+    val pingLossPct: Float? = null,
+    val pingSampleCount: Int = 0,
     val lastUpdateEpochMs: Long = System.currentTimeMillis()
 )
 
@@ -242,7 +259,12 @@ data class ChartPoint(
     val sinrSim1: Float? = null,
     val sinrSim2: Float? = null,
     val pdop: Float? = null,
-    val agcScore: Float = 0f
+    val agcScore: Float = 0f,
+    val tputDlKbps: Float? = null,
+    val tputUlKbps: Float? = null,
+    val tputTargetKbps: Float? = null,
+    val mobileRxKbps: Float? = null,
+    val mobileTxKbps: Float? = null
 )
 
 data class MapTrailPoint(
@@ -255,7 +277,10 @@ data class MapTrailPoint(
     val satellitesInView: Int = 0,
     val pdop: Float,
     val timestampMs: Long,
-    val horizontalAccuracyM: Float = 0f
+    val horizontalAccuracyM: Float = 0f,
+    val tputDlKbps: Float? = null,
+    val tputTargetKbps: Float? = null,
+    val tputStallMs: Long? = null
 )
 
 enum class LogTriggerMode {
@@ -270,7 +295,8 @@ enum class WaypointType(val code: String, val labelCs: String, val labelEn: Stri
     AUTO_2G("AUTO_2G", "Pád na 2G", "2G Downgrade"),
     AUTO_GNSS_LOSS("AUTO_GNSS_LOSS", "Ztráta GNSS >10s", "GNSS Loss >10s"),
     AUTO_ALARM("AUTO_ALARM", "CRITICAL alarm", "CRITICAL Alarm"),
-    AUTO_TAC("AUTO_TAC", "Handover + TAC", "Handover + TAC");
+    AUTO_TAC("AUTO_TAC", "Handover + TAC", "Handover + TAC"),
+    SPEEDTEST("SPEEDTEST", "Speedtest", "Speedtest");
 
     companion object {
         fun fromCode(code: String?): WaypointType? = entries.firstOrNull { it.code == code }
@@ -331,5 +357,20 @@ data class LoggingSettings(
     val hideInRecents: Boolean = false, // FLAG_SECURE
     val pingEnabled: Boolean = true,
     val pingHost: String = "8.8.8.8",
-    val sntpEnabled: Boolean = true
+    val sntpEnabled: Boolean = true,
+    // v1.12 B3/B6/B7/N3/N4/T1-T7/V3 settings
+    val no3gPlmnPrefixes: Set<String> = setOf("230"),
+    val gnssFullTrackingMode: String = "ON_LOGGING", // "OFF", "ON_LOGGING", "ALWAYS"
+    val almanacCheckEnabled: Boolean = true,
+    val btsCoverageMode: String = "AUTO", // "AUTO", "ALWAYS_NO_DB", "ALWAYS_WITH_DB"
+    val taLearningEnabled: Boolean = false,
+    val audioCellChangeBeep: Boolean = false,
+    val throughputServerUrl: String = "https://speed.cloudflare.com",
+    val throughputBackupUrl: String = "",
+    val throughputTargetKbps: Int = 1000,
+    val throughputDataLimitMb: Int = 500,
+    val throughputConfirmRoaming: Boolean = true,
+    val iperfServerHost: String = "",
+    val iperfServerPort: Int = 5201,
+    val iperfUseUdp: Boolean = false
 )

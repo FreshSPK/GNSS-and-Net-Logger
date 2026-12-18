@@ -2,6 +2,7 @@ package com.example.telemetry
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.GnssMeasurementRequest
 import android.location.GnssMeasurementsEvent
 import android.location.GnssStatus
 import android.location.Location
@@ -11,6 +12,7 @@ import android.location.OnNmeaMessageListener
 import android.os.Build
 import android.os.Bundle
 import androidx.core.content.ContextCompat
+import com.example.model.EnvironmentProfile
 import com.example.model.GnssState
 import com.example.model.SatelliteInfo
 import kotlinx.coroutines.CoroutineScope
@@ -37,7 +39,12 @@ class GnssTelemetryEngine(
     private var lastValidGpsLocation: Location? = null
     private var validFixesSinceAcquisition = 0
     private var agcBaselineDb: Double? = null
+    private var agcL5BaselineDb: Double? = null
     private var agcSamplesCount = 0
+    private val agcL1WarmupSamples = ArrayList<Double>(AGC_WARMUP_SAMPLES)
+    private val agcL5WarmupSamples = ArrayList<Double>(AGC_WARMUP_SAMPLES)
+    @Volatile
+    private var agcProfileKey: String = EnvironmentProfile.AUTO.name
     private var isNmeaDopAvailable = false
     @Volatile
     private var isStarted = false
@@ -61,6 +68,13 @@ class GnssTelemetryEngine(
     private var lastJumpSpeedMs: Float? = null
     private var gnssThread: android.os.HandlerThread? = null
     private var gnssHandler: android.os.Handler? = null
+    @Volatile
+    private var fullTrackingMode: String = "ON_LOGGING" // ALWAYS | ON_LOGGING | OFF
+    @Volatile
+    private var isLoggingActive: Boolean = false
+    @Volatile
+    private var currentFullTrackingEnabled: Boolean = false
+    private val cn0BaselineHistory = ArrayDeque<Pair<Long, Double>>() // elapsedMs -> avgCn0
 
     interface RawGnssSink {
         fun onLocation(location: Location)
@@ -136,11 +150,9 @@ class GnssTelemetryEngine(
             // Register GnssStatus callback on background worker handler
             lm.registerGnssStatusCallback(gnssStatusCallback, handler)
 
-            // Register GnssMeasurements callback for AGC Jamming & Raw Doppler/ADR
+            // Register GnssMeasurements callback for AGC Jamming & Raw Doppler/ADR (B7 full tracking on API 31+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                try {
-                    lm.registerGnssMeasurementsCallback(gnssMeasurementsCallback, handler)
-                } catch (_: Exception) {}
+                registerMeasurementsCallback(lm, handler)
 
                 // Register NMEA message listener on background worker handler
                 try {
@@ -150,6 +162,69 @@ class GnssTelemetryEngine(
         } catch (_: SecurityException) {
         } catch (_: Exception) {
         }
+    }
+
+    private fun shouldUseFullTracking(): Boolean = when (fullTrackingMode) {
+        "ALWAYS" -> true
+        "OFF" -> false
+        else -> isLoggingActive
+    }
+
+    private fun registerMeasurementsCallback(lm: LocationManager, handler: android.os.Handler) {
+        val wantFull = shouldUseFullTracking()
+        val canFullTrackApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        currentFullTrackingEnabled = wantFull && canFullTrackApi
+        try {
+            if (canFullTrackApi) {
+                val req = GnssMeasurementRequest.Builder()
+                    .setFullTracking(wantFull)
+                    .build()
+                val executor = java.util.concurrent.Executor { cmd -> handler.post(cmd) }
+                lm.registerGnssMeasurementsCallback(req, executor, gnssMeasurementsCallback)
+            } else {
+                lm.registerGnssMeasurementsCallback(gnssMeasurementsCallback, handler)
+            }
+        } catch (_: SecurityException) {
+            currentFullTrackingEnabled = false
+        } catch (_: Exception) {
+            currentFullTrackingEnabled = false
+            try {
+                lm.registerGnssMeasurementsCallback(gnssMeasurementsCallback, handler)
+            } catch (_: Exception) {}
+        }
+        _gnssState.update { it.copy(fullTrackingEnabled = currentFullTrackingEnabled) }
+    }
+
+    fun setFullTrackingMode(mode: String) {
+        val normalized = when (mode.uppercase(Locale.ROOT)) {
+            "ALWAYS", "ON_LOGGING", "OFF" -> mode.uppercase(Locale.ROOT)
+            else -> "ON_LOGGING"
+        }
+        if (fullTrackingMode == normalized) return
+        fullTrackingMode = normalized
+        reRegisterMeasurementsIfNeeded()
+    }
+
+    fun setLoggingActive(active: Boolean) {
+        if (isLoggingActive == active) return
+        isLoggingActive = active
+        reRegisterMeasurementsIfNeeded()
+    }
+
+    private fun reRegisterMeasurementsIfNeeded() {
+        val targetFull = shouldUseFullTracking() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        if (!isStarted || targetFull == currentFullTrackingEnabled) {
+            if (!isStarted) {
+                _gnssState.update { it.copy(fullTrackingEnabled = targetFull) }
+            }
+            return
+        }
+        val lm = locationManager ?: return
+        val handler = gnssHandler ?: return
+        try {
+            lm.unregisterGnssMeasurementsCallback(gnssMeasurementsCallback)
+        } catch (_: Exception) {}
+        registerMeasurementsCallback(lm, handler)
     }
 
     fun stop() {
@@ -182,7 +257,11 @@ class GnssTelemetryEngine(
         lastValidGpsLocation = null
         validFixesSinceAcquisition = 0
         agcBaselineDb = null
+        agcL5BaselineDb = null
         agcSamplesCount = 0
+        agcL1WarmupSamples.clear()
+        agcL5WarmupSamples.clear()
+        loadPersistedAgcBaselines()
         isNmeaDopAvailable = false
         lastFixElapsedMs = 0L
         measuredTtffSec = null
@@ -198,7 +277,8 @@ class GnssTelemetryEngine(
         jumpEventsCount = 0
         jumpTimestampsElapsed.clear()
         lastJumpSpeedMs = null
-        _gnssState.value = GnssState()
+        cn0BaselineHistory.clear()
+        _gnssState.value = GnssState(fullTrackingEnabled = currentFullTrackingEnabled)
     }
 
     fun checkFixTimeout() {
@@ -227,10 +307,71 @@ class GnssTelemetryEngine(
         }
     }
 
+    fun setEnvironmentProfile(profile: EnvironmentProfile) {
+        if (agcProfileKey == profile.name) return
+        agcProfileKey = profile.name
+        agcL1WarmupSamples.clear()
+        agcL5WarmupSamples.clear()
+        agcBaselineDb = null
+        agcL5BaselineDb = null
+        agcSamplesCount = 0
+        loadPersistedAgcBaselines()
+    }
+
+    private fun agcPrefsKey(band: String): String {
+        val safeModel = Build.MODEL.orEmpty().replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "default" }
+        return "agc_base_${band}_${safeModel}_${agcProfileKey}"
+    }
+
+    private fun loadPersistedAgcBaselines() {
+        try {
+            val sp = context.getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
+            val l1Key = agcPrefsKey("l1")
+            val l5Key = agcPrefsKey("l5")
+            if (sp.contains(l1Key)) {
+                val v = sp.getFloat(l1Key, Float.NaN).toDouble()
+                if (v.isFinite()) {
+                    agcBaselineDb = v
+                    agcSamplesCount = AGC_WARMUP_SAMPLES
+                }
+            }
+            if (sp.contains(l5Key)) {
+                val v = sp.getFloat(l5Key, Float.NaN).toDouble()
+                if (v.isFinite()) {
+                    agcL5BaselineDb = v
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun persistAgcBaseline(band: String, valueDb: Double) {
+        if (!valueDb.isFinite()) return
+        try {
+            val sp = context.getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
+            sp.edit().putFloat(agcPrefsKey(band), valueDb.toFloat()).apply()
+        } catch (_: Exception) {}
+    }
+
     fun resetAgcBaseline() {
         agcBaselineDb = null
+        agcL5BaselineDb = null
         agcSamplesCount = 0
-        _gnssState.update { it.copy(agcInterferenceScore = 0f, jammingAlert = false) }
+        agcL1WarmupSamples.clear()
+        agcL5WarmupSamples.clear()
+        try {
+            val sp = context.getSharedPreferences("signal_logger_prefs", Context.MODE_PRIVATE)
+            sp.edit().remove(agcPrefsKey("l1")).remove(agcPrefsKey("l5")).apply()
+        } catch (_: Exception) {}
+        _gnssState.update {
+            it.copy(
+                agcInterferenceScore = 0f,
+                jammingAlert = false,
+                agcBaselineDb = null,
+                agcL5BaselineDb = null,
+                agcWarmedUp = false,
+                agcSamplesCount = 0
+            )
+        }
     }
 
     fun updateDemoState(state: GnssState) {
@@ -617,6 +758,19 @@ class GnssTelemetryEngine(
             lastValidGpsLocation = null
         }
 
+        // B5: Maintain 5-minute rolling C/N0 median baseline from epochs with >= 8 unique satellites
+        val dedupedSats = deduplicateSatellites(satList)
+        val validCn0 = dedupedSats.map { it.cn0DbHz }.filter { it > 0f }
+        if (uniqueInViewKeys.size >= 8 && validCn0.isNotEmpty()) {
+            cn0BaselineHistory.addLast(nowElapsed to validCn0.average())
+        }
+        while (cn0BaselineHistory.isNotEmpty() && nowElapsed - cn0BaselineHistory.first().first > CN0_BASELINE_WINDOW_MS) {
+            cn0BaselineHistory.removeFirst()
+        }
+        val cn0Baseline = if (cn0BaselineHistory.size >= 10) {
+            medianOf(cn0BaselineHistory.map { it.second })?.toFloat()
+        } else null
+
         _gnssState.update { current ->
             current.copy(
                 hasFix = fixStillValid,
@@ -639,7 +793,9 @@ class GnssTelemetryEngine(
                 dualFrequencyRatioPct = dualRatio,
                 constellationCountMap = constellationMap,
                 hasEverSeenDualFreq = hasEverSeenDualFreq,
-                hasEverSeenMultiConstellation = hasEverSeenMultiConstellation
+                hasEverSeenMultiConstellation = hasEverSeenMultiConstellation,
+                cn0BaselineDbHz = cn0Baseline,
+                fullTrackingEnabled = currentFullTrackingEnabled
             )
         }
     }
@@ -649,52 +805,111 @@ class GnssTelemetryEngine(
 
         var sumL1Agc = 0.0
         var countL1 = 0
+        var sumL5Agc = 0.0
+        var countL5 = 0
         var sumAnyAgc = 0.0
         var countAny = 0
-        for (m in event.measurements) {
-            if (m.hasAutomaticGainControlLevelDb()) {
-                val agc = m.automaticGainControlLevelDb
-                sumAnyAgc += agc
+
+        // API 33+: prefer per-frequency GnssAutomaticGainControl reports
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val agcs = try { event.gnssAutomaticGainControls } catch (_: Exception) { emptyList() }
+            for (ag in agcs) {
+                val lvl = ag.levelDb
+                if (!lvl.isFinite()) continue
+                sumAnyAgc += lvl
                 countAny++
-                if (m.hasCarrierFrequencyHz() && m.carrierFrequencyHz in 1_559_000_000f..1_610_000_000f) {
-                    sumL1Agc += agc
-                    countL1++
+                if (ag.carrierFrequencyHz > 0L) {
+                    val f = ag.carrierFrequencyHz.toDouble()
+                    if (f in 1_559_000_000.0..1_610_000_000.0) {
+                        sumL1Agc += lvl
+                        countL1++
+                    } else if (f in 1_164_000_000.0..1_189_000_000.0) {
+                        sumL5Agc += lvl
+                        countL5++
+                    }
                 }
             }
         }
 
-        val count = if (countL1 > 0) countL1 else countAny
-        val avgAgc = if (countL1 > 0) sumL1Agc / countL1 else if (countAny > 0) sumAnyAgc / countAny else return
+        // Fallback / supplement from individual measurements when API 33+ list is empty
+        if (countL1 == 0 && countL5 == 0 && countAny == 0) {
+            for (m in event.measurements) {
+                if (m.hasAutomaticGainControlLevelDb()) {
+                    val agc = m.automaticGainControlLevelDb
+                    if (!agc.isFinite()) continue
+                    sumAnyAgc += agc
+                    countAny++
+                    if (m.hasCarrierFrequencyHz()) {
+                        val f = m.carrierFrequencyHz.toDouble()
+                        if (f in 1_559_000_000.0..1_610_000_000.0) {
+                            sumL1Agc += agc
+                            countL1++
+                        } else if (f in 1_164_000_000.0..1_189_000_000.0) {
+                            sumL5Agc += agc
+                            countL5++
+                        }
+                    }
+                }
+            }
+        }
+
+        val liveL1 = when {
+            countL1 > 0 -> sumL1Agc / countL1
+            countAny > 0 && countL5 == 0 -> sumAnyAgc / countAny
+            else -> null
+        }
+        val liveL5 = if (countL5 > 0) sumL5Agc / countL5 else null
+        if (liveL1 == null && liveL5 == null) return
 
         val curState = _gnssState.value
         val cn0Values = deduplicateSatellites(curState.satellites).map { it.cn0DbHz }.filter { it > 0f }
         val avgCn0 = if (cn0Values.isNotEmpty()) cn0Values.average().toFloat() else 0f
         val cleanSkyForBaseline = avgCn0 >= 35f && curState.satellitesUsedInFix >= 8
 
-        var currentBase = agcBaselineDb
-        if (currentBase == null && cleanSkyForBaseline) {
-            currentBase = avgAgc
-            agcBaselineDb = currentBase
+        val l1Update = updateBandAgcBaseline(
+            liveDb = liveL1,
+            currentBaseDb = agcBaselineDb,
+            warmupBuffer = agcL1WarmupSamples,
+            cleanSky = cleanSkyForBaseline
+        )
+        if (l1Update.newlyEstablished && l1Update.baselineDb != null) {
+            persistAgcBaseline("l1", l1Update.baselineDb)
         }
+        agcBaselineDb = l1Update.baselineDb
 
-        val diff = if (currentBase != null) currentBase - avgAgc else 0.0
-        val interferenceScore = if (currentBase != null) (diff * 5f).toFloat().coerceIn(0f, 100f) else 0f
-        val alertThresholdExceeded = interferenceScore > 65f
-
-        if (currentBase != null && cleanSkyForBaseline && !alertThresholdExceeded) {
-            val updatedBase = currentBase * 0.99 + avgAgc * 0.01
-            agcBaselineDb = updatedBase
-            currentBase = updatedBase
+        val l5Update = updateBandAgcBaseline(
+            liveDb = liveL5,
+            currentBaseDb = agcL5BaselineDb,
+            warmupBuffer = agcL5WarmupSamples,
+            cleanSky = cleanSkyForBaseline
+        )
+        if (l5Update.newlyEstablished && l5Update.baselineDb != null) {
+            persistAgcBaseline("l5", l5Update.baselineDb)
         }
-        agcSamplesCount++
-        val jamming = agcSamplesCount >= 60 && alertThresholdExceeded
+        agcL5BaselineDb = l5Update.baselineDb
+
+        agcSamplesCount = maxOf(
+            if (agcBaselineDb != null) AGC_WARMUP_SAMPLES else agcL1WarmupSamples.size,
+            if (agcL5BaselineDb != null) AGC_WARMUP_SAMPLES else agcL5WarmupSamples.size
+        )
+        val warmedUp = (agcBaselineDb != null) || (agcL5BaselineDb != null)
+
+        val l1Drop = if (liveL1 != null && agcBaselineDb != null) agcBaselineDb!! - liveL1 else null
+        val l5Drop = if (liveL5 != null && agcL5BaselineDb != null) agcL5BaselineDb!! - liveL5 else null
+        val effectiveDrop = listOfNotNull(l1Drop, l5Drop).maxOrNull() ?: 0.0
+        val interferenceScore = if (warmedUp) (effectiveDrop * 5f).toFloat().coerceIn(0f, 100f) else 0f
+        val alertThresholdExceeded = warmedUp && interferenceScore > 65f
 
         _gnssState.update { current ->
             current.copy(
                 agcInterferenceScore = interferenceScore,
-                jammingAlert = jamming,
-                avgAgcDb = avgAgc,
-                agcBaselineDb = currentBase
+                jammingAlert = alertThresholdExceeded,
+                avgAgcDb = liveL1 ?: liveL5,
+                agcBaselineDb = agcBaselineDb,
+                avgAgcL5Db = liveL5,
+                agcL5BaselineDb = agcL5BaselineDb,
+                agcWarmedUp = warmedUp,
+                agcSamplesCount = agcSamplesCount
             )
         }
     }
@@ -789,6 +1004,58 @@ class GnssTelemetryEngine(
     }
 
     companion object {
+        const val AGC_WARMUP_SAMPLES = 60
+        const val AGC_ADAPT_MAX_DIFF_DB = 3.0
+        const val CN0_BASELINE_WINDOW_MS = 5 * 60 * 1000L
+
+        data class AgcBandUpdate(
+            val baselineDb: Double?,
+            val newlyEstablished: Boolean
+        )
+
+        /**
+         * Computes median of a non-empty list of doubles.
+         */
+        fun medianOf(values: List<Double>): Double? {
+            if (values.isEmpty()) return null
+            val sorted = values.sorted()
+            val mid = sorted.size / 2
+            return if (sorted.size % 2 == 0) (sorted[mid - 1] + sorted[mid]) / 2.0 else sorted[mid]
+        }
+
+        /**
+         * Updates a single band's AGC baseline:
+         * - Before warm-up completes, collects clean samples and sets baseline to median of first 60 samples.
+         * - After baseline exists, adapts slowly (1%) ONLY when cleanSky and |baseline - live| < 3 dB
+         *   so slowly ramping jammers cannot be learned into the baseline.
+         */
+        fun updateBandAgcBaseline(
+            liveDb: Double?,
+            currentBaseDb: Double?,
+            warmupBuffer: MutableList<Double>,
+            cleanSky: Boolean
+        ): AgcBandUpdate {
+            if (liveDb == null || !liveDb.isFinite()) return AgcBandUpdate(currentBaseDb, false)
+            if (currentBaseDb == null) {
+                if (cleanSky) {
+                    warmupBuffer.add(liveDb)
+                    if (warmupBuffer.size >= AGC_WARMUP_SAMPLES) {
+                        val med = medianOf(warmupBuffer)
+                        warmupBuffer.clear()
+                        return AgcBandUpdate(med, med != null)
+                    }
+                }
+                return AgcBandUpdate(null, false)
+            }
+            val diff = abs(currentBaseDb - liveDb)
+            val nextBase = if (cleanSky && diff < AGC_ADAPT_MAX_DIFF_DB) {
+                currentBaseDb * 0.99 + liveDb * 0.01
+            } else {
+                currentBaseDb
+            }
+            return AgcBandUpdate(nextBase, false)
+        }
+
         fun deduplicateSatellites(satellites: List<SatelliteInfo>): List<SatelliteInfo> {
             if (satellites.size <= 1) return satellites
             val chosen = LinkedHashMap<Pair<Int, Int>, SatelliteInfo>()

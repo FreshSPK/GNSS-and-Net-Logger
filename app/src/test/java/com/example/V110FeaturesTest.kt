@@ -462,8 +462,8 @@ class V110FeaturesTest {
     @Test
     fun testUserManualPdfGenerator20Pages() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        assertEquals("GNSS_Net_Logger_v1.11_Manual_CS.pdf", com.example.export.UserManualPdfGenerator.manualFilename(true))
-        assertEquals("GNSS_Net_Logger_v1.11_Manual_EN.pdf", com.example.export.UserManualPdfGenerator.manualFilename(false))
+        assertEquals("GNSS_Net_Logger_v1.12_Manual_CS.pdf", com.example.export.UserManualPdfGenerator.manualFilename(true))
+        assertEquals("GNSS_Net_Logger_v1.12_Manual_EN.pdf", com.example.export.UserManualPdfGenerator.manualFilename(false))
         assertEquals(27, com.example.export.UserManualPdfGenerator.TOTAL_PAGES)
 
         for (isCs in listOf(true, false)) {

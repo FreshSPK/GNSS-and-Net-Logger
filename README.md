@@ -6,16 +6,16 @@
 
 [![Android](https://img.shields.io/badge/Android-8.0%2B%20(minSdk%2026%20%7C%20targetSdk%2035)-3DDC84.svg?style=flat-square&logo=android&logoColor=white)](https://developer.android.com/)
 [![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose%20M3-7F52FF.svg?style=flat-square&logo=kotlin&logoColor=white)](https://kotlinlang.org/)
-[![Room](https://img.shields.io/badge/Database-Room%20v10%20%2B%20SQLCipher-FFA000.svg?style=flat-square)](https://developer.android.com/training/data-storage/room)
+[![Room](https://img.shields.io/badge/Database-Room%20v11%20%2B%20SQLCipher-FFA000.svg?style=flat-square)](https://developer.android.com/training/data-storage/room)
 [![Map](https://img.shields.io/badge/Map-OSMDroid%20%2B%20MBTiles-7EBC6F.svg?style=flat-square&logo=openstreetmap&logoColor=white)](https://github.com/osmdroid/osmdroid)
-[![Release](https://img.shields.io/badge/Release-v1.11-10B981.svg?style=flat-square)](docs/releases/RELEASE_v1.11.md)
+[![Release](https://img.shields.io/badge/Release-v1.12-10B981.svg?style=flat-square)](docs/releases/RELEASE_v1.12.md)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![VUT FEKT](https://img.shields.io/badge/VUT-FEKT%20Brno-E4002B.svg?style=flat-square)](https://www.fekt.vut.cz/)
 
 [🌐 English](#-english-documentation) · [🇨🇿 Česky](#-česká-dokumentace) · [📖 Manuals & Quick Guide](#-manuals--verification--manuály--ověření) · [🎨 Legends](#-legends--legenda) · [🔐 Permissions & Network](#-permissions--network-disclosure--oprávnění--síť) · [📦 Releases](#-releases--vydání)
 
 **Author:** Ing. Jan Kufa, Ph.D. — Department of Radio Electronics (UREL), FEKT, Brno University of Technology (VUT Brno)  
-[VUT Profile](https://www.vut.cz/lide/jan-kufa-125512) · [Changelog (v1.11)](CHANGELOG.md) · [Security Policy](SECURITY.md) · [`kufa@vut.cz`](mailto:kufa@vut.cz) / [`kufa@vutbr.cz`](mailto:kufa@vutbr.cz)
+[VUT Profile](https://www.vut.cz/lide/jan-kufa-125512) · [Changelog (v1.12)](CHANGELOG.md) · [Security Policy](SECURITY.md) · [`kufa@vut.cz`](mailto:kufa@vut.cz) / [`kufa@vutbr.cz`](mailto:kufa@vutbr.cz)
 
 </div>
 
@@ -55,13 +55,13 @@
 <a id="-manuals--verification--manuály--ověření"></a>
 ## 📖 Manuals, Field Quick Guide & Installation
 
-* **Built-In PDF Generators (`Info ⓘ`):** Export both the **27-page User & Technical Manual (`GNSS_Net_Logger_v1.11_Manual_CS/EN.pdf`)** and the standalone **2-page Field Pocket Quick Guide (`GNSS_Net_Logger_v1.11_QuickGuide_CS/EN.pdf`)** directly to `Download/GNSS_Net_Logger/` on your device.
+* **Manuals & Built-In PDF Generators (`Info ⓘ`):** Static PDFs in `docs/` — **27-page Manual** ([`CS`](docs/GNSS_Net_Logger_v1.12_Manual_CS.pdf) · [`EN`](docs/GNSS_Net_Logger_v1.12_Manual_EN.pdf)) and **2-page Field Quick Guide** ([`CS`](docs/GNSS_Net_Logger_v1.12_QuickGuide_CS.pdf) · [`EN`](docs/GNSS_Net_Logger_v1.12_QuickGuide_EN.pdf)) — also exportable on-device to `Download/GNSS_Net_Logger/`.
 * **APK Installation & Signature Verification:** Signed release builds and SHA-256 checksums are published on [GitHub Releases](https://github.com/FreshSPK/GNSS-and-Net-Logger/releases). Before sideloading an APK, verify integrity and signing certificate:
   ```bash
-  sha256sum GNSS_Net_Logger_v1.11.apk
-  apksigner verify --print-certs GNSS_Net_Logger_v1.11.apk
+  sha256sum GNSS_Net_Logger_v1.12.apk
+  apksigner verify --print-certs GNSS_Net_Logger_v1.12.apk
   ```
-* **Upgrade (`v1.10 → v1.11`):** Export a ZIP backup first (*Settings → Full ZIP Backup*). Upgrading preserves all telemetry automatically via Room `MIGRATION_9_10`. New **v2 encrypted ZIP backups** (`SGLE v2`, PBKDF2 600k + 1 MB chunked AES-256-GCM) are portable across different Android devices even with SQLCipher enabled.
+* **Upgrade (`v1.11 → v1.12`):** Export a ZIP backup first (*Settings → Full ZIP Backup*). Upgrading preserves all telemetry automatically via Room `MIGRATION_10_11` (adds throughput/traffic columns + `learned_bts_positions` table).
 
 ---
 
@@ -154,6 +154,7 @@ Dotykové křivky (živé, synchronní s Replayem, **SIM 1 vs. SIM 2** i **Relac
 | **Satellites (Used) / Satelity** | 🔴 `< 5` · 🟠 `5–20` · 🟡 `21–30` · 🟢 `31–50` · 🟣 `> 50` (Best / Nejlepší) |
 | **PDOP** | 🟢 `< 0.7` (Best) · 🟡 `0.7–1.5` · 🟠 `1.5–2.5` · 🟣 `2.5–3.5` · 🔴 `> 3.5` (Worst / Nejhorší) |
 | **Accuracy (`L1+L5`) / Přesnost** | 🟢 `≤ 2.0 m` · 🟡 `2.0–5.0 m` · 🟠 `5.0–12.0 m` · 🟣 `12.0–25.0 m` · 🔴 `> 25.0 m` (+ live `CEP68` circle) |
+| **Throughput / Datový tok** | 🟢 `≥ 90%` target · 🟡 `50–90%` target · 🔴 `< 50%` or stall `> 2 s` (`ST` = `SPEEDTEST` waypoint, `TA` = learned BTS) |
 
 ### 🛰️ SkyPlot Radar & Security Severity / SkyPlot & Závažnost
 
@@ -186,7 +187,9 @@ Every permission below matches `app/src/main/AndroidManifest.xml` 1:1 (`ACCESS_B
 ### 🌐 Network Endpoints & Workspace Files
 * **OpenStreetMap (`tile.openstreetmap.org`):** Passive tile viewing + local cache (ODbL); local offline maps supported via `.mbtiles`/`.sqlite` without scraping.
 * **SNTP (`UDP:123`, toggleable in Settings):** `tik.cesnet.cz`, `tak.cesnet.cz`, `time.cloudflare.com`, `cz.pool.ntp.org`.
-* **Connectivity Ping (toggleable & host-configurable):** TCP connect check (default `8.8.8.8:53` over cellular interface).
+* **Connectivity Ping (toggleable & `host[:port]` configurable):** TCP connect check (default `8.8.8.8:53` over cellular interface, 10-attempt window, paused during active throughput tests).
+* **Throughput Test (user-started, cellular-only):** `speed.cloudflare.com/__down` / `/__up` (CBR DL/UL), `t0`–`t3.speed.cloudflare.com` (4-stream MAX test), plus optional user-configured `iperf3` 3.x server.
+* **GNSS Almanac (daily, toggleable):** GPS YUMA (`celestrak.org` / NAVCEN) & Galileo almanac stored in `filesDir/almanac/`.
 * **BTS Geocoding (opt-in only, `autoGeocodeBts = false` default):** `ags.cuzk.gov.cz` (ČÚZK RÚIAN), Overpass API, `api.beacondb.net`.
 * **AI Studio Workspace Metadata:** `metadata.json` and `.env.example` exist exclusively for Google AI Studio workspace hosting; **GNSS & Net Logger** performs zero AI/LLM calls and uses zero API keys.
 
@@ -208,7 +211,8 @@ Every permission below matches `app/src/main/AndroidManifest.xml` 1:1 (`ACCESS_B
 
 | Version | Release Notes | Notes / Legacy APK Archive |
 | :-: | :--- | :--- |
-| **v1.11** | [`docs/releases/RELEASE_v1.11.md`](docs/releases/RELEASE_v1.11.md) | Signed APK on GitHub Releases · 27p Manual + 2p Quick Guide in-app |
+| **v1.12** | [`docs/releases/RELEASE_v1.12.md`](docs/releases/RELEASE_v1.12.md) | [`APK/GNSS_Net_Logger_v1.12.apk.zip`](APK/GNSS_Net_Logger_v1.12.apk.zip) |
+| **v1.11** | [`docs/releases/RELEASE_v1.11.md`](docs/releases/RELEASE_v1.11.md) | [`APK/GNSS_Net_Logger_v1.11.apk.zip`](APK/GNSS_Net_Logger_v1.11.apk.zip) |
 | **v1.10** | [`docs/releases/RELEASE_v1.10.md`](docs/releases/RELEASE_v1.10.md) | [`APK/GNSS_Net_Logger_v1.10.apk.zip`](APK/GNSS_Net_Logger_v1.10.apk.zip) |
 | **v1.9** | [`docs/releases/RELEASE_v1.9.md`](docs/releases/RELEASE_v1.9.md) | [`APK/GNSS_Net_Logger_v1.9.apk.zip`](APK/GNSS_Net_Logger_v1.9.apk.zip) |
 | **v1.8** | [`docs/releases/RELEASE_v1.8.md`](docs/releases/RELEASE_v1.8.md) | [`APK/GNSS_Net_Logger_v1.8.apk.zip`](APK/GNSS_Net_Logger_v1.8.apk.zip) |

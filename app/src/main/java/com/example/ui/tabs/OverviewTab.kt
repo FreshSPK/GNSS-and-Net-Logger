@@ -943,12 +943,24 @@ private fun SimCardRow(sim: SimCellInfo, lang: String = "CS", onOpenBtsDatabase:
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        val rsrp = sim.rsrp ?: -120
-        val normSignal = ((rsrp - (-125f)) / ((-65f) - (-125f))).coerceIn(0f, 1f)
+        val is2gOv = sim.networkGen.contains("2G", ignoreCase = true) || sim.networkGen.contains("GSM", ignoreCase = true)
+        val is3gOv = sim.networkGen.contains("3G", ignoreCase = true) || sim.networkGen.contains("UMTS", ignoreCase = true)
+        val ovSigValue = when {
+            is2gOv -> sim.rssi ?: sim.rsrp
+            is3gOv -> sim.rscp ?: sim.rsrp
+            else -> sim.rsrp
+        }
+        val ovSigLabel = when {
+            is2gOv -> "RSSI"
+            is3gOv -> "RSCP"
+            else -> "RSRP"
+        }
+        val sigDbm = ovSigValue ?: -120
+        val normSignal = ((sigDbm - (-125f)) / ((-65f) - (-125f))).coerceIn(0f, 1f)
         val barColor = when {
-            sim.rsrp == null -> TextSecondaryDark
-            rsrp >= -85 -> EmeraldSignal
-            rsrp >= -100 -> AmberWarning
+            ovSigValue == null -> TextSecondaryDark
+            sigDbm >= -85 -> EmeraldSignal
+            sigDbm >= -100 -> AmberWarning
             else -> RoseCritical
         }
 
@@ -978,7 +990,7 @@ private fun SimCardRow(sim: SimCellInfo, lang: String = "CS", onOpenBtsDatabase:
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = "${sim.rsrp ?: "N/A"} dBm",
+                text = ovSigValue?.let { "$ovSigLabel $it dBm" } ?: "$ovSigLabel —",
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
@@ -989,7 +1001,7 @@ private fun SimCardRow(sim: SimCellInfo, lang: String = "CS", onOpenBtsDatabase:
         Spacer(modifier = Modifier.height(4.dp))
 
         LinearProgressIndicator(
-            progress = { if (sim.rsrp != null) normSignal else 0f },
+            progress = { if (ovSigValue != null) normSignal else 0f },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(6.dp),
@@ -1128,15 +1140,27 @@ private fun DrivingModeHud(
     val sim2 = cellular.sim2
     val primarySim = if (sim2.isDataActive && sim2.isServing) sim2 else sim1
 
-    fun rsrpColorAndLabel(rsrp: Int?): Pair<Color, String> = when {
-        rsrp == null -> TextSecondaryDark to (if (isCs) "Bez signálu" else "No Signal")
-        rsrp >= -85 -> EmeraldSignal to (if (isCs) "Silný signál" else "Strong")
-        rsrp >= -100 -> AmberWarning to (if (isCs) "Střední" else "Fair")
+    val s1Is2g = sim1.networkGen.contains("2G", ignoreCase = true) || sim1.networkGen.contains("GSM", ignoreCase = true)
+    val s1Is3g = sim1.networkGen.contains("3G", ignoreCase = true) || sim1.networkGen.contains("UMTS", ignoreCase = true)
+    val s1Val = when { s1Is2g -> sim1.rssi ?: sim1.rsrp; s1Is3g -> sim1.rscp ?: sim1.rsrp; else -> sim1.rsrp }
+    val s1Lbl = when { s1Is2g -> "SIM 1 RSSI"; s1Is3g -> "SIM 1 RSCP"; else -> "SIM 1 RSRP" }
+    val s2Is2g = sim2.networkGen.contains("2G", ignoreCase = true) || sim2.networkGen.contains("GSM", ignoreCase = true)
+    val s2Is3g = sim2.networkGen.contains("3G", ignoreCase = true) || sim2.networkGen.contains("UMTS", ignoreCase = true)
+    val s2Val = when { s2Is2g -> sim2.rssi ?: sim2.rsrp; s2Is3g -> sim2.rscp ?: sim2.rsrp; else -> sim2.rsrp }
+    val s2Lbl = when { s2Is2g -> "SIM 2 RSSI"; s2Is3g -> "SIM 2 RSCP"; else -> "SIM 2 RSRP" }
+
+    fun rsrpColorAndLabel(valDbm: Int?, is2g: Boolean = false): Pair<Color, String> = when {
+        valDbm == null -> TextSecondaryDark to (if (isCs) "Bez signálu" else "No Signal")
+        is2g && valDbm >= -70 -> EmeraldSignal to (if (isCs) "Silný signál" else "Strong")
+        is2g && valDbm >= -85 -> AmberWarning to (if (isCs) "Střední" else "Fair")
+        is2g -> RoseCritical to (if (isCs) "Slabý" else "Weak")
+        valDbm >= -85 -> EmeraldSignal to (if (isCs) "Silný signál" else "Strong")
+        valDbm >= -100 -> AmberWarning to (if (isCs) "Střední" else "Fair")
         else -> RoseCritical to (if (isCs) "Slabý" else "Weak")
     }
 
-    val (s1Color, s1Status) = rsrpColorAndLabel(sim1.rsrp)
-    val (s2Color, s2Status) = rsrpColorAndLabel(sim2.rsrp)
+    val (s1Color, s1Status) = rsrpColorAndLabel(s1Val, s1Is2g)
+    val (s2Color, s2Status) = rsrpColorAndLabel(s2Val, s2Is2g)
 
     val techColor = when {
         primarySim.networkGen.contains("5G") -> Purple5G
@@ -1204,15 +1228,15 @@ private fun DrivingModeHud(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             DrivingTile(
-                title = "SIM 1 RSRP",
-                value = sim1.rsrp?.let { "$it dBm" } ?: "—",
+                title = s1Lbl,
+                value = s1Val?.let { "$it dBm" } ?: "—",
                 status = s1Status,
                 accent = s1Color,
                 modifier = Modifier.weight(1f)
             )
             DrivingTile(
-                title = "SIM 2 RSRP",
-                value = sim2.rsrp?.let { "$it dBm" } ?: "—",
+                title = s2Lbl,
+                value = s2Val?.let { "$it dBm" } ?: "—",
                 status = s2Status,
                 accent = s2Color,
                 modifier = Modifier.weight(1f)
@@ -1255,6 +1279,133 @@ private fun DrivingModeHud(
                 accent = riskColor,
                 modifier = Modifier.weight(1f)
             )
+        }
+
+        // V1: Quick cellular throughput chip on Driving HUD
+        val appCtx = LocalContext.current.applicationContext as? com.example.SignalLoggerApp
+        val tputState = appCtx?.throughputEngine?.state?.collectAsState()?.value
+        val curSettings = appCtx?.settings?.collectAsState()?.value
+        var showTputConfirm by remember { mutableStateOf(false) }
+        var pendingMaxTest by remember { mutableStateOf(false) }
+
+        if (appCtx != null && tputState != null && curSettings != null) {
+            val tgtMbps = curSettings.throughputTargetKbps / 1000.0
+            val mbPerHr = com.example.telemetry.ThroughputEngine.estimateMbPerHour(curSettings.throughputTargetKbps)
+            val liveMbps = (tputState.dlKbps ?: tputState.ulKbps)?.let { String.format(Locale.US, "%.2f", it / 1000f) } ?: "—"
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = {
+                        if (tputState.isRunning) {
+                            appCtx.throughputEngine.stop("user")
+                        } else {
+                            pendingMaxTest = false
+                            showTputConfirm = true
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("throughput_quick_chip"),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (tputState.isRunning) RoseCritical else EmeraldSignal
+                    ),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    val label = if (tputState.isRunning) {
+                        "DL $liveMbps Mb/s ■"
+                    } else {
+                        String.format(Locale.US, "DL %.1f Mb/s ▶", tgtMbps)
+                    }
+                    Text(label, fontWeight = FontWeight.Bold, color = DarkSlate900, maxLines = 1)
+                }
+                OutlinedButton(
+                    onClick = {
+                        if (tputState.isRunning) {
+                            appCtx.throughputEngine.stop("user")
+                        } else {
+                            pendingMaxTest = true
+                            showTputConfirm = true
+                        }
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("throughput_max_test_button"),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(if (isCs) "MAX test" else "MAX test", fontWeight = FontWeight.Bold, maxLines = 1)
+                }
+            }
+
+            if (tputState.stoppedReason != null && !tputState.isRunning) {
+                Text(
+                    text = if (isCs) "Datový test: ${tputState.stoppedReason} • ${tputState.iperfSummary ?: ""}".trim()
+                    else "Data test: ${tputState.stoppedReason} • ${tputState.iperfSummary ?: ""}".trim(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondaryDark
+                )
+            }
+
+            if (showTputConfirm) {
+                val roamingWarn = tputState.isRoaming && curSettings.throughputConfirmRoaming
+                AlertDialog(
+                    onDismissRequest = { showTputConfirm = false },
+                    title = { Text(if (isCs) "Spustit datový test přes mobilní síť?" else "Start cellular data test?") },
+                    text = {
+                        Text(
+                            if (pendingMaxTest) {
+                                if (isCs) {
+                                    "Rychlý MAX test změří 10× RTT a 4 paralelní streamy (cca 20–100 MB).${if (roamingWarn) "\n\nPOZOR: Telefon je v ROAMINGU!" else ""}"
+                                } else {
+                                    "Fast MAX test runs 10× RTT and 4 parallel streams (~20–100 MB).${if (roamingWarn) "\n\nWARNING: Device is ROAMING!" else ""}"
+                                }
+                            } else {
+                                if (isCs) {
+                                    String.format(
+                                        Locale.US,
+                                        "Cíl: %.1f Mbit/s → odhad spotřeby ≈ %.0f MB/h (1 Mbit/s ≈ 450 MB/h). Limit: %d MB.\n\nTest běží výhradně přes mobilní data (bez Wi-Fi).%s",
+                                        tgtMbps, mbPerHr, curSettings.throughputDataLimitMb,
+                                        if (roamingWarn) "\n\nPOZOR: Telefon je v ROAMINGU!" else ""
+                                    )
+                                } else {
+                                    String.format(
+                                        Locale.US,
+                                        "Target: %.1f Mbit/s → est. ≈ %.0f MB/h (1 Mbit/s ≈ 450 MB/h). Cap: %d MB.\n\nStrictly cellular-bound (no Wi-Fi fallback).%s",
+                                        tgtMbps, mbPerHr, curSettings.throughputDataLimitMb,
+                                        if (roamingWarn) "\n\nWARNING: Device is ROAMING!" else ""
+                                    )
+                                }
+                            }
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            showTputConfirm = false
+                            if (pendingMaxTest) {
+                                appCtx.throughputEngine.runMaxSpeedtest(
+                                    primaryUrl = curSettings.throughputServerUrl,
+                                    backupUrl = curSettings.throughputBackupUrl,
+                                    dataLimitMb = curSettings.throughputDataLimitMb
+                                )
+                            } else {
+                                appCtx.throughputEngine.startCbr(
+                                    mode = "CBR_DL",
+                                    targetKbps = curSettings.throughputTargetKbps,
+                                    primaryUrl = curSettings.throughputServerUrl,
+                                    backupUrl = curSettings.throughputBackupUrl,
+                                    dataLimitMb = curSettings.throughputDataLimitMb
+                                )
+                            }
+                        }) { Text(if (isCs) "Spustit" else "Start") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showTputConfirm = false }) { Text(if (isCs) "Zrušit" else "Cancel") }
+                    }
+                )
+            }
         }
 
         if (isLogging) {

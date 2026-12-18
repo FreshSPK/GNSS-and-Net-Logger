@@ -17,9 +17,10 @@ import java.io.RandomAccessFile
         BtsTowerEntity::class,
         CellObservationEntity::class,
         SecurityIncidentEntity::class,
-        CoverageGridEntity::class
+        CoverageGridEntity::class,
+        LearnedBtsPositionEntity::class
     ],
-    version = 10,
+    version = 11,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -28,6 +29,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun cellObservationDao(): CellObservationDao
     abstract fun securityIncidentDao(): SecurityIncidentDao
     abstract fun coverageGridDao(): CoverageGridDao
+    abstract fun learnedBtsPositionDao(): LearnedBtsPositionDao
 
     fun checkpointWal() {
         try {
@@ -237,7 +239,41 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        const val CURRENT_DB_VERSION = 10
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN tputDlKbps REAL")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN tputUlKbps REAL")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN tputTargetKbps REAL")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN tputRttLoadedMs INTEGER")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN tputStallMs INTEGER")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN mobileRxKbps REAL")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN mobileTxKbps REAL")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN linkDlEstKbps REAL")
+                db.execSQL("ALTER TABLE telemetry_records ADD COLUMN tputMode TEXT")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `learned_bts_positions` (
+                        `plmn` TEXT NOT NULL,
+                        `rat` TEXT NOT NULL,
+                        `ci` INTEGER NOT NULL,
+                        `latitude` REAL NOT NULL,
+                        `longitude` REAL NOT NULL,
+                        `rmsErrorM` REAL NOT NULL,
+                        `sampleCount` INTEGER NOT NULL,
+                        `distinctSiteCount` INTEGER NOT NULL,
+                        `angularSpreadDeg` REAL NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`plmn`, `rat`, `ci`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_learned_bts_positions_plmn_ci` ON `learned_bts_positions` (`plmn`, `ci`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_learned_bts_positions_latitude_longitude` ON `learned_bts_positions` (`latitude`, `longitude`)")
+            }
+        }
+
+        const val CURRENT_DB_VERSION = 11
         const val DB_NAME = "signal_gnss_logger.db"
 
         private fun readSqliteUserVersion(dbFile: File): Int? {
@@ -573,7 +609,8 @@ abstract class AppDatabase : RoomDatabase() {
                             MIGRATION_6_7,
                             MIGRATION_7_8,
                             MIGRATION_8_9,
-                            MIGRATION_9_10
+                            MIGRATION_9_10,
+                            MIGRATION_10_11
                         )
                         .fallbackToDestructiveMigrationFrom(1)
                     if (attempt.factory != null) {

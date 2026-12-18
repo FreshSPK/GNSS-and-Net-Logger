@@ -7,6 +7,7 @@ import com.example.data.db.AppDatabase
 import com.example.data.db.BtsDao
 import com.example.data.db.BtsTowerEntity
 import com.example.data.db.OperatorBtsStats
+import com.example.model.BtsCoverage
 import com.example.model.BtsMatchInfo
 import com.example.model.SimCellInfo
 import com.example.security.BtsDensityResult
@@ -62,6 +63,8 @@ class BtsRepository(
 
     private val attemptedGeocodeMs = ConcurrentHashMap<String, Long>()
     private val geocodeRetryCooldownMs = 10 * 60 * 1000L
+    private data class CoverageCacheEntry(val lat: Double, val lon: Double, val atMs: Long, val coverage: BtsCoverage)
+    private val coverageCache = ConcurrentHashMap<String, CoverageCacheEntry>()
 
     suspend fun seedBundledSampleIfNeeded() = withContext(Dispatchers.IO) {
         val alreadySeeded = prefs.getBoolean("bts_samples_seeded_v15", false)
@@ -231,6 +234,52 @@ class BtsRepository(
         )
     }
 
+    /**
+     * N1: Checks BTS database coverage within 5 km of (lat, lon) for the given PLMN.
+     * Cached for 30 s / 1 km to keep live evaluation cheap.
+     * - NONE: 0 cells within 5 km
+     * - SPARSE: 1..2 cells within 5 km
+     * - OK: >= 3 cells within 5 km
+     */
+    suspend fun coverageAt(plmnRaw: String, lat: Double, lon: Double): BtsCoverage = withContext(Dispatchers.IO) {
+        if (lat == 0.0 && lon == 0.0) return@withContext BtsCoverage.OK
+        val plmn = BtsGeoUtils.normalizeCzechOperatorPlmn(plmnRaw)
+            ?: plmnRaw.filter { it.isDigit() }.takeIf { it.length >= 5 }
+            ?: return@withContext BtsCoverage.NONE
+        val now = System.currentTimeMillis()
+        val cached = coverageCache[plmn]
+        if (cached != null && now - cached.atMs < 30_000L &&
+            BtsGeoUtils.haversineDistanceMeters(cached.lat, cached.lon, lat, lon) < 1000.0
+        ) {
+            return@withContext cached.coverage
+        }
+        val radiusKm = 5.0
+        val latDelta = radiusKm / 111.32
+        val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.2)
+        val lonDelta = radiusKm / (111.32 * cosLat)
+        val partner = BtsGeoUtils.mocnPartnerPlmn(plmn)
+        val rows = btsDao.findNearbyWithCoords(
+            centerLat = lat,
+            centerLon = lon,
+            minLat = lat - latDelta,
+            maxLat = lat + latDelta,
+            minLon = lon - lonDelta,
+            maxLon = lon + lonDelta,
+            limit = 40
+        ).count { it.operatorPlmn == plmn || (partner != null && it.operatorPlmn == partner) }
+        val cov = when {
+            rows <= 0 -> BtsCoverage.NONE
+            rows < 3 -> BtsCoverage.SPARSE
+            else -> BtsCoverage.OK
+        }
+        coverageCache[plmn] = CoverageCacheEntry(lat, lon, now, cov)
+        cov
+    }
+
+    fun invalidateCoverageCache() {
+        coverageCache.clear()
+    }
+
     suspend fun matchSimCell(
         sim: SimCellInfo,
         ueLat: Double,
@@ -295,7 +344,45 @@ class BtsRepository(
             }
         }
 
-        val tower = matched ?: return@withContext null
+        val tower = matched ?: run {
+            // N4: fallback to TA-multilaterated learned site position if available
+            val learnedDao = db?.learnedBtsPositionDao()
+            if (learnedDao != null && ciLong != null) {
+                val learned = learnedDao.getPositionAnyRat(plmn, ciLong)
+                if (learned != null) {
+                    val hasValidUe = hasGnssFix && (ueLat != 0.0 || ueLon != 0.0)
+                    val distM = if (hasValidUe) {
+                        BtsGeoUtils.haversineDistanceMeters(ueLat, ueLon, learned.latitude, learned.longitude)
+                    } else null
+                    val azDeg = if (hasValidUe) {
+                        BtsGeoUtils.bearingDegrees(ueLat, ueLon, learned.latitude, learned.longitude)
+                    } else null
+                    val taDeltaM = if (distM != null && sim.estimatedDistanceM != null) sim.estimatedDistanceM - distM else null
+                    val freq = sim.dlFreqMhz?.takeIf { it > 0.0 } ?: BtsGeoUtils.bandToApproxFreqMhz(sim.band)
+                    val fspl = BtsGeoUtils.calculateFsplDb(freq, distM)
+                    return@withContext BtsMatchInfo(
+                        operatorPlmn = plmn,
+                        operatorName = BtsGeoUtils.operatorDisplayName(plmn),
+                        cellId = ciLong,
+                        enodebId = if (isLte && ciLong > 256L) ciLong ushr 8 else 0L,
+                        sectorId = if (isLte && ciLong > 256L) (ciLong and 0xFF).toInt() else 0,
+                        dbPci = sim.pci,
+                        dbTac = sim.tac.toIntOrNull() ?: 0,
+                        dbBand = sim.band,
+                        locationName = "TA_LEARNED (RMS ${learned.rmsErrorM.toInt()} m)",
+                        latitude = learned.latitude,
+                        longitude = learned.longitude,
+                        coordSource = "TA_LEARNED",
+                        distanceMeters = distM,
+                        azimuthDeg = azDeg,
+                        taDeltaMeters = taDeltaM,
+                        fsplDb = fspl,
+                        matchType = "TA_LEARNED"
+                    )
+                }
+            }
+            return@withContext null
+        }
 
         val siteTowers = when {
             tower.enodebId > 0L -> btsDao.findCoLocatedByEnodeb(tower.operatorPlmn, tower.enodebId)

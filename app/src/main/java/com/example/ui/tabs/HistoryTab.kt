@@ -1107,6 +1107,7 @@ fun SessionDetailInspector(
                     WaypointType.AUTO_NO_SERVICE, WaypointType.AUTO_ALARM -> RoseCritical
                     WaypointType.AUTO_2G, WaypointType.AUTO_GNSS_LOSS -> AmberWarning
                     WaypointType.AUTO_TAC -> Purple5G
+                    WaypointType.SPEEDTEST -> EmeraldSignal
                     WaypointType.MANUAL, null -> CyanTertiary
                 }
                 Card(

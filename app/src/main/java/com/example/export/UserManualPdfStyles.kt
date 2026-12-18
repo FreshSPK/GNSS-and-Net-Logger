@@ -74,7 +74,7 @@ internal object ManualPdfStyle {
         c.drawRect(0f, 0f, PAGE_WIDTH.toFloat(), 32f, fillPaint(DARK_NAVY))
         c.drawRect(0f, 32f, PAGE_WIDTH.toFloat(), 34.5f, fillPaint(CYAN))
         c.drawText(chapterLabel, MARGIN, 21f, textPaint(8.6f, Color.WHITE, bold = true))
-        c.drawText("v1.11", PAGE_WIDTH - MARGIN - 25f, 21f, textPaint(8.6f, Color.parseColor("#38BDF8"), bold = true))
+        c.drawText("v1.12", PAGE_WIDTH - MARGIN - 25f, 21f, textPaint(8.6f, Color.parseColor("#38BDF8"), bold = true))
     }
 
     fun drawPageFooter(c: Canvas, pageNum: Int, totalPages: Int, isCs: Boolean) {
@@ -82,7 +82,7 @@ internal object ManualPdfStyle {
         c.drawLine(MARGIN, y - 8f, PAGE_WIDTH - MARGIN, y - 8f, strokePaint(CARD_BORDER, 0.8f))
         val dateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         c.drawText(
-            "GNSS & Net Logger v1.11 • Ing. Jan Kufa, Ph.D. (VUT FEKT UREL) • $dateStr",
+            "GNSS & Net Logger v1.12 • Ing. Jan Kufa, Ph.D. (VUT FEKT UREL) • $dateStr",
             MARGIN, y + 4f, textPaint(7.4f, MUTED)
         )
         val pageLabel = if (isCs) "Strana $pageNum / $totalPages" else "Page $pageNum / $totalPages"

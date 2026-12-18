@@ -199,7 +199,10 @@ object SessionAnalytics {
         val worstGnssHAccM: Double?,
         val batteryDrainPctPerHour: Double?,
         val maxRiskScore: Int?,
-        val alertsCount: Int
+        val alertsCount: Int,
+        val tputPctAtTarget90: Float? = null,
+        val tputOutagesGt2s: Int = 0,
+        val tputSamplesCount: Int = 0
     )
 
     private val TECH_ORDER = listOf("5G SA", "5G NSA", "4G", "3G", "2G", "No Service")
@@ -253,6 +256,12 @@ object SessionAnalytics {
 
         var maxRisk: Int? = null
         var alertsCount = 0
+        var tputActiveDurSec = 0.0
+        var tputAtTargetDurSec = 0.0
+        var tputSamples = 0
+        var tputOutagesGt2s = 0
+        var inOutage = false
+        var outageDurSec = 0.0
 
         for (i in records.indices) {
             val r = records[i]
@@ -314,6 +323,30 @@ object SessionAnalytics {
             if (r.securityStatus == "WARNING" || r.securityStatus == "CRITICAL") {
                 alertsCount++
             }
+
+            val tgt = r.tputTargetKbps
+            val rate = r.tputDlKbps ?: r.tputUlKbps
+            if (tgt != null && tgt > 0 && rate != null && rate.isFinite()) {
+                tputSamples++
+                tputActiveDurSec += dtSec
+                if (rate >= tgt * 0.90f) {
+                    tputAtTargetDurSec += dtSec
+                }
+                val isStall = rate < tgt * 0.10f || (r.tputStallMs ?: 0L) >= 2000L
+                if (isStall) {
+                    outageDurSec += dtSec
+                    if (!inOutage && (outageDurSec > 2.0 || (r.tputStallMs ?: 0L) > 2000L)) {
+                        tputOutagesGt2s++
+                        inOutage = true
+                    }
+                } else {
+                    outageDurSec = 0.0
+                    inOutage = false
+                }
+            } else {
+                outageDurSec = 0.0
+                inOutage = false
+            }
         }
 
         val totalDur1 = sim1Durations.values.sum().coerceAtLeast(1.0)
@@ -368,7 +401,10 @@ object SessionAnalytics {
             worstGnssHAccM = hAccs.maxOrNull()?.toDouble(),
             batteryDrainPctPerHour = drainPerHr,
             maxRiskScore = maxRisk,
-            alertsCount = alertsCount
+            alertsCount = alertsCount,
+            tputPctAtTarget90 = if (tputActiveDurSec > 0.0) ((tputAtTargetDurSec / tputActiveDurSec) * 100.0).toFloat() else null,
+            tputOutagesGt2s = tputOutagesGt2s,
+            tputSamplesCount = tputSamples
         )
     }
 

@@ -16,6 +16,12 @@ fun ThreatSeverity.rank(): Int = when (this) {
     ThreatSeverity.NOT_EVALUATED -> -1
 }
 
+enum class BtsCoverage {
+    NONE,
+    SPARSE,
+    OK
+}
+
 enum class ThreatCategory {
     GNSS_SPOOFING,
     GNSS_JAMMING,
@@ -106,7 +112,17 @@ data class GnssSecurityMetrics(
     val stepsLast6s: Int = 0,
     val walkingVsGnssMismatch: Boolean = false,
     // v1.9 rolling 120s jumps
-    val jumpsLast120s: Int = 0
+    val jumpsLast120s: Int = 0,
+    // v1.12 B4/B5/B6: AGC warm-up, L5/E5a baseline, AGC+C/N0 combo, sky geometry
+    val agcWarmedUp: Boolean = false,
+    val agcSamplesCount: Int = 0,
+    val avgAgcL5Db: Double? = null,
+    val agcL5BaselineDb: Double? = null,
+    val agcL5DropDb: Double? = null,
+    val cn0BaselineDbHz: Float? = null,
+    val agcCn0ComboState: String = "",
+    val skyElevMismatchCount: Int = 0,
+    val skyBelowHorizonUsedCount: Int = 0
 )
 
 data class SimRfSecurityMetrics(
@@ -221,6 +237,8 @@ object SecurityCheckCatalog {
     val ALL: List<SecurityCheckDescriptor> = listOf(
         SecurityCheckDescriptor("gnss_mock", "Mock Location / Fake GPS", "Mock Location / Fake GPS"),
         SecurityCheckDescriptor("gnss_agc_jam", "GNSS AGC Zarušení pásma", "GNSS AGC Jamming"),
+        SecurityCheckDescriptor("gnss_agc_cn0_combo", "Kombinace AGC + C/N0 (Spoofer vs. Jammer)", "AGC + C/N0 Combo (Spoofer vs. Jammer)"),
+        SecurityCheckDescriptor("gnss_sky_geometry", "Geometrie oblohy vs. almanach", "Sky Geometry vs. Almanac"),
         SecurityCheckDescriptor("gnss_cn0_profile", "Profil C/N0 & Inverze elevace", "C/N0 Profile & Elevation Inversion"),
         SecurityCheckDescriptor("gnss_doppler", "Orbitální Dopplerův rozptyl", "Orbital Doppler Spread"),
         SecurityCheckDescriptor("gnss_dual_band", "Konzistence L1 vs. L5/E5a", "L1 vs. L5/E5a Consistency"),
@@ -292,5 +310,10 @@ data class SecurityAnalysisState(
     // v1.10 additions
     val configuredProfile: EnvironmentProfile = EnvironmentProfile.AUTO,
     val resolvedProfile: EnvironmentProfile = EnvironmentProfile.CITY,
-    val externalGnss: ExternalGnssState = ExternalGnssState()
+    val externalGnss: ExternalGnssState = ExternalGnssState(),
+    // v1.12 N1/N2 additions
+    val sim1BtsCoverage: BtsCoverage = BtsCoverage.OK,
+    val sim2BtsCoverage: BtsCoverage = BtsCoverage.OK,
+    val evaluatedChecksCount: Int = 0,
+    val totalChecksCount: Int = 0
 )

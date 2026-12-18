@@ -188,7 +188,7 @@ class RawGnssLogger(private val context: Context) {
             return SessionRawGnssFiles(txt, obs)
         }
 
-        private fun appendGnssLoggerHeader(w: BufferedWriter, appVersion: String = "1.11") {
+        private fun appendGnssLoggerHeader(w: BufferedWriter, appVersion: String = "1.12") {
             w.append("# \n")
             w.append("# Header Description:\n")
             w.append("# Version: v$appVersion (GNSS & Net Logger)\n")
@@ -306,7 +306,7 @@ class RawGnssLogger(private val context: Context) {
             approxLon: Double,
             approxAlt: Double,
             firstGpsTimeNs: Double,
-            appVersion: String = "1.11",
+            appVersion: String = "1.12",
             glonassSlotFrq: Map<Int, Int> = emptyMap()
         ): String {
             val utcMs = (firstGpsTimeNs / 1_000_000.0).toLong() + GPS_EPOCH_UNIX_MS

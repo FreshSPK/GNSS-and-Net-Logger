@@ -139,5 +139,16 @@ data class TelemetryRecord(
 
     // v1.10 Forensics & Auto-Waypoints (F2, F12)
     val securityInputsJson: String = "",
-    val waypointType: String = ""
+    val waypointType: String = "",
+
+    // v1.12 Throughput & Passive Traffic (T6)
+    val tputDlKbps: Float? = null,
+    val tputUlKbps: Float? = null,
+    val tputTargetKbps: Float? = null,
+    val tputRttLoadedMs: Long? = null,
+    val tputStallMs: Long? = null,
+    val mobileRxKbps: Float? = null,
+    val mobileTxKbps: Float? = null,
+    val linkDlEstKbps: Float? = null,
+    val tputMode: String? = null
 )

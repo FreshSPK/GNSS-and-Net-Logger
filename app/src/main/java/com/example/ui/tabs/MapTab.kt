@@ -103,6 +103,7 @@ enum class MapVisualizationMode {
     SATELLITES,
     PDOP,
     ACCURACY,
+    THROUGHPUT,
     BTS_ONLY
 }
 
@@ -139,7 +140,10 @@ private fun computeSegmentColor(
     speedKmh: Float,
     satellitesUsed: Int,
     pdop: Float,
-    horizontalAccuracyM: Float = 0f
+    horizontalAccuracyM: Float = 0f,
+    tputDlKbps: Float? = null,
+    tputTargetKbps: Float? = null,
+    tputStallMs: Long? = null
 ): Int {
     return when (mode) {
         MapVisualizationMode.RSRP_SIGNAL -> {
@@ -197,6 +201,17 @@ private fun computeSegmentColor(
                 horizontalAccuracyM <= 12.0f -> AndroidColor.parseColor("#F97316") // Moderate
                 horizontalAccuracyM <= 25.0f -> AndroidColor.parseColor("#8B5CF6") // Degraded
                 else -> AndroidColor.parseColor("#F43F5E") // Poor / Jamming / Indoor
+            }
+        }
+        MapVisualizationMode.THROUGHPUT -> {
+            val rate = tputDlKbps
+            val tgt = tputTargetKbps
+            when {
+                (tputStallMs ?: 0L) >= 2000L -> AndroidColor.parseColor("#F43F5E") // Stall >2s
+                rate == null || tgt == null || tgt <= 0f -> AndroidColor.parseColor("#64748B")
+                rate >= tgt * 0.90f -> AndroidColor.parseColor("#10B981") // >=90% target
+                rate >= tgt * 0.50f -> AndroidColor.parseColor("#F59E0B") // 50–90%
+                else -> AndroidColor.parseColor("#F43F5E") // <50%
             }
         }
         MapVisualizationMode.BTS_ONLY -> AndroidColor.TRANSPARENT
@@ -721,7 +736,10 @@ fun MapTab(
                         speedKmh = r.speedKmh,
                         satellitesUsed = r.satellitesUsedInFix,
                         pdop = r.pdop,
-                        horizontalAccuracyM = r.horizontalAccuracyM
+                        horizontalAccuracyM = r.horizontalAccuracyM,
+                        tputDlKbps = r.tputDlKbps ?: r.tputUlKbps,
+                        tputTargetKbps = r.tputTargetKbps?.toFloat(),
+                        tputStallMs = r.tputStallMs
                     )
 
                     if (curPoints.isEmpty()) {
@@ -780,6 +798,7 @@ fun MapTab(
                                 WaypointType.AUTO_NO_SERVICE, WaypointType.AUTO_ALARM -> RoseCritical.toArgb()
                                 WaypointType.AUTO_2G, WaypointType.AUTO_GNSS_LOSS -> AmberWarning.toArgb()
                                 WaypointType.AUTO_TAC -> Purple5G.toArgb()
+                                WaypointType.SPEEDTEST -> EmeraldSignal.toArgb()
                                 else -> CyanTertiary.toArgb()
                             }
                             val badgeTag = when (wpType) {
@@ -788,6 +807,7 @@ fun MapTab(
                                 WaypointType.AUTO_GNSS_LOSS -> "GN"
                                 WaypointType.AUTO_ALARM -> "AL"
                                 WaypointType.AUTO_TAC -> "HO"
+                                WaypointType.SPEEDTEST -> "ST"
                                 else -> "WP"
                             }
                             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
@@ -852,7 +872,10 @@ fun MapTab(
                         speedKmh = p.speedKmh,
                         satellitesUsed = p.satellitesUsed,
                         pdop = p.pdop,
-                        horizontalAccuracyM = p.horizontalAccuracyM
+                        horizontalAccuracyM = p.horizontalAccuracyM,
+                        tputDlKbps = p.tputDlKbps,
+                        tputTargetKbps = p.tputTargetKbps,
+                        tputStallMs = p.tputStallMs
                     )
 
                     if (curPoints.isEmpty()) {
@@ -1043,6 +1066,36 @@ fun MapTab(
             if (overlapCount == 0) return GeoPoint(rawLat, rawLon)
             val angle = (overlapCount - 1) * (Math.PI / 3.0)
             return GeoPoint(rawLat + 0.00009 * sin(angle), rawLon + 0.00013 * cos(angle))
+        }
+
+        // 0. N4: Learned BTS positions from TA multilateration
+        val learnedApp = context.applicationContext as? com.example.SignalLoggerApp
+        if (learnedApp != null) {
+            val learnedSites = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    learnedApp.database.learnedBtsPositionDao().getAll()
+                }
+            }.getOrDefault(emptyList())
+            learnedSites.forEach { lb ->
+                val lm = Marker(mv).apply {
+                    position = GeoPoint(lb.latitude, lb.longitude)
+                    title = if (isCs) {
+                        "Naučená BTS ${lb.plmn} CI ${lb.ci} (±${lb.rmsErrorM.toInt()} m, n=${lb.sampleCount})"
+                    } else {
+                        "Learned BTS ${lb.plmn} CI ${lb.ci} (±${lb.rmsErrorM.toInt()} m, n=${lb.sampleCount})"
+                    }
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    icon = createBtsMarkerDrawableCached(
+                        context = context,
+                        cache = btsDrawableCache,
+                        fillArgb = AndroidColor.parseColor("#8B5CF6"),
+                        strokeArgb = AndroidColor.parseColor("#E2E8F0"),
+                        label = "TA",
+                        isServing = false
+                    )
+                }
+                btsFolder.add(lm)
+            }
         }
 
         // 1. Serving SIM 1 & SIM 2 BTS markers
@@ -1485,6 +1538,12 @@ fun MapTab(
                         onClick = { activeMode = MapVisualizationMode.ACCURACY }
                     )
                     ModeButton(
+                        label = if (isCs) "Datový tok" else "Throughput",
+                        selected = activeMode == MapVisualizationMode.THROUGHPUT,
+                        modifier = Modifier.testTag("map_mode_throughput_button"),
+                        onClick = { activeMode = MapVisualizationMode.THROUGHPUT }
+                    )
+                    ModeButton(
                         label = if (isCs) "Jen BTS" else "BTS Only",
                         selected = activeMode == MapVisualizationMode.BTS_ONLY,
                         onClick = {
@@ -1705,6 +1764,13 @@ fun MapTab(
                         LegendRow(color = CyanTertiary, text = if (isCs) "10 až 50 km/h (Město)" else "10 to 50 km/h (Urban)")
                         LegendRow(color = EmeraldSignal, text = if (isCs) "50 až 90 km/h (Silnice)" else "50 to 90 km/h (Road)")
                         LegendRow(color = RoseCritical, text = if (isCs) "> 90 km/h (Dálnice)" else "> 90 km/h (Highway)")
+                    }
+                    MapVisualizationMode.THROUGHPUT -> {
+                        Text(text = if (isCs) "LEGENDA DATOVÝ TOK" else "THROUGHPUT LEGEND", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = TextSecondaryDark)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        LegendRow(color = EmeraldSignal, text = if (isCs) "≥ 90 % cíle" else "≥ 90% of target")
+                        LegendRow(color = AmberWarning, text = if (isCs) "50–90 % cíle" else "50–90% of target")
+                        LegendRow(color = RoseCritical, text = if (isCs) "< 50 % nebo výpadek > 2 s" else "< 50% or stall > 2s")
                     }
                     MapVisualizationMode.SATELLITES -> {
                         Text(text = if (isCs) "LEGENDA SATELITY (POUŽITÉ)" else "SATELLITES LEGEND (USED)", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = TextSecondaryDark)

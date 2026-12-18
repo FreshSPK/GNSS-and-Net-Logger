@@ -25,10 +25,10 @@ object UserManualPdfGenerator {
     const val QUICK_GUIDE_PAGES = 2
 
     fun manualFilename(isCs: Boolean): String =
-        if (isCs) "GNSS_Net_Logger_v1.11_Manual_CS.pdf" else "GNSS_Net_Logger_v1.11_Manual_EN.pdf"
+        if (isCs) "GNSS_Net_Logger_v1.12_Manual_CS.pdf" else "GNSS_Net_Logger_v1.12_Manual_EN.pdf"
 
     fun quickGuideFilename(isCs: Boolean): String =
-        if (isCs) "GNSS_Net_Logger_v1.11_QuickGuide_CS.pdf" else "GNSS_Net_Logger_v1.11_QuickGuide_EN.pdf"
+        if (isCs) "GNSS_Net_Logger_v1.12_QuickGuide_CS.pdf" else "GNSS_Net_Logger_v1.12_QuickGuide_EN.pdf"
 
     fun createShareableOrViewableManualFile(context: Context, lang: String): File =
         createPdfCacheFile(context, lang, isQuickGuide = false)

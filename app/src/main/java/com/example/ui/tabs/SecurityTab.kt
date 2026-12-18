@@ -57,7 +57,8 @@ fun SecurityTab(
     onShowIncidentOnMap: (SecurityIncident) -> Unit = {},
     onExportIncidentsCsv: () -> Unit = {},
     onExportIncidentsGeoJson: () -> Unit = {},
-    onSelectProfile: ((EnvironmentProfile) -> Unit)? = null
+    onSelectProfile: ((EnvironmentProfile) -> Unit)? = null,
+    onOpenBtsDatabase: () -> Unit = {}
 ) {
     val isCs = lang != "EN"
     var activeSubTab by remember { mutableStateOf(SecuritySubTab.CHECKS) }
@@ -250,17 +251,60 @@ fun SecurityTab(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             val alertsCount = security.checks.count { it.severity == ThreatSeverity.WARNING || it.severity == ThreatSeverity.CRITICAL }
+                            val evalX = security.evaluatedChecksCount
+                            val totalY = if (security.totalChecksCount > 0) security.totalChecksCount else security.checks.size
+                            val covText = if (isCs) "Vyhodnoceno $evalX/$totalY" else "Evaluated $evalX/$totalY"
                             Text(
                                 text = if (alertsCount == 0) {
-                                    if (isCs) "Všech ${security.checks.size} bezpečnostních kontrol bez nálezu."
-                                    else "All ${security.checks.size} security checks nominal."
+                                    if (isCs) "Bez nálezu • $covText kontrol."
+                                    else "Nominal • $covText checks."
                                 } else {
-                                    if (isCs) "Aktivní varování: $alertsCount z ${security.checks.size} kontrol."
-                                    else "Active alerts: $alertsCount of ${security.checks.size} checks."
+                                    if (isCs) "Varování: $alertsCount • $covText kontrol."
+                                    else "Alerts: $alertsCount • $covText checks."
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                                 color = TextPrimaryDark
                             )
+
+                            if (security.sim1BtsCoverage != com.example.model.BtsCoverage.OK) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                val noDbMsg = if (security.sim1BtsCoverage == com.example.model.BtsCoverage.NONE) {
+                                    if (isCs) "Bez BTS databáze: kontroly polohy BTS nejsou vyhodnoceny."
+                                    else "No BTS DB: BTS position checks are NOT_EVALUATED."
+                                } else {
+                                    if (isCs) "Řídká BTS databáze: částečné vyhodnocení kontrol BTS."
+                                    else "Sparse BTS DB: partial BTS check evaluation."
+                                }
+                                Surface(
+                                    color = AmberWarning.copy(alpha = 0.16f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenBtsDatabase() }
+                                        .testTag("security_no_bts_db_banner")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = noDbMsg,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                            color = AmberWarning,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = if (isCs) "Import DB →" else "Import DB →",
+                                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                                            fontWeight = FontWeight.Bold,
+                                            color = CyanTertiary
+                                        )
+                                    }
+                                }
+                            }
 
                             Spacer(modifier = Modifier.height(10.dp))
 
@@ -827,6 +871,20 @@ private fun SecurityCheckCard(
                     )
                 }
                 Spacer(modifier = Modifier.width(6.dp))
+                val isDbDependent = check.id.endsWith("_ta_vs_bts") ||
+                    check.id.endsWith("_power_vs_ta") ||
+                    check.id.endsWith("_imsi_catcher") ||
+                    check.id.endsWith("_unknown_cell")
+                if (isDbDependent) {
+                    Box(
+                        modifier = Modifier
+                            .background(Purple5G.copy(alpha = 0.22f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        Text(text = "DB", fontSize = 8.5.sp, fontWeight = FontWeight.Bold, color = Purple5G)
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
                 Box(
                     modifier = Modifier
                         .background(color.copy(alpha = 0.22f), RoundedCornerShape(5.dp))

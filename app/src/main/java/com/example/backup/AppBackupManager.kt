@@ -247,7 +247,6 @@ object AppBackupManager {
             candidateDb.copyTo(stagedDestDb, overwrite = true)
             File("${dbFile.absolutePath}-wal").delete()
             File("${dbFile.absolutePath}-shm").delete()
-            dbFile.delete()
             if (!stagedDestDb.renameTo(dbFile)) {
                 stagedDestDb.copyTo(dbFile, overwrite = true)
                 stagedDestDb.delete()

@@ -118,6 +118,20 @@ fun SettingsDialog(
         mutableStateOf(settings.pingHost !in setOf("8.8.8.8", "1.1.1.1"))
     }
     var sntpEnabled by remember { mutableStateOf(settings.sntpEnabled) }
+    var no3gPlmnText by remember { mutableStateOf(settings.no3gPlmnPrefixes.joinToString(", ")) }
+    var gnssFullTrackingMode by remember { mutableStateOf(settings.gnssFullTrackingMode) }
+    var almanacCheckEnabled by remember { mutableStateOf(settings.almanacCheckEnabled) }
+    var btsCoverageMode by remember { mutableStateOf(settings.btsCoverageMode) }
+    var taLearningEnabled by remember { mutableStateOf(settings.taLearningEnabled) }
+    var audioCellChangeBeep by remember { mutableStateOf(settings.audioCellChangeBeep) }
+    var tputServerUrl by remember { mutableStateOf(settings.throughputServerUrl) }
+    var tputBackupUrl by remember { mutableStateOf(settings.throughputBackupUrl) }
+    var tputTargetKbpsText by remember { mutableStateOf(settings.throughputTargetKbps.toString()) }
+    var tputLimitMbText by remember { mutableStateOf(settings.throughputDataLimitMb.toString()) }
+    var tputConfirmRoaming by remember { mutableStateOf(settings.throughputConfirmRoaming) }
+    var iperfHost by remember { mutableStateOf(settings.iperfServerHost) }
+    var iperfPortText by remember { mutableStateOf(settings.iperfServerPort.toString()) }
+    var iperfUseUdp by remember { mutableStateOf(settings.iperfUseUdp) }
 
     var showSecurityChecksList by remember { mutableStateOf(false) }
     var showClearLearnedConfirm by remember { mutableStateOf(false) }
@@ -389,6 +403,31 @@ fun SettingsDialog(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val dbCheckIds = remember {
+                                SecurityCheckCatalog.ALL.map { it.id }.filter {
+                                    it.endsWith("_ta_vs_bts") || it.endsWith("_power_vs_ta") ||
+                                        it.endsWith("_imsi_catcher") || it.endsWith("_unknown_cell")
+                                }.toSet()
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { disabledSecurityChecks = disabledSecurityChecks + dbCheckIds },
+                                    modifier = Modifier.weight(1f).testTag("settings_disable_db_checks_btn"),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(if (effectiveIsCs) "Vypnout DB kontroly" else "Disable DB checks", fontSize = 10.sp)
+                                }
+                                OutlinedButton(
+                                    onClick = { disabledSecurityChecks = disabledSecurityChecks - dbCheckIds },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text(if (effectiveIsCs) "Zapnout DB kontroly" else "Enable DB checks", fontSize = 10.sp)
+                                }
+                            }
                             SecurityCheckCatalog.ALL.forEach { desc ->
                                 val isChecked = desc.id !in disabledSecurityChecks
                                 val st = statById[desc.id]
@@ -422,6 +461,21 @@ fun SettingsDialog(
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = no3gPlmnText,
+                    onValueChange = { no3gPlmnText = it },
+                    label = { Text(if (effectiveIsCs) "PLMN prefixy bez 3G (např. 230)" else "No-3G PLMN prefixes (e.g. 230)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("settings_no3g_plmn_input"),
+                    supportingText = {
+                        Text(
+                            text = if (effectiveIsCs) "3G buňka v těchto sítích přidá +2 b. do IMSI skóre" else "3G serving cell in these networks adds +2 IMSI score pts",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
                 HorizontalDivider(color = DarkSlate700)
@@ -688,7 +742,7 @@ fun SettingsDialog(
                         OutlinedTextField(
                             value = pingHost,
                             onValueChange = { pingHost = it.trim() },
-                            label = { Text(if (effectiveIsCs) "Cílová IPv4/host adresa pingu" else "Custom Ping Host/IP") },
+                            label = { Text(if (effectiveIsCs) "Cíl pingu (host[:port], výchozí :53)" else "Ping target (host[:port], default :53)") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -780,17 +834,21 @@ fun SettingsDialog(
                                 listOf(
                                     "• Mapové dlaždice: tile.openstreetmap.org (vypínatelné přes Pouze offline mapy)",
                                     "• NTP čas (SNTP): tik.cesnet.cz, tak.cesnet.cz, time.cloudflare.com, cz.pool.ntp.org",
-                                    "• Ping odezva (TCP :53): ${pingHost.ifBlank { "8.8.8.8" }} (lze vypnout výše)",
+                                    "• Ping odezva (TCP host[:port], výchozí :53): ${pingHost.ifBlank { "8.8.8.8" }} (lze vypnout výše)",
                                     "• Geokódování BTS (opt-in): nominatim.openstreetmap.org, overpass-api.de, ags.cuzk.cz (ČÚZK RÚIAN)",
-                                    "• BeaconDB BTS lookup (opt-in): api.beacondb.net"
+                                    "• BeaconDB BTS lookup (opt-in): api.beacondb.net",
+                                    "• GNSS almanach (1× denně, opt-in): celestrak.org, navcen.uscg.gov, gsc-europa.eu",
+                                    "• Datový test (pouze mobilní síť, na vyžádání): speed.cloudflare.com, t0–t3.speed.cloudflare.com, volitelný iperf3"
                                 )
                             } else {
                                 listOf(
                                     "• Map tiles: tile.openstreetmap.org (disabled in Offline-Only mode)",
                                     "• NTP time (SNTP): tik.cesnet.cz, tak.cesnet.cz, time.cloudflare.com, cz.pool.ntp.org",
-                                    "• Latency ping (TCP :53): ${pingHost.ifBlank { "8.8.8.8" }} (toggleable above)",
+                                    "• Latency ping (TCP host[:port], default :53): ${pingHost.ifBlank { "8.8.8.8" }} (toggleable above)",
                                     "• BTS geocoding (opt-in): nominatim.openstreetmap.org, overpass-api.de, ags.cuzk.cz (ČÚZK RÚIAN)",
-                                    "• BeaconDB cell lookup (opt-in): api.beacondb.net"
+                                    "• BeaconDB cell lookup (opt-in): api.beacondb.net",
+                                    "• GNSS almanac (daily, opt-in): celestrak.org, navcen.uscg.gov, gsc-europa.eu",
+                                    "• Throughput test (cellular-only, on demand): speed.cloudflare.com, t0–t3.speed.cloudflare.com, optional iperf3"
                                 )
                             }
                             items.forEach { line ->
@@ -798,6 +856,120 @@ fun SettingsDialog(
                             }
                         }
                     }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = DarkSlate700)
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Text(
+                    text = if (effectiveIsCs) "Pokročilé v1.12 (GNSS, BTS režim, Datový test)" else "Advanced v1.12 (GNSS, BTS mode, Data test)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = CyanTertiary,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Text(
+                    text = if (effectiveIsCs) "Plné sledování GNSS (Full Tracking, vyšší spotřeba)" else "GNSS Full Tracking (higher battery use)",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("ON_LOGGING" to (if (effectiveIsCs) "Při záznamu" else "On log"), "ALWAYS" to (if (effectiveIsCs) "Vždy" else "Always"), "OFF" to (if (effectiveIsCs) "Vypnuto" else "Off")).forEach { (code, lbl) ->
+                        FilterChip(
+                            selected = gnssFullTrackingMode == code,
+                            onClick = { gnssFullTrackingMode = code },
+                            label = { Text(lbl, fontSize = 10.sp) }
+                        )
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (effectiveIsCs) "Kontrola geometrie oblohy (almanach)" else "Sky geometry check (almanac)", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Switch(checked = almanacCheckEnabled, onCheckedChange = { almanacCheckEnabled = it })
+                }
+
+                Text(
+                    text = if (effectiveIsCs) "Režim databáze BTS" else "BTS database mode",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("AUTO" to "Auto", "ALWAYS_NO_DB" to (if (effectiveIsCs) "Bez DB" else "No DB"), "ALWAYS_WITH_DB" to (if (effectiveIsCs) "S DB" else "With DB")).forEach { (code, lbl) ->
+                        FilterChip(
+                            selected = btsCoverageMode == code,
+                            onClick = { btsCoverageMode = code },
+                            label = { Text(lbl, fontSize = 10.sp) }
+                        )
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (effectiveIsCs) "Učení poloh BTS z Timing Advance" else "Learn BTS positions from TA", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Switch(checked = taLearningEnabled, onCheckedChange = { taLearningEnabled = it })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (effectiveIsCs) "Krátké pípnutí při změně pásma / 4G→2G" else "Short beep on band change / 4G→2G", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Switch(checked = audioCellChangeBeep, onCheckedChange = { audioCellChangeBeep = it })
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = tputServerUrl,
+                    onValueChange = { tputServerUrl = it.trim() },
+                    label = { Text(if (effectiveIsCs) "Datový test URL (Cloudflare default)" else "Throughput server URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = tputBackupUrl,
+                    onValueChange = { tputBackupUrl = it.trim() },
+                    label = { Text(if (effectiveIsCs) "Záložní URL (volitelné)" else "Backup server URL (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = tputTargetKbpsText,
+                        onValueChange = { tputTargetKbpsText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text(if (effectiveIsCs) "Cíl (kb/s)" else "Target (kbps)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedTextField(
+                        value = tputLimitMbText,
+                        onValueChange = { tputLimitMbText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text(if (effectiveIsCs) "Limit (MB)" else "Cap (MB)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (effectiveIsCs) "Potvrzovat datový test v roamingu" else "Confirm data test while roaming", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Switch(checked = tputConfirmRoaming, onCheckedChange = { tputConfirmRoaming = it })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = iperfHost,
+                        onValueChange = { iperfHost = it.trim() },
+                        label = { Text("iperf3 host") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.4f)
+                    )
+                    OutlinedTextField(
+                        value = iperfPortText,
+                        onValueChange = { iperfPortText = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Port") },
+                        singleLine = true,
+                        modifier = Modifier.weight(0.7f)
+                    )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (effectiveIsCs) "iperf3 režim UDP (jinak TCP)" else "iperf3 UDP mode (else TCP)", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Switch(checked = iperfUseUdp, onCheckedChange = { iperfUseUdp = it })
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -1642,7 +1814,24 @@ fun SettingsDialog(
                             hideInRecents = hideInRecents,
                             pingEnabled = pingEnabled,
                             pingHost = pingHost.ifBlank { "8.8.8.8" },
-                            sntpEnabled = sntpEnabled
+                            sntpEnabled = sntpEnabled,
+                            no3gPlmnPrefixes = no3gPlmnText.split(",")
+                                .map { it.filter { ch -> ch.isDigit() } }
+                                .filter { it.isNotEmpty() }
+                                .toSet(),
+                            gnssFullTrackingMode = gnssFullTrackingMode,
+                            almanacCheckEnabled = almanacCheckEnabled,
+                            btsCoverageMode = btsCoverageMode,
+                            taLearningEnabled = taLearningEnabled,
+                            audioCellChangeBeep = audioCellChangeBeep,
+                            throughputServerUrl = tputServerUrl.ifBlank { com.example.telemetry.ThroughputEngine.DEFAULT_SERVER },
+                            throughputBackupUrl = tputBackupUrl,
+                            throughputTargetKbps = tputTargetKbpsText.toIntOrNull()?.coerceIn(64, 50_000) ?: 1000,
+                            throughputDataLimitMb = tputLimitMbText.toIntOrNull()?.coerceIn(10, 10_000) ?: 500,
+                            throughputConfirmRoaming = tputConfirmRoaming,
+                            iperfServerHost = iperfHost,
+                            iperfServerPort = iperfPortText.toIntOrNull()?.coerceIn(1, 65535) ?: 5201,
+                            iperfUseUdp = iperfUseUdp
                         )
                     )
                     onDismiss()

@@ -79,7 +79,7 @@ object Exporter {
     }
 
     private fun writeCsvHeader(writer: BufferedWriter, session: LogSession, isoFormat: SimpleDateFormat) {
-        writer.append("# Signal & GNSS Field Logger - Session Export (v1.11)\n")
+        writer.append("# Signal & GNSS Field Logger - Session Export (v1.12)\n")
         writer.append("# Author: Ing. Jan Kufa, Ph.D. (VUT FEKT UREL)\n")
         writer.append("# Session: ${cleanHeaderTitle(session.title)} (ID: ${session.id})\n")
         writer.append("# Start: ${isoFormat.format(Date(session.startTimeMs))}\n")
@@ -98,6 +98,7 @@ object Exporter {
         for (chk in SecurityCheckCatalog.ALL) {
             writer.append(",sec_${chk.id}")
         }
+        writer.append(",tput_dl_kbps,tput_ul_kbps,tput_target_kbps,tput_rtt_loaded_ms,tput_stall_ms,mobile_rx_kbps,mobile_tx_kbps,link_dl_est_kbps,tput_mode")
         writer.append("\n")
     }
 
@@ -202,6 +203,15 @@ object Exporter {
             val sevStr = effectiveMap[chk.id]?.name ?: ""
             writer.append(",$sevStr")
         }
+        writer.append(",${safeNum(r.tputDlKbps) ?: ""}")
+        writer.append(",${safeNum(r.tputUlKbps) ?: ""}")
+        writer.append(",${r.tputTargetKbps ?: ""}")
+        writer.append(",${r.tputRttLoadedMs ?: ""}")
+        writer.append(",${r.tputStallMs ?: ""}")
+        writer.append(",${safeNum(r.mobileRxKbps) ?: ""}")
+        writer.append(",${safeNum(r.mobileTxKbps) ?: ""}")
+        writer.append(",${r.linkDlEstKbps ?: ""}")
+        writer.append(",\"${escapeCsv(r.tputMode.orEmpty())}\"")
         writer.append("\n")
     }
 
@@ -366,7 +376,7 @@ object Exporter {
 <kml xmlns="http://www.opengis.net/kml/2.2">
   <Document>
     <name>${escapeXml(session.title)}</name>
-    <description>Recorded by GNSS &amp; Net Logger v1.11 (Ing. Jan Kufa, Ph.D. - VUT Brno FEKT UREL)</description>
+    <description>Recorded by GNSS &amp; Net Logger v1.12 (Ing. Jan Kufa, Ph.D. - VUT Brno FEKT UREL)</description>
     <Style id="rsrpStrong"><LineStyle><color>ff81b910</color><width>5</width></LineStyle></Style>
     <Style id="rsrpGood"><LineStyle><color>ff16cc84</color><width>5</width></LineStyle></Style>
     <Style id="rsrpFair"><LineStyle><color>ff0b9ef5</color><width>5</width></LineStyle></Style>
@@ -426,7 +436,7 @@ object Exporter {
     private fun writeGpxHeader(writer: BufferedWriter, session: LogSession, isoFormat: SimpleDateFormat) {
         writer.append(
             """<?xml version="1.0" encoding="UTF-8"?>
-<gpx version="1.1" creator="GNSS &amp; Net Logger v1.11 - VUT FEKT UREL" xmlns="http://www.topografix.com/GPX/1/1">
+<gpx version="1.1" creator="GNSS &amp; Net Logger v1.12 - VUT FEKT UREL" xmlns="http://www.topografix.com/GPX/1/1">
   <metadata>
     <name>${escapeXml(session.title)}</name>
     <time>${isoFormat.format(Date(session.startTimeMs))}</time>
@@ -479,6 +489,15 @@ object Exporter {
         safeNum(r.sim1TaVsBtsDeltaM)?.let { writer.append("          <sim1_ta_vs_bts_delta_m>$it</sim1_ta_vs_bts_delta_m>\n") }
         r.sim1RsrpResidualDb?.let { writer.append("          <sim1_rsrp_residual_db>$it</sim1_rsrp_residual_db>\n") }
         if (r.securityAlertsSummary.isNotBlank()) writer.append("          <security_alerts_summary>${escapeXml(r.securityAlertsSummary)}</security_alerts_summary>\n")
+        safeNum(r.tputDlKbps)?.let { writer.append("          <tput_dl_kbps>$it</tput_dl_kbps>\n") }
+        safeNum(r.tputUlKbps)?.let { writer.append("          <tput_ul_kbps>$it</tput_ul_kbps>\n") }
+        r.tputTargetKbps?.let { writer.append("          <tput_target_kbps>$it</tput_target_kbps>\n") }
+        r.tputRttLoadedMs?.let { writer.append("          <tput_rtt_loaded_ms>$it</tput_rtt_loaded_ms>\n") }
+        r.tputStallMs?.let { writer.append("          <tput_stall_ms>$it</tput_stall_ms>\n") }
+        safeNum(r.mobileRxKbps)?.let { writer.append("          <mobile_rx_kbps>$it</mobile_rx_kbps>\n") }
+        safeNum(r.mobileTxKbps)?.let { writer.append("          <mobile_tx_kbps>$it</mobile_tx_kbps>\n") }
+        r.linkDlEstKbps?.let { writer.append("          <link_dl_est_kbps>$it</link_dl_est_kbps>\n") }
+        if (!r.tputMode.isNullOrBlank()) writer.append("          <tput_mode>${escapeXml(r.tputMode)}</tput_mode>\n")
         writer.append("        </extensions>\n")
         writer.append("      </trkpt>\n")
     }
@@ -589,7 +608,16 @@ object Exporter {
         writer.append("        \"sim1TaVsBtsDeltaM\": ${safeNum(r.sim1TaVsBtsDeltaM) ?: "null"},\n")
         writer.append("        \"sim1RsrpResidualDb\": ${r.sim1RsrpResidualDb ?: "null"},\n")
         writer.append("        \"sim1RssiRsrpGapDb\": ${r.sim1RssiRsrpGapDb ?: "null"},\n")
-        writer.append("        \"securityAlertsSummary\": \"${escapeJson(r.securityAlertsSummary)}\"\n")
+        writer.append("        \"securityAlertsSummary\": \"${escapeJson(r.securityAlertsSummary)}\",\n")
+        writer.append("        \"tputDlKbps\": ${safeNum(r.tputDlKbps) ?: "null"},\n")
+        writer.append("        \"tputUlKbps\": ${safeNum(r.tputUlKbps) ?: "null"},\n")
+        writer.append("        \"tputTargetKbps\": ${r.tputTargetKbps ?: "null"},\n")
+        writer.append("        \"tputRttLoadedMs\": ${r.tputRttLoadedMs ?: "null"},\n")
+        writer.append("        \"tputStallMs\": ${r.tputStallMs ?: "null"},\n")
+        writer.append("        \"mobileRxKbps\": ${safeNum(r.mobileRxKbps) ?: "null"},\n")
+        writer.append("        \"mobileTxKbps\": ${safeNum(r.mobileTxKbps) ?: "null"},\n")
+        writer.append("        \"linkDlEstKbps\": ${r.linkDlEstKbps ?: "null"},\n")
+        writer.append("        \"tputMode\": ${if (!r.tputMode.isNullOrBlank()) "\"${escapeJson(r.tputMode)}\"" else "null"}\n")
         writer.append("      }\n")
         writer.append("    }")
     }
@@ -625,7 +653,7 @@ object Exporter {
         val isoFormat = createIsoFormat()
         val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
         writer.apply {
-            append("# GNSS & Net Logger v1.11 - Security Incidents Export\n")
+            append("# GNSS & Net Logger v1.12 - Security Incidents Export\n")
             append("Id,TimestampMs,TimestampIso,SessionId,CheckId,Category,Severity,TitleCs,TitleEn,DetailCs,Latitude,Longitude,UserVerdict,UserNote\n")
             for (inc in incidents) {
                 append("${inc.id},")
@@ -729,8 +757,8 @@ object Exporter {
         val isoFormat = createIsoFormat()
         val writer = BufferedWriter(OutputStreamWriter(outputStream, StandardCharsets.UTF_8), 32 * 1024)
         writer.apply {
-            append("# GNSS & Net Logger v1.11 - Session Analytics Summary Export\n")
-            append("SessionId,Title,StartIso,StartMs,DurationSec,DistanceKm,PointCount,Sim1_5GSA_pct,Sim1_5GNSA_pct,Sim1_4G_pct,Sim1_3G_pct,Sim1_2G_pct,Sim1_NoService_pct,Sim2_TechShares,Sim1Handovers,Sim2Handovers,LongestNoServiceSim1Sec,LongestNoServiceSim2Sec,AvgGnssHAcc_m,WorstGnssHAcc_m,BatteryDrain_pct_h,MaxRiskScore,AlertsCount\n")
+            append("# GNSS & Net Logger v1.12 - Session Analytics Summary Export\n")
+            append("SessionId,Title,StartIso,StartMs,DurationSec,DistanceKm,PointCount,Sim1_5GSA_pct,Sim1_5GNSA_pct,Sim1_4G_pct,Sim1_3G_pct,Sim1_2G_pct,Sim1_NoService_pct,Sim2_TechShares,Sim1Handovers,Sim2Handovers,LongestNoServiceSim1Sec,LongestNoServiceSim2Sec,AvgGnssHAcc_m,WorstGnssHAcc_m,BatteryDrain_pct_h,MaxRiskScore,AlertsCount,TputPctAtTarget90,TputOutagesGt2s\n")
             for (s in rows) {
                 fun sim1Pct(tech: String): String {
                     val v = s.sim1TechShares.firstOrNull { it.tech == tech }?.sharePct ?: 0f
@@ -761,7 +789,9 @@ object Exporter {
                 append("${safeNum(s.worstGnssHAccM)?.let { String.format(Locale.US, "%.2f", it) } ?: ""},")
                 append("${safeNum(s.batteryDrainPctPerHour)?.let { String.format(Locale.US, "%.2f", it) } ?: ""},")
                 append("${s.maxRiskScore ?: ""},")
-                append("${s.alertsCount}\n")
+                append("${s.alertsCount},")
+                append("${safeNum(s.tputPctAtTarget90)?.let { String.format(Locale.US, "%.1f", it) } ?: ""},")
+                append("${s.tputOutagesGt2s}\n")
             }
             flush()
         }

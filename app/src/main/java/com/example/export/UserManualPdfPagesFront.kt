@@ -90,7 +90,7 @@ internal object UserManualPdfPagesFront {
             }
 
             val tx = MARGIN + 80f
-            c.drawText("GNSS & Net Logger v1.11", tx, 41f, textPaint(19f, Color.WHITE, bold = true))
+            c.drawText("GNSS & Net Logger v1.12", tx, 41f, textPaint(19f, Color.WHITE, bold = true))
             c.drawText(
                 if (isCs) "Uživatelský manuál & technický popis výpočetních modelů ($totalPages stran)"
                 else "User Manual & Technical Reference of Measurement Models ($totalPages Pages)",

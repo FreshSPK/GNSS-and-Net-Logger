@@ -1501,6 +1501,10 @@ class MainActivity : FragmentActivity() {
                                     },
                                     onSelectProfile = { profile ->
                                         app.updateSettings(settings.copy(environmentProfile = profile))
+                                    },
+                                    onOpenBtsDatabase = {
+                                        btsDialogInitialQuery = ""
+                                        showBtsDatabaseDialog = true
                                     }
                                 )
                             }

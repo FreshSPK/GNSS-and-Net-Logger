@@ -888,11 +888,11 @@ class ExampleRobolectricTest {
     @Test
     fun testAboutDialogShowsPdfManualButtonsAndLocalizedFilenames() {
         assertEquals(
-            "GNSS_Net_Logger_v1.11_Manual_CS.pdf",
+            "GNSS_Net_Logger_v1.12_Manual_CS.pdf",
             com.example.export.UserManualPdfGenerator.manualFilename(isCs = true)
         )
         assertEquals(
-            "GNSS_Net_Logger_v1.11_Manual_EN.pdf",
+            "GNSS_Net_Logger_v1.12_Manual_EN.pdf",
             com.example.export.UserManualPdfGenerator.manualFilename(isCs = false)
         )
 

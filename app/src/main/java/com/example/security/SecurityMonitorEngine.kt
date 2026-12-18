@@ -59,6 +59,18 @@ class SecurityMonitorEngine(
     private var btsDensityLookup: ((plmn: String, tac: String, ci: String, hasMatch: Boolean, lat: Double, lon: Double) -> BtsDensityResult)? = null
 
     @Volatile
+    private var btsCoverageLookup: ((plmn: String, lat: Double, lon: Double) -> BtsCoverage)? = null
+
+    @Volatile
+    private var btsCoverageMode: String = "AUTO" // AUTO | ALWAYS_NO_DB | ALWAYS_WITH_DB
+
+    @Volatile
+    private var almanacCheckEnabled: Boolean = true
+
+    @Volatile
+    private var throughputTestActive: Boolean = false
+
+    @Volatile
     private var learnedCellLookup: ((sim: SimCellInfo, lat: Double, lon: Double) -> LearnedCellCheckResult)? = null
 
     @Volatile
@@ -119,6 +131,8 @@ class SecurityMonitorEngine(
     @Volatile
     private var sntpEnabled: Boolean = true
     @Volatile
+    private var no3gPlmnPrefixes: Set<String> = setOf("230")
+    @Volatile
     private var ntpSpreadMs: Long? = null
 
     // Monotonic kinematics, GNSS speed, DNS & TAC windows (S2, S6, S17)
@@ -170,6 +184,7 @@ class SecurityMonitorEngine(
     private var sim1RfJamCritSinceMs: Long? = null
     private var sim2RfJamCritSinceMs: Long? = null
     private var dualSimJamSinceMs: Long? = null
+    private var agcCn0SpoofSinceMs: Long? = null
 
     private val sim1TaTracker = TaTrackerState()
     private val sim2TaTracker = TaTrackerState()
@@ -187,6 +202,22 @@ class SecurityMonitorEngine(
         lookup: ((plmn: String, tac: String, ci: String, hasMatch: Boolean, lat: Double, lon: Double) -> BtsDensityResult)?
     ) {
         btsDensityLookup = lookup
+    }
+
+    fun setBtsCoverageLookup(lookup: ((plmn: String, lat: Double, lon: Double) -> BtsCoverage)?) {
+        btsCoverageLookup = lookup
+    }
+
+    fun setBtsCoverageMode(mode: String) {
+        btsCoverageMode = mode
+    }
+
+    fun setAlmanacCheckEnabled(enabled: Boolean) {
+        almanacCheckEnabled = enabled
+    }
+
+    fun setThroughputTestActive(active: Boolean) {
+        throughputTestActive = active
     }
 
     fun setLearnedCellLookup(
@@ -237,6 +268,10 @@ class SecurityMonitorEngine(
                 )
             }
         }
+    }
+
+    fun configureNo3gPlmnPrefixes(prefixes: Set<String>) {
+        no3gPlmnPrefixes = prefixes.map { it.filter { ch -> ch.isDigit() } }.filter { it.isNotEmpty() }.toSet()
     }
 
     fun setExternalGnssState(state: ExternalGnssState) {
@@ -330,6 +365,7 @@ class SecurityMonitorEngine(
             sim1RfJamCritSinceMs = null
             sim2RfJamCritSinceMs = null
             dualSimJamSinceMs = null
+            agcCn0SpoofSinceMs = null
             resetTaTracker(sim1TaTracker)
             resetTaTracker(sim2TaTracker)
             simulatedAttack = SimulatedAttackType.NONE
@@ -887,6 +923,47 @@ class SecurityMonitorEngine(
 
         val sitesWithin2km = maxOf(density1.btsSitesWithin2km, density2.btsSitesWithin2km, density1.denseCellCount2km, density2.denseCellCount2km)
 
+        val cov1 = when (btsCoverageMode) {
+            "ALWAYS_NO_DB" -> BtsCoverage.NONE
+            "ALWAYS_WITH_DB" -> BtsCoverage.OK
+            else -> if (!isDemoMode && gnss.hasFix && cellular.sim1.isServing) {
+                btsCoverageLookup?.invoke(cellular.sim1.plmn, gnss.latitude, gnss.longitude) ?: BtsCoverage.OK
+            } else BtsCoverage.OK
+        }
+        val cov2 = when (btsCoverageMode) {
+            "ALWAYS_NO_DB" -> BtsCoverage.NONE
+            "ALWAYS_WITH_DB" -> BtsCoverage.OK
+            else -> if (!isDemoMode && gnss.hasFix && cellular.sim2.isServing) {
+                btsCoverageLookup?.invoke(cellular.sim2.plmn, gnss.latitude, gnss.longitude) ?: BtsCoverage.OK
+            } else BtsCoverage.OK
+        }
+
+        // B5: AGC + C/N0 spoofing combo sustained >= 5s
+        val l1Drop = if (gnss.avgAgcDb != null && gnss.agcBaselineDb != null) gnss.agcBaselineDb - gnss.avgAgcDb else null
+        val l5Drop = if (gnss.avgAgcL5Db != null && gnss.agcL5BaselineDb != null) gnss.agcL5BaselineDb - gnss.avgAgcL5Db else null
+        val maxAgcDrop = listOfNotNull(l1Drop, l5Drop).maxOrNull()
+        val cn0Base = gnss.cn0BaselineDbHz
+        val cn0Diff = if (liveAvgCn0 != null && cn0Base != null) liveAvgCn0 - cn0Base else null
+        val comboRaw = gnss.agcWarmedUp && maxAgcDrop != null && cn0Diff != null && maxAgcDrop >= 3.0 && cn0Diff >= 3.0f
+        val agcCn0Spoof5s = if (!isDemoMode && comboRaw) {
+            if (agcCn0SpoofSinceMs == null) agcCn0SpoofSinceMs = nowElapsed
+            nowElapsed - agcCn0SpoofSinceMs!! >= 5000L
+        } else {
+            agcCn0SpoofSinceMs = null
+            isDemoMode && comboRaw
+        }
+
+        // B6: Sky geometry vs GPS YUMA / Galileo almanac
+        val skyRes = if (!isDemoMode && almanacCheckEnabled && gnss.hasFix && alignedFixTimeMs != null) {
+            SkyGeometryValidator.evaluate(
+                satellites = gnss.satellites,
+                latDeg = gnss.latitude,
+                lonDeg = gnss.longitude,
+                altM = gnss.altitudeWgs84,
+                utcTimeMs = alignedFixTimeMs
+            )
+        } else null
+
         val ctxSnap = SecurityContextSnapshot(
             imuStationarySeconds = imuStationarySec,
             isImuStationaryNow = isStationaryImu && !isDemoMode,
@@ -944,7 +1021,12 @@ class SecurityMonitorEngine(
             sim2LearnedConflict = learned2.conflict,
             btsSitesWithin2km = sitesWithin2km,
             externalGnssTimeSkewSustained3Epochs = extGnssTimeSkewStreak >= 3,
-            pingEvaluated = isDemoMode || pingEnabled
+            pingEvaluated = isDemoMode || pingEnabled,
+            agcCn0SpoofSustained5s = agcCn0Spoof5s,
+            skyGeometryResult = skyRes,
+            throughputTestActive = throughputTestActive,
+            sim1BtsCoverage = cov1,
+            sim2BtsCoverage = cov2
         )
 
         val evaluated = SecurityAnalyzer.evaluate(
@@ -954,7 +1036,8 @@ class SecurityMonitorEngine(
             ctx = ctxSnap,
             simulatedAttack = if (isDemoMode) simulatedAttack else SimulatedAttackType.NONE,
             environmentProfile = environmentProfile,
-            disabledCheckIds = disabledCheckIds
+            disabledCheckIds = disabledCheckIds,
+            no3gPlmnPrefixes = no3gPlmnPrefixes
         )
 
         lastCtxSnapshot = ctxSnap

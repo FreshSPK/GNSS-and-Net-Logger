@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## Upgrade Notes (`v1.11` → `v1.12`)
+
+* **Automatic Room `v10 → v11` Migration:** On first launch after upgrading from `v1.11`, Room runs `MIGRATION_10_11` to add 9 nullable throughput/traffic columns to `telemetry_records` and create the `learned_bts_positions` table without losing existing data. Migrations `2→10` remain unchanged.
+* **Backup First:** Before upgrading—especially if **SQLCipher** database encryption is enabled—export a full encrypted ZIP v2 backup via **Settings → Full ZIP Backup**.
+* **Note on B12:** Audit confirmed `bts_towers` has a composite primary key `(operatorPlmn, cellId)` and no `id` column; both `BtsDao` propagation queries already scope by `t2.operatorPlmn = t.operatorPlmn`.
+
+---
+
+## [1.12] — Release v1.12 (`versionCode = 19`)
+
+* Full details: [`docs/releases/RELEASE_v1.12.md`](docs/releases/RELEASE_v1.12.md)
+
+### Added
+* **Cellular Throughput & `iperf3` Engine (`T1–T7`):** `ThroughputEngine.kt` bound strictly to cellular (`findCellularNetwork`), CBR DL/UL token-bucket pacing (`speed.cloudflare.com/__down` & `/__up`), fast 4-stream MAX test (`SPEEDTEST` waypoint), safeguards (`1 Mbit/s ≈ 450 MB/h`, 500 MB cap, battery/temp/roaming guards), passive 1 s `TrafficStats`, Room v11 columns, CSV/GPX/GeoJSON/summary exports, `"Datový tok"` map layer, throughput & `Flow × SINR` charts, `SessionAnalytics` SLA metrics, and pure Kotlin `Iperf3Client.kt` (TCP/UDP, 37B cookie, RFC 3550 jitter).
+* **No-BTS-DB Mode & TA Multilateration (`N1–N4`):** `BtsCoverage` (`NONE`/`SPARSE`/`OK`), 3-state setting (`AUTO` / `ALWAYS_NO_DB` / `ALWAYS_WITH_DB`), `X/Y` coverage indicator, bulk DB-check toggle, `"DB"` badges, No-BTS-DB banner, and `TaMultilateration.kt` + `learned_bts_positions` table + `"TA"` map markers.
+* **Spoofer vs. Jammer Combo (`B5`), Sky Geometry Almanac (`B6`), Full Tracking (`B7`), 5G NR TA (`B8`):** New `gnss_agc_cn0_combo` check, daily GPS YUMA + Galileo almanac (`SkyGeometryValidator.kt`), API 31+ `setFullTracking(...)`, and API 34+ `CellSignalStrengthNr.getTimingAdvanceMicros()`.
+* **Quick Controls, Freshness & Audio Alerts (`V1–V5`):** Driving HUD & widget throughput chip (`"DL x.x Mb/s ▶/■"`), RF data freshness indicator, optional beep on cell/band/4G→2G change, v1.12 PDF manual filenames, and cleaner backup restore (`dbFile.delete()` removed before `renameTo()`).
+
+### Fixed
+* **2G/3G Signal Physics (`B1`), GSM TA/BSIC/ARFCN (`B2`), 3G in CZ (`B3`), AGC Warm-Up (`B4`):** GSM uses `rssi` and WCDMA uses `rscp` (`rsrp = null`) with physical 2G thresholds (fixes false CRITICAL FSPL alarms), GSM TA (`553.5 m`/step) + BSIC + ARFCN bands + Check A for 2G, `+2` IMSI score for configurable `no3gPlmnPrefixes` (default `230`), and 60-sample median AGC warm-up with `< 3 dB` adapt guard + L1/L5 baselines persisted per `Build.MODEL`.
+* **Ping `host[:port]` Window (`B9`), WakeLock Renewal (`B10`), No Fake Neighbors (`B11`), Widget FGS Launch (`B13`):** 10-attempt ping loss window (`WARNING ≥ 30%`, no default-network DNS fallback, suppressed during active throughput tests), hourly `WakeLock` renewal with uptime in notification, removed `synthNeighbors` during forensic re-evaluation, and direct `PendingIntent.getForegroundService` in widget.
+* **Additional Bugs Fixed:** Check E prints `${fsplMeasuredDbm}` instead of null `sim.rsrp` on 2G/3G; `IMSI_CATCHER_2G` demo sets `rsrp = null, rssi = -51`; `DrivingModeHud` uses `rssi`/`rscp` for 2G/3G; `gnss_adr_doppler_freeze` keeps Doppler/takeover/frozen-sky checks active when Full Tracking is off and only gates ADR-specific checks; `SkyGeometryValidator.downloadText` guards against `LinkageError` from JVM `Network.openConnection` stubs.
+
+---
+
 ## Upgrade Notes (`v1.10` → `v1.11`)
 
 * **Automatic Room `v9 → v10` Migration:** On first launch after upgrading from `v1.10`, Room automatically runs `MIGRATION_9_10` to add `seenDays` and `lastSeenDay` columns to `cell_observations` without losing existing telemetry sessions, incidents, or BTS records.

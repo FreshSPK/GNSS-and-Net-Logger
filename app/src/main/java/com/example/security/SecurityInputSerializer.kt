@@ -59,8 +59,12 @@ object SecurityInputSerializer {
                 gnss.dopplerSpreadMps?.let { put("dopplerSpread", it.toDouble()) }
                 put("agcScore", gnss.agcInterferenceScore.toDouble())
                 put("jamAlert", gnss.jammingAlert)
+                put("agcWarm", gnss.agcWarmedUp)
+                put("agcCnt", gnss.agcSamplesCount)
                 gnss.avgAgcDb?.let { put("avgAgc", it) }
                 gnss.agcBaselineDb?.let { put("agcBase", it) }
+                gnss.avgAgcL5Db?.let { put("avgAgcL5", it) }
+                gnss.agcL5BaselineDb?.let { put("agcBaseL5", it) }
                 gnss.nmeaVsLocationDistM?.let { put("nmeaDist", it) }
                 put("l1", gnss.l1Count)
                 put("l5View", gnss.l5InViewCount)
@@ -68,6 +72,8 @@ object SecurityInputSerializer {
                 put("hasMulti", gnss.hasEverSeenMultiConstellation)
                 put("adrValid", gnss.adrValidCount)
                 put("hasAdr", gnss.hasEverSeenValidAdr)
+                put("fullTrk", gnss.fullTrackingEnabled)
+                gnss.cn0BaselineDbHz?.let { put("cn0Base", it.toDouble()) }
                 put("isMock", gnss.isMockLocation)
                 put("jumps120", gnss.jumpsLast120s)
                 put("jumpsTotal", gnss.jumpEventsCount)
@@ -308,12 +314,18 @@ object SecurityInputSerializer {
             jumpEventsCount = gObj?.optInt("jumpsTotal", 0) ?: 0,
             avgAgcDb = gObj?.optDouble("avgAgc", Double.NaN)?.takeIf { it.isFinite() },
             agcBaselineDb = gObj?.optDouble("agcBase", Double.NaN)?.takeIf { it.isFinite() },
+            avgAgcL5Db = gObj?.optDouble("avgAgcL5", Double.NaN)?.takeIf { it.isFinite() },
+            agcL5BaselineDb = gObj?.optDouble("agcBaseL5", Double.NaN)?.takeIf { it.isFinite() },
+            agcWarmedUp = gObj?.optBoolean("agcWarm", false) == true,
+            agcSamplesCount = gObj?.optInt("agcCnt", 0) ?: 0,
             dopplerSpreadMps = gObj?.optDouble("dopplerSpread", Double.NaN)?.takeIf { it.isFinite() }?.toFloat() ?: record.rawDopplerHz,
             nmeaVsLocationDistM = gObj?.optDouble("nmeaDist", Double.NaN)?.takeIf { it.isFinite() },
             hasGnssClockData = tObj?.optBoolean("hasClock", false) == true,
             clockDriftNanosPerSec = tObj?.optDouble("drift", Double.NaN)?.takeIf { it.isFinite() },
             hdop = record.hdop,
-            pdop = record.pdop
+            pdop = record.pdop,
+            fullTrackingEnabled = gObj?.optBoolean("fullTrk", true) ?: true,
+            cn0BaselineDbHz = gObj?.optDouble("cn0Base", Double.NaN)?.takeIf { it.isFinite() }?.toFloat()
         )
 
         val gnssNtp = tObj?.optLong("gnssNtp", Long.MIN_VALUE)?.takeIf { it != Long.MIN_VALUE } ?: record.gnssMinusNtpMs
@@ -332,7 +344,7 @@ object SecurityInputSerializer {
             TimeSyncDiagnostics(ntpTimeMs = null, systemTimeMs = timeBase, ntpSpreadMs = ntpSpread)
         }
 
-        fun buildSim(slot: Int, obj: JSONObject?): SimCellInfo {
+        fun buildSim(slot: Int, obj: JSONObject?): Pair<SimCellInfo, Int?> {
             val isS1 = slot == 0
             val op = obj?.optString("op") ?: if (isS1) record.sim1Operator else record.sim2Operator
             val gen = obj?.optString("gen") ?: if (isS1) record.sim1NetworkGen else record.sim2NetworkGen
@@ -357,7 +369,8 @@ object SecurityInputSerializer {
             val btsSrc = obj?.optString("btsSrc", "").orEmpty()
             val matchType = obj?.optString("btsMatchType", "CI").orEmpty().ifBlank { "CI" }
             val hasMatch = obj?.optBoolean("hasMatch", btsDist != null) ?: (btsDist != null)
-            val neighCnt = obj?.optInt("neigh", 0) ?: 1
+            val hasNeighKey = obj?.has("neigh") == true && !obj.isNull("neigh")
+            val neighCnt = if (hasNeighKey) obj?.optInt("neigh", 0) else null
             val serving = obj?.optBoolean("serving", gen.isNotBlank() && gen != "Searching" && gen != "No Service")
                 ?: (gen.isNotBlank() && gen != "Searching" && gen != "No Service")
 
@@ -383,10 +396,6 @@ object SecurityInputSerializer {
                 )
             } else null
 
-            val synthNeighbors = List(neighCnt.coerceIn(0, 6)) {
-                CellNeighbor(gen, -1, arfcn, "", -110, 0)
-            }
-
             return SimCellInfo(
                 slotIndex = slot,
                 isServing = serving,
@@ -407,14 +416,17 @@ object SecurityInputSerializer {
                 dlFreqMhz = obj?.optDouble("dlFreq", Double.NaN)?.takeIf { it.isFinite() },
                 timingAdvance = ta,
                 estimatedDistanceM = taDist,
-                neighbors = synthNeighbors,
+                neighbors = emptyList(),
                 btsMatch = btsMatch
-            )
+            ) to neighCnt
         }
 
+        val (sim1Info, neighCount1) = buildSim(0, s1Obj)
+        val (sim2Info, neighCount2) = buildSim(1, s2Obj)
+
         val cellular = CellularState(
-            sim1 = buildSim(0, s1Obj),
-            sim2 = buildSim(1, s2Obj),
+            sim1 = sim1Info,
+            sim2 = sim2Info,
             pingRttMs = record.pingRttMs,
             pingPacketLoss = record.pingPacketLoss
         )
@@ -464,7 +476,13 @@ object SecurityInputSerializer {
             sim1LearnedConflict = root?.optBoolean("s1Conf", false) == true,
             sim2LearnedUnknown = root?.optBoolean("s2Unk", false) == true,
             sim2LearnedConflict = root?.optBoolean("s2Conf", false) == true,
-            btsSitesWithin2km = root?.optInt("sites2km", 0) ?: 0
+            btsSitesWithin2km = root?.optInt("sites2km", 0) ?: 0,
+            neighborCountOverride1 = neighCount1,
+            neighborCountOverride2 = neighCount2,
+            sim1BtsCoverage = root?.optString("cov1", "").takeIf { !it.isNullOrBlank() }
+                ?.let { runCatching { BtsCoverage.valueOf(it) }.getOrNull() } ?: BtsCoverage.OK,
+            sim2BtsCoverage = root?.optString("cov2", "").takeIf { !it.isNullOrBlank() }
+                ?.let { runCatching { BtsCoverage.valueOf(it) }.getOrNull() } ?: BtsCoverage.OK
         )
 
         val reEvaluated = SecurityAnalyzer.evaluate(

@@ -535,11 +535,16 @@ private fun GnssPhysicsCard(m: GnssSecurityMetrics, isCs: Boolean) {
                 valueColor = if ((m.dopplerSpreadMps ?: 200f) < 45f) AmberWarning else CyanTertiary
             )
             PhysicsMetricRow(
-                label = if (isCs) "AGC zisk (Aktuální / Baseline)" else "AGC Level (Live / Baseline)",
-                value = if (m.avgAgcDb != null) {
-                    "${String.format(Locale.US, "%.1f", m.avgAgcDb)} / ${String.format(Locale.US, "%.1f", m.agcBaselineDb ?: m.avgAgcDb)} dB"
-                } else "N/A",
-                valueColor = if (m.agcInterferenceScore >= 65f) RoseCritical else TextPrimaryDark
+                label = if (isCs) "AGC zisk (L1 Δ / L5 Δ)" else "AGC Level (L1 Δ / L5 Δ)",
+                value = when {
+                    !m.agcWarmedUp -> if (isCs) "Zahřívání (${m.agcSamplesCount}/60)" else "Warm-up (${m.agcSamplesCount}/60)"
+                    m.agcDropDb != null && m.agcL5DropDb != null ->
+                        "L1 ${String.format(Locale.US, "%+.1f", -m.agcDropDb)} / L5 ${String.format(Locale.US, "%+.1f", -m.agcL5DropDb)} dB"
+                    m.avgAgcDb != null ->
+                        "${String.format(Locale.US, "%.1f", m.avgAgcDb)} / ${String.format(Locale.US, "%.1f", m.agcBaselineDb ?: m.avgAgcDb)} dB"
+                    else -> "—"
+                },
+                valueColor = if (m.agcWarmedUp && m.agcInterferenceScore >= 65f) RoseCritical else TextPrimaryDark
             )
             PhysicsMetricRow(
                 label = if (isCs) "Multipath indikátor / Skoky" else "Multipath count / Teleport jumps",

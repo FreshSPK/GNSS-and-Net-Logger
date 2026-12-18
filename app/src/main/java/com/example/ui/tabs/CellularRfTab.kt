@@ -379,10 +379,17 @@ fun CellularRfTab(
             color = Purple5G,
             fontWeight = FontWeight.Bold
         )
+        val activeSimForFresh = if (selectedSimTab == 0) cellular.sim1 else cellular.sim2
+        val neighAgeSec = activeSimForFresh.neighborsUpdatedElapsedMs?.let {
+            ((android.os.SystemClock.elapsedRealtime() - it) / 1000L).coerceAtLeast(0L)
+        }
+        val neighAgeSuffix = neighAgeSec?.let {
+            if (isCs) " • před ${it} s" else " • ${it}s ago"
+        }.orEmpty()
         Text(
-            text = if (isCs) "${neighbors.size} z ${rawNeighbors.size} viditelných sousedů" else "${neighbors.size} of ${rawNeighbors.size} visible neighbors",
+            text = (if (isCs) "${neighbors.size} z ${rawNeighbors.size} viditelných sousedů" else "${neighbors.size} of ${rawNeighbors.size} visible neighbors") + neighAgeSuffix,
             style = MaterialTheme.typography.bodySmall,
-            color = TextSecondaryDark
+            color = if ((neighAgeSec ?: 0L) > 10L) TextSecondaryDark.copy(alpha = 0.65f) else TextSecondaryDark
         )
 
         Spacer(modifier = Modifier.height(6.dp))
@@ -743,12 +750,24 @@ fun DetailedSimCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            val rsrp = sim.rsrp ?: -120
-            val normSignal = ((rsrp - (-125f)) / ((-65f) - (-125f))).coerceIn(0f, 1f)
+            val is2gCell = sim.networkGen.contains("2G", ignoreCase = true) || sim.networkGen.contains("GSM", ignoreCase = true)
+            val is3gCell = sim.networkGen.contains("3G", ignoreCase = true) || sim.networkGen.contains("UMTS", ignoreCase = true)
+            val primarySigValue = when {
+                is2gCell -> sim.rssi ?: sim.rsrp
+                is3gCell -> sim.rscp ?: sim.rsrp
+                else -> sim.rsrp
+            }
+            val primarySigLabel = when {
+                is2gCell -> "RSSI"
+                is3gCell -> "RSCP"
+                else -> "RSRP"
+            }
+            val sigDbm = primarySigValue ?: -120
+            val normSignal = ((sigDbm - (-125f)) / ((-65f) - (-125f))).coerceIn(0f, 1f)
             val barColor = when {
-                sim.rsrp == null -> TextSecondaryDark
-                rsrp >= -85 -> EmeraldSignal
-                rsrp >= -100 -> AmberWarning
+                primarySigValue == null -> TextSecondaryDark
+                sigDbm >= -85 -> EmeraldSignal
+                sigDbm >= -100 -> AmberWarning
                 else -> RoseCritical
             }
 
@@ -758,13 +777,13 @@ fun DetailedSimCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (isCs) "Výkon signálu RSRP:" else "Signal Power RSRP:",
+                    text = if (isCs) "Výkon signálu $primarySigLabel:" else "Signal Power $primarySigLabel:",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondaryDark
                 )
                 Text(
-                    text = if (sim.rsrp != null) {
-                        "${sim.rsrp} dBm (${if (rsrp >= -85) (if (isCs) "Dobrý" else "Good") else if (rsrp >= -100) (if (isCs) "Průměrný" else "Fair") else (if (isCs) "Slabý" else "Poor")})"
+                    text = if (primarySigValue != null) {
+                        "$primarySigValue dBm (${if (sigDbm >= -85) (if (isCs) "Dobrý" else "Good") else if (sigDbm >= -100) (if (isCs) "Průměrný" else "Fair") else (if (isCs) "Slabý" else "Poor")})"
                     } else "N/A",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
@@ -776,7 +795,7 @@ fun DetailedSimCard(
             Spacer(modifier = Modifier.height(4.dp))
 
             LinearProgressIndicator(
-                progress = { if (sim.rsrp != null) normSignal else 0f },
+                progress = { if (primarySigValue != null) normSignal else 0f },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp),
@@ -786,12 +805,19 @@ fun DetailedSimCard(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // 4 Grid metrics: RSRQ, SINR, RSSI, CQI (no hardcoded fake CQI)
+            val nowElapsedCard = android.os.SystemClock.elapsedRealtime()
+            val cqiAgeSec = sim.cqiUpdatedElapsedMs?.let { ((nowElapsedCard - it) / 1000L).coerceAtLeast(0L) }
+            val cqiValText = when {
+                sim.cqi == null -> "N/A"
+                cqiAgeSec != null && cqiAgeSec > 0L -> if (isCs) "${sim.cqi} (${cqiAgeSec}s)" else "${sim.cqi} (${cqiAgeSec}s)"
+                else -> sim.cqi.toString()
+            }
+            val cqiColor = if ((cqiAgeSec ?: 0L) > 10L) TextSecondaryDark else CyanTertiary
             Row(modifier = Modifier.fillMaxWidth()) {
                 MetricItem(label = if (isCs) "RSRQ (Kvalita)" else "RSRQ (Quality)", value = sim.rsrq?.let { "$it dB" } ?: "N/A", modifier = Modifier.weight(1f))
                 MetricItem(label = if (isCs) "SINR (Odstup)" else "SINR (Ratio)", value = sim.sinr?.let { String.format(Locale.US, "%.0f dB", it) } ?: "N/A", modifier = Modifier.weight(1f), color = EmeraldSignal)
                 MetricItem(label = if (isCs) "RSSI (Výkon)" else "RSSI (Power)", value = sim.rssi?.let { "$it dBm" } ?: "N/A", modifier = Modifier.weight(1f))
-                MetricItem(label = if (isCs) "CQI (Linka)" else "CQI (Link)", value = sim.cqi?.toString() ?: "N/A", modifier = Modifier.weight(1f), color = CyanTertiary)
+                MetricItem(label = if (isCs) "CQI (Linka)" else "CQI (Link)", value = cqiValText, modifier = Modifier.weight(1f), color = cqiColor)
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -924,16 +950,39 @@ fun DetailedSimCard(
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
                         color = TextSecondaryDark
                     )
+                    val taAgeSec = sim.taUpdatedElapsedMs?.let { ((nowElapsedCard - it) / 1000L).coerceAtLeast(0L) }
+                    val taAgeSuffix = if (taAgeSec != null && taAgeSec > 0L) {
+                        if (isCs) " • před ${taAgeSec} s" else " • ${taAgeSec}s ago"
+                    } else ""
+                    val taLabel = when {
+                        sim.timingAdvance != null -> {
+                            val d = sim.estimatedDistanceM ?: (sim.timingAdvance.toDouble() * 156.24)
+                            "${String.format(Locale.US, "%.0f m", d)} (TA ${sim.timingAdvance})$taAgeSuffix"
+                        }
+                        sim.timingAdvanceMicros != null -> {
+                            val d = sim.estimatedDistanceM ?: (sim.timingAdvanceMicros * 1e-6 * 299_792_458.0 / 2.0)
+                            "${String.format(Locale.US, "%.0f m", d)} (${sim.timingAdvanceMicros} µs)$taAgeSuffix"
+                        }
+                        else -> if (isCs) "Na příjmu (TA v Idle neznámé)" else "Idle (TA unknown)"
+                    }
+                    val taIsStale = (taAgeSec ?: 0L) > 10L
                     Text(
-                        text = if (sim.timingAdvance != null) {
-                            "${String.format(Locale.US, "%.0f m", sim.estimatedDistanceM ?: (sim.timingAdvance.toDouble() * 156.24))} (TA ${sim.timingAdvance})"
-                        } else {
-                            if (isCs) "Na příjmu (TA v Idle neznámé)" else "Idle (TA unknown)"
-                        },
+                        text = taLabel,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
-                        color = if (sim.timingAdvance != null) EmeraldSignal else TextSecondaryDark
+                        color = when {
+                            sim.timingAdvance == null && sim.timingAdvanceMicros == null -> TextSecondaryDark
+                            taIsStale -> TextSecondaryDark
+                            else -> EmeraldSignal
+                        }
                     )
+                    if (sim.bsic != null) {
+                        Text(
+                            text = "BSIC: ${sim.bsic}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 9.sp),
+                            color = TextSecondaryDark
+                        )
+                    }
                 }
             }
 

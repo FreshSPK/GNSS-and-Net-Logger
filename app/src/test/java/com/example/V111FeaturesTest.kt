@@ -437,7 +437,13 @@ class V111FeaturesTest {
     // A16: Disabling Ping (pingEvaluated = false) suppresses packet-loss IMSI alarm
     @Test
     fun testA16PingDisabledSuppressesPacketLossAlarm() {
-        val lossCell = cleanCellularState().copy(pingPacketLoss = true)
+        val baseCell = cleanCellularState()
+        val lossCell = baseCell.copy(
+            sim1 = baseCell.sim1.copy(rsrp = -80),
+            pingPacketLoss = true,
+            pingLossPct = 50f,
+            pingSampleCount = 10
+        )
         val suppressed = SecurityAnalyzer.evaluate(
             gnssInput = cleanGnssState(),
             cellularInput = lossCell,
@@ -515,8 +521,8 @@ class V111FeaturesTest {
     // M17 & G1: Quick Guide 2-page PDF canvas rendering + About & Licenses dialog UI
     @Test
     fun testQuickGuide2PagePdfAndAboutLicensesDialog() {
-        assertEquals("GNSS_Net_Logger_v1.11_QuickGuide_CS.pdf", UserManualPdfGenerator.quickGuideFilename(true))
-        assertEquals("GNSS_Net_Logger_v1.11_QuickGuide_EN.pdf", UserManualPdfGenerator.quickGuideFilename(false))
+        assertEquals("GNSS_Net_Logger_v1.12_QuickGuide_CS.pdf", UserManualPdfGenerator.quickGuideFilename(true))
+        assertEquals("GNSS_Net_Logger_v1.12_QuickGuide_EN.pdf", UserManualPdfGenerator.quickGuideFilename(false))
         assertEquals(2, UserManualPdfGenerator.QUICK_GUIDE_PAGES)
 
         for (isCs in listOf(true, false)) {

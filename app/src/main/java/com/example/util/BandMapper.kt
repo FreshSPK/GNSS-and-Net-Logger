@@ -166,6 +166,48 @@ object BandMapper {
     }
 
     /**
+     * GSM Timing Advance (0..63) to meters distance. Each step = 1 bit period (~3.69 us) = 553.5 m.
+     */
+    fun calculateGsmDistanceMeters(ta: Int?): Double? {
+        if (ta == null || ta !in 0..63) return null
+        return ta * 553.5
+    }
+
+    /**
+     * Map GSM ARFCN to band label (GSM 900 / DCS 1800).
+     */
+    fun gsmArfcnToBand(arfcn: Int): String {
+        return when (arfcn) {
+            in 1..124, in 975..1023 -> "GSM 900"
+            in 512..885 -> "DCS 1800"
+            else -> if (arfcn > 0) "ARFCN $arfcn" else "GSM 900/1800"
+        }
+    }
+
+    /**
+     * Calculate GSM Downlink frequency (MHz) from ARFCN.
+     */
+    fun gsmArfcnToDlFreqMhz(arfcn: Int): Double? {
+        return when (arfcn) {
+            in 1..124 -> 935.0 + 0.2 * arfcn
+            in 975..1023 -> 935.0 + 0.2 * (arfcn - 1024)
+            in 512..885 -> 1805.2 + 0.2 * (arfcn - 512)
+            else -> null
+        }
+    }
+
+    /**
+     * Map UMTS UARFCN to 3GPP band label.
+     */
+    fun umtsUarfcnToBand(uarfcn: Int): String {
+        return when (uarfcn) {
+            in 10562..10838 -> "B1 (2100 MHz)"
+            in 2937..3088 -> "B8 (900 MHz)"
+            else -> if (uarfcn > 0) "UARFCN $uarfcn" else "Unknown UMTS Band"
+        }
+    }
+
+    /**
      * Sanitize RF numbers (avoid Android's Integer.MAX_VALUE or unavailable placeholders).
      */
     fun sanitizeMetric(value: Int?): Int? {
